@@ -7,6 +7,7 @@ import {
   toAuthConfig,
   toGitHubConfig,
   toQueueConfig,
+  toScanDispatcherConfig,
 } from '../config/env.js';
 
 const TEST_JWT_SECRET = 'test_jwt_access_secret_minimum_32_characters_long';
@@ -328,6 +329,58 @@ describe('API Environment Configuration', () => {
         MONGODB_URI: 'mongodb://localhost:27017/vibeshield_dev',
         JWT_ACCESS_SECRET: TEST_JWT_SECRET,
         QUEUE_ENABLED: 'true',
+      })
+    ).toThrow(EnvValidationError);
+  });
+
+  it('validates optional scan outbox dispatcher configuration and enforces bounds', () => {
+    const disabledByQueue = getApiConfig({
+      MONGODB_URI: 'mongodb://localhost:27017/vibeshield_dev',
+      JWT_ACCESS_SECRET: TEST_JWT_SECRET,
+    });
+    expect(toScanDispatcherConfig(disabledByQueue)).toBeNull();
+
+    const defaultEnabled = getApiConfig({
+      MONGODB_URI: 'mongodb://localhost:27017/vibeshield_dev',
+      JWT_ACCESS_SECRET: TEST_JWT_SECRET,
+      QUEUE_ENABLED: 'true',
+      REDIS_URL: 'redis://127.0.0.1:6379/0',
+    });
+    expect(toScanDispatcherConfig(defaultEnabled)).toEqual({
+      enabled: true,
+      pollIntervalMs: 1_000,
+      batchSize: 20,
+      claimWindowMs: 30_000,
+      retryBaseDelayMs: 2_000,
+      retryMaxDelayMs: 60_000,
+      backoffDelayMs: 1_000,
+    });
+
+    const explicitlyDisabled = getApiConfig({
+      MONGODB_URI: 'mongodb://localhost:27017/vibeshield_dev',
+      JWT_ACCESS_SECRET: TEST_JWT_SECRET,
+      QUEUE_ENABLED: 'true',
+      REDIS_URL: 'redis://127.0.0.1:6379/0',
+      SCAN_OUTBOX_DISPATCHER_ENABLED: 'false',
+    });
+    expect(toScanDispatcherConfig(explicitlyDisabled)).toBeNull();
+
+    expect(() =>
+      getApiConfig({
+        MONGODB_URI: 'mongodb://localhost:27017/vibeshield_dev',
+        JWT_ACCESS_SECRET: TEST_JWT_SECRET,
+        SCAN_OUTBOX_DISPATCHER_ENABLED: 'true',
+      })
+    ).toThrow(EnvValidationError);
+
+    expect(() =>
+      getApiConfig({
+        MONGODB_URI: 'mongodb://localhost:27017/vibeshield_dev',
+        JWT_ACCESS_SECRET: TEST_JWT_SECRET,
+        QUEUE_ENABLED: 'true',
+        REDIS_URL: 'redis://127.0.0.1:6379/0',
+        SCAN_DISPATCHER_RETRY_BASE_DELAY_MS: '10000',
+        SCAN_DISPATCHER_RETRY_MAX_DELAY_MS: '5000',
       })
     ).toThrow(EnvValidationError);
   });

@@ -39,6 +39,22 @@ export interface InternalApiRuntimeConfig {
   totalAcquisitionTimeoutMs: number;
 }
 
+export interface ScanDispatcherRuntimeConfig {
+  enabled: true;
+  pollIntervalMs: number;
+  batchSize: number;
+  claimWindowMs: number;
+  retryBaseDelayMs: number;
+  retryMaxDelayMs: number;
+  backoffDelayMs: number;
+}
+
+export const DEFAULT_SCAN_DISPATCHER_POLL_INTERVAL_MS = 1_000;
+export const DEFAULT_SCAN_DISPATCHER_BATCH_SIZE = 20;
+export const DEFAULT_SCAN_DISPATCHER_CLAIM_WINDOW_MS = 30_000;
+export const DEFAULT_SCAN_DISPATCHER_RETRY_BASE_DELAY_MS = 2_000;
+export const DEFAULT_SCAN_DISPATCHER_RETRY_MAX_DELAY_MS = 60_000;
+
 export const DEFAULT_INTERNAL_API_HOST = '127.0.0.1';
 export const DEFAULT_INTERNAL_API_PORT = 4001;
 export const DEFAULT_INTERNAL_AUTH_TIMESTAMP_TOLERANCE_MS = 30_000;
@@ -437,6 +453,80 @@ const baseApiEnvSchema = baseEnvSchema.extend({
     .optional(),
 
   /**
+   * Enables or disables the API-side scan outbox dispatcher when QUEUE_ENABLED=true.
+   * Defaults to enabled whenever QUEUE_ENABLED=true unless explicitly set to 'false'.
+   */
+  SCAN_OUTBOX_DISPATCHER_ENABLED: z
+    .enum(['true', 'false'])
+    .transform((value) => value === 'true')
+    .optional(),
+
+  /**
+   * Polling interval in milliseconds for the scan outbox dispatcher (100-60000; default 1000).
+   */
+  SCAN_DISPATCHER_POLL_INTERVAL_MS: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'SCAN_DISPATCHER_POLL_INTERVAL_MS must be an integer in milliseconds')
+    .transform(Number)
+    .refine((ms) => ms >= 100 && ms <= 60_000, {
+      message: 'SCAN_DISPATCHER_POLL_INTERVAL_MS must be between 100 and 60000 milliseconds',
+    })
+    .optional(),
+
+  /**
+   * Maximum outbox records claimed per dispatcher poll cycle (1-100; default 20).
+   */
+  SCAN_DISPATCHER_BATCH_SIZE: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'SCAN_DISPATCHER_BATCH_SIZE must be a positive integer')
+    .transform(Number)
+    .refine((size) => size >= 1 && size <= 100, {
+      message: 'SCAN_DISPATCHER_BATCH_SIZE must be between 1 and 100',
+    })
+    .optional(),
+
+  /**
+   * Outbox claim lease window in milliseconds during BullMQ enqueueing (1000-300000; default 30000).
+   */
+  SCAN_DISPATCHER_CLAIM_WINDOW_MS: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'SCAN_DISPATCHER_CLAIM_WINDOW_MS must be an integer in milliseconds')
+    .transform(Number)
+    .refine((ms) => ms >= 1_000 && ms <= 300_000, {
+      message: 'SCAN_DISPATCHER_CLAIM_WINDOW_MS must be between 1000 and 300000 milliseconds',
+    })
+    .optional(),
+
+  /**
+   * Base delay in milliseconds for outbox enqueue retry backoff (100-300000; default 2000).
+   */
+  SCAN_DISPATCHER_RETRY_BASE_DELAY_MS: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'SCAN_DISPATCHER_RETRY_BASE_DELAY_MS must be an integer in milliseconds')
+    .transform(Number)
+    .refine((ms) => ms >= 100 && ms <= 300_000, {
+      message: 'SCAN_DISPATCHER_RETRY_BASE_DELAY_MS must be between 100 and 300000 milliseconds',
+    })
+    .optional(),
+
+  /**
+   * Maximum capped delay in milliseconds for outbox enqueue retry backoff (1000-3600000; default 60000).
+   */
+  SCAN_DISPATCHER_RETRY_MAX_DELAY_MS: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'SCAN_DISPATCHER_RETRY_MAX_DELAY_MS must be an integer in milliseconds')
+    .transform(Number)
+    .refine((ms) => ms >= 1_000 && ms <= 3_600_000, {
+      message: 'SCAN_DISPATCHER_RETRY_MAX_DELAY_MS must be between 1000 and 3600000 milliseconds',
+    })
+    .optional(),
+
+  /**
    * Explicitly enables the separate loopback/private internal worker listener.
    * Disabled unless set to `'true'`.
    */
@@ -567,6 +657,27 @@ export const apiEnvSchema = baseApiEnvSchema.superRefine((env, ctx) => {
       code: z.ZodIssueCode.custom,
       path: ['REDIS_URL'],
       message: 'REDIS_URL is required when QUEUE_ENABLED is true',
+    });
+  }
+
+  if (env.SCAN_OUTBOX_DISPATCHER_ENABLED && !env.QUEUE_ENABLED) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['QUEUE_ENABLED'],
+      message: 'QUEUE_ENABLED must be true when SCAN_OUTBOX_DISPATCHER_ENABLED is true',
+    });
+  }
+
+  const effectiveRetryBaseDelayMs =
+    env.SCAN_DISPATCHER_RETRY_BASE_DELAY_MS ?? DEFAULT_SCAN_DISPATCHER_RETRY_BASE_DELAY_MS;
+  const effectiveRetryMaxDelayMs =
+    env.SCAN_DISPATCHER_RETRY_MAX_DELAY_MS ?? DEFAULT_SCAN_DISPATCHER_RETRY_MAX_DELAY_MS;
+  if (effectiveRetryBaseDelayMs > effectiveRetryMaxDelayMs) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['SCAN_DISPATCHER_RETRY_MAX_DELAY_MS'],
+      message:
+        'SCAN_DISPATCHER_RETRY_MAX_DELAY_MS must be greater than or equal to SCAN_DISPATCHER_RETRY_BASE_DELAY_MS',
     });
   }
 
@@ -733,6 +844,29 @@ export function toQueueConfig(env: ApiEnv): QueueRuntimeConfig | null {
         : {}),
     },
     defaultAttempts: env.QUEUE_DEFAULT_ATTEMPTS ?? DEFAULT_QUEUE_POLICY.attempts,
+    backoffDelayMs: env.QUEUE_BACKOFF_DELAY_MS ?? DEFAULT_QUEUE_POLICY.backoff.delay ?? 1000,
+  };
+}
+
+/**
+ * Extracts validated scan outbox dispatcher configuration, or returns `null` when queue
+ * functionality is disabled or `SCAN_OUTBOX_DISPATCHER_ENABLED` is explicitly `'false'`.
+ */
+export function toScanDispatcherConfig(env: ApiEnv): ScanDispatcherRuntimeConfig | null {
+  if (!env.QUEUE_ENABLED || !env.REDIS_URL || env.SCAN_OUTBOX_DISPATCHER_ENABLED === false) {
+    return null;
+  }
+
+  return {
+    enabled: true,
+    pollIntervalMs:
+      env.SCAN_DISPATCHER_POLL_INTERVAL_MS ?? DEFAULT_SCAN_DISPATCHER_POLL_INTERVAL_MS,
+    batchSize: env.SCAN_DISPATCHER_BATCH_SIZE ?? DEFAULT_SCAN_DISPATCHER_BATCH_SIZE,
+    claimWindowMs: env.SCAN_DISPATCHER_CLAIM_WINDOW_MS ?? DEFAULT_SCAN_DISPATCHER_CLAIM_WINDOW_MS,
+    retryBaseDelayMs:
+      env.SCAN_DISPATCHER_RETRY_BASE_DELAY_MS ?? DEFAULT_SCAN_DISPATCHER_RETRY_BASE_DELAY_MS,
+    retryMaxDelayMs:
+      env.SCAN_DISPATCHER_RETRY_MAX_DELAY_MS ?? DEFAULT_SCAN_DISPATCHER_RETRY_MAX_DELAY_MS,
     backoffDelayMs: env.QUEUE_BACKOFF_DELAY_MS ?? DEFAULT_QUEUE_POLICY.backoff.delay ?? 1000,
   };
 }

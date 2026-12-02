@@ -1,6 +1,11 @@
 import type { Server } from 'node:http';
 import type { Express } from 'express';
-import { connectDatabase, disconnectDatabase, formatSafeError } from '@vibeshield/database';
+import {
+  connectDatabase,
+  disconnectDatabase,
+  formatSafeError,
+  isDatabaseConnected,
+} from '@vibeshield/database';
 import {
   closeQueueResources,
   consumeInternalAuthNonce,
@@ -18,12 +23,19 @@ import {
   toGitHubConfig,
   toInternalApiConfig,
   toQueueConfig,
+  toScanDispatcherConfig,
 } from './config/env.js';
 import { createInternalApp, type CreateInternalAppOptions } from './internal-app.js';
 import { createRedisScanCreationRateLimiter } from './middlewares/scan-rate-limit.js';
 import { createGitHubClient, type GitHubClient } from './modules/github/github.client.js';
 import type { InternalScanAcquisitionService } from './modules/scans/internal-acquisition.service.js';
 import type { InternalWorkerAuthMiddlewareOptions } from './modules/scans/internal-auth.js';
+import {
+  createScanOutboxDispatcher,
+  type ScanDispatcherQueueLike,
+  type ScanOutboxDispatcher,
+  type ScanOutboxDispatcherDependencies,
+} from './modules/scans/scan-outbox-dispatcher.js';
 
 export interface ServerLogger {
   info?: (message: string) => void;
@@ -44,6 +56,9 @@ export interface ServerDependencies {
   githubClient?: GitHubClient | null;
   internalAcquisitionService?: InternalScanAcquisitionService;
   verifyScanAuthorization?: CreateInternalAppOptions['verifyAuthorization'];
+  createScanOutboxDispatcherFn?: (
+    dependencies: ScanOutboxDispatcherDependencies
+  ) => ScanOutboxDispatcher;
   logger?: ServerLogger;
   shutdownTimeoutMs?: number;
 }
@@ -65,6 +80,7 @@ const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
 
 let activeServer: Server | null = null;
 let activeInternalServer: Server | null = null;
+let activeScanDispatcher: ScanOutboxDispatcher | null = null;
 let activeDisconnectDb: () => Promise<void> = disconnectDatabase;
 let activeDisconnectQueue: () => Promise<void> = async () => undefined;
 let shutdownPromise: Promise<void> | null = null;
@@ -103,6 +119,7 @@ export async function startServer(dependencies: ServerDependencies = {}): Promis
     githubClient: githubClientOverride,
     internalAcquisitionService,
     verifyScanAuthorization,
+    createScanOutboxDispatcherFn,
     logger = DEFAULT_LOGGER,
     shutdownTimeoutMs = DEFAULT_SHUTDOWN_TIMEOUT_MS,
   } = dependencies;
@@ -306,6 +323,27 @@ export async function startServer(dependencies: ServerDependencies = {}): Promis
   activeInternalServer = startedInternalServer;
   activeDisconnectDb = disconnectDb;
   activeDisconnectQueue = resolvedDisconnectQueue;
+
+  // 7. Start bounded Scan Outbox Dispatcher when queue is enabled and initialized
+  const dispatcherConfig = toScanDispatcherConfig(config);
+  let startedDispatcher: ScanOutboxDispatcher | null = null;
+  if (dispatcherConfig && (ownedScanQueue !== null || createScanOutboxDispatcherFn !== undefined)) {
+    const dispatcherFactory = createScanOutboxDispatcherFn ?? createScanOutboxDispatcher;
+    startedDispatcher = dispatcherFactory({
+      queue: (ownedScanQueue?.queue ?? {}) as ScanDispatcherQueueLike,
+      config: dispatcherConfig,
+      isDatabaseReady: isDatabaseConnected,
+      isQueueReady: () =>
+        ownedRedisManager ? ownedRedisManager.isConnected() : resolvedGetQueueStatus().isConnected,
+      logger,
+    });
+    startedDispatcher.start();
+    logger.info?.(
+      `[VibeShield OutboxDispatcher] Scan outbox dispatcher started (pollIntervalMs=${dispatcherConfig.pollIntervalMs}, batchSize=${dispatcherConfig.batchSize}).`
+    );
+  }
+  activeScanDispatcher = startedDispatcher;
+
   return startedPublicServer;
 }
 
@@ -355,6 +393,7 @@ export function shutdownServer(
 
   const serverToClose = activeServer;
   const internalServerToClose = activeInternalServer;
+  const dispatcherToStop = activeScanDispatcher;
 
   shutdownPromise = (async () => {
     let shutdownError: Error | null = null;
@@ -387,6 +426,20 @@ export function shutdownServer(
       }
     }
 
+    if (dispatcherToStop) {
+      try {
+        await dispatcherToStop.stop();
+        logger.info?.('[VibeShield OutboxDispatcher] Scan outbox dispatcher stopped.');
+      } catch (error) {
+        if (!shutdownError) {
+          shutdownError = error instanceof Error ? error : new Error(formatSafeError(error));
+        }
+        logger.error?.(
+          `[VibeShield OutboxDispatcher] Error while stopping outbox dispatcher: ${formatSafeError(error)}`
+        );
+      }
+    }
+
     try {
       await disconnectQueue();
     } catch (error) {
@@ -411,6 +464,7 @@ export function shutdownServer(
     } finally {
       activeServer = null;
       activeInternalServer = null;
+      activeScanDispatcher = null;
       activeDisconnectDb = disconnectDatabase;
       activeDisconnectQueue = async () => undefined;
       shutdownPromise = null;
@@ -471,6 +525,7 @@ async function closeHttpServerWithTimeout(
 export function resetServerStateForTests(): void {
   activeServer = null;
   activeInternalServer = null;
+  activeScanDispatcher = null;
   activeDisconnectDb = disconnectDatabase;
   activeDisconnectQueue = async () => undefined;
   shutdownPromise = null;

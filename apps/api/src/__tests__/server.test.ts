@@ -320,4 +320,83 @@ describe('API Server Lifecycle Integration', () => {
       'SuperSecretRedisPW'
     );
   });
+
+  it('starts the scan outbox dispatcher when queue is enabled and stops it before disconnecting queue and database', async () => {
+    const events: string[] = [];
+    const logger = createMockLogger();
+    const port = await getFreePort();
+
+    const startDispatcher = vi.fn(() => {
+      events.push('dispatcher:start');
+    });
+    const stopDispatcher = vi.fn(async () => {
+      events.push('dispatcher:stop');
+    });
+
+    const server = await startServer({
+      envSource: {
+        NODE_ENV: 'test',
+        PORT: String(port),
+        HOST: '127.0.0.1',
+        MONGODB_URI: 'mongodb://localhost:27017/vibeshield_test',
+        JWT_ACCESS_SECRET: TEST_JWT_SECRET,
+        QUEUE_ENABLED: 'true',
+        REDIS_URL: 'redis://127.0.0.1:6379/0',
+      },
+      connectDb: vi.fn(async () => {
+        events.push('db:connect');
+      }),
+      disconnectDb: vi.fn(async () => {
+        events.push('db:disconnect');
+      }),
+      connectQueue: vi.fn(async () => {
+        events.push('queue:connect');
+      }),
+      disconnectQueue: vi.fn(async () => {
+        events.push('queue:disconnect');
+      }),
+      getQueueStatus: () => ({
+        enabled: true,
+        state: 'connected',
+        isConnected: true,
+        required: false,
+      }),
+      createScanOutboxDispatcherFn: () => ({
+        start: startDispatcher,
+        stop: stopDispatcher,
+        pollOnce: vi.fn(),
+        getStatus: () => ({
+          state: 'running',
+          inFlightPoll: false,
+          stopRequested: false,
+          lastPollAt: null,
+        }),
+      }),
+      logger,
+    });
+
+    expect(server.listening).toBe(true);
+    expect(startDispatcher).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(['db:connect', 'queue:connect', 'dispatcher:start']);
+
+    await shutdownServer('SIGTERM', {
+      disconnectDb: vi.fn(async () => {
+        events.push('db:disconnect');
+      }),
+      disconnectQueue: vi.fn(async () => {
+        events.push('queue:disconnect');
+      }),
+      logger,
+    });
+
+    expect(stopDispatcher).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([
+      'db:connect',
+      'queue:connect',
+      'dispatcher:start',
+      'dispatcher:stop',
+      'queue:disconnect',
+      'db:disconnect',
+    ]);
+  });
 });
