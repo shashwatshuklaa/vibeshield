@@ -3572,7 +3572,7 @@ describe.skipIf(!REPLICA_URI)(
         outbox: { dispatchGeneration: 1 },
       });
 
-      // Competing recovery processes race concurrently -> strictly ONE REQUEUED_AND_REARMED (gen 2), ONE ALREADY_HANDLED (gen 2)
+      // Competing recovery processes race concurrently -> strictly ONE REQUEUED_AND_REARMED (gen 2), ONE ALREADY_HANDLED or STALE_OR_CONFLICT (gen 2)
       const [coordA, coordB] = await Promise.all([
         recoverExpiredScanLeaseAndOutbox({
           scanId: retryPair.scan.id,

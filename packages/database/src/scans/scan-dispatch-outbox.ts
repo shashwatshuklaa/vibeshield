@@ -10,7 +10,7 @@ import {
   OutboxDispatchStateValue,
   ScanDispatchOutboxModel,
 } from '../models/scan-dispatch-outbox.model.js';
-import { ScanModel } from '../models/scan.model.js';
+import { MAX_SCAN_MAX_ATTEMPTS, MIN_SCAN_MAX_ATTEMPTS, ScanModel } from '../models/scan.model.js';
 import { isValidObjectId } from '../utils/normalization.js';
 import { redactGitHubSecrets } from '../utils/redaction.js';
 import {
@@ -113,6 +113,13 @@ function matchesTenantScope(
     return false;
   }
   return true;
+}
+
+function selectClaimTokenQuery<TQuery>(query: TQuery): TQuery {
+  if (query && typeof (query as { select?: unknown }).select === 'function') {
+    return (query as unknown as { select(fields: string): TQuery }).select('+claimToken');
+  }
+  return query;
 }
 
 class TransactionConflictRollback extends Error {
@@ -494,10 +501,11 @@ export async function claimPendingScanDispatch(
     if (
       typeof fencedScan.maxAttempts !== 'number' ||
       !Number.isInteger(fencedScan.maxAttempts) ||
-      fencedScan.maxAttempts < 1
+      fencedScan.maxAttempts < MIN_SCAN_MAX_ATTEMPTS ||
+      fencedScan.maxAttempts > MAX_SCAN_MAX_ATTEMPTS
     ) {
       throw new ScanLifecycleError(
-        'Authoritative scan maxAttempts configuration is invalid',
+        `Authoritative scan maxAttempts configuration is invalid (must be an integer between ${MIN_SCAN_MAX_ATTEMPTS} and ${MAX_SCAN_MAX_ATTEMPTS})`,
         'INVALID_SCAN_CONFIGURATION'
       );
     }
@@ -1244,10 +1252,7 @@ export async function reconcileActiveScanWithPendingOutbox(
     session: ClientSession
   ): Promise<ReconcileActiveScanWithPendingOutboxResult> => {
     const outboxQuery = ScanDispatchOutboxModel.findOne({ scanId: input.scanId });
-    const outboxSelected =
-      outboxQuery && typeof (outboxQuery as { select?: unknown }).select === 'function'
-        ? (outboxQuery as { select(fields: string): typeof outboxQuery }).select('+claimToken')
-        : outboxQuery;
+    const outboxSelected = selectClaimTokenQuery(outboxQuery);
     const existingOutbox = await applyOptionalSession(outboxSelected, session);
 
     if (!existingOutbox || !matchesTenantScope(existingOutbox, input)) {
@@ -1402,7 +1407,9 @@ export async function reconcileActiveScanWithPendingOutbox(
     return await runInTransaction(execute);
   } catch (error) {
     if (error instanceof TransactionConflictRollback) {
-      const latestOutbox = await ScanDispatchOutboxModel.findOne({ scanId: input.scanId });
+      const latestOutbox = await selectClaimTokenQuery(
+        ScanDispatchOutboxModel.findOne({ scanId: input.scanId })
+      );
       if (!latestOutbox || !matchesTenantScope(latestOutbox, input)) {
         return { status: 'NOT_FOUND' };
       }
@@ -1413,7 +1420,15 @@ export async function reconcileActiveScanWithPendingOutbox(
         return { status: 'STALE_GENERATION' };
       }
       if (expectedClaimToken !== undefined) {
-        return { status: 'STALE_GENERATION' };
+        if (latestOutbox.state !== OutboxDispatchStateValue.PENDING) {
+          return { status: 'STALE_GENERATION' };
+        }
+        if (
+          typeof latestOutbox.claimToken !== 'string' ||
+          !constantTimeTokenMatch(latestOutbox.claimToken, expectedClaimToken)
+        ) {
+          return { status: 'STALE_CLAIM' };
+        }
       }
       const latestScan = await ScanModel.findOne({
         _id: input.scanId,

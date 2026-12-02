@@ -13,6 +13,9 @@ import { redactMongoUri } from '../connection.js';
 import { getOrCreateModel } from '../utils/normalization.js';
 import { redactGitHubSecrets } from '../utils/redaction.js';
 
+export const MIN_SCAN_MAX_ATTEMPTS = 1;
+export const MAX_SCAN_MAX_ATTEMPTS = 20;
+
 const REQUESTED_COMMIT_SHA_REGEX = /^[a-f0-9]{7,64}$/;
 const FULL_COMMIT_SHA_REGEX = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const SAFE_IDENTIFIER_REGEX = /^[A-Za-z0-9._-]{1,128}$/;
@@ -393,8 +396,8 @@ export const scanSchema = new Schema<ScanAttributes>(
       type: Number,
       required: true,
       default: 3,
-      min: [1, 'Max attempts must be at least 1'],
-      max: [20, 'Max attempts cannot exceed 20'],
+      min: [MIN_SCAN_MAX_ATTEMPTS, `Max attempts must be at least ${MIN_SCAN_MAX_ATTEMPTS}`],
+      max: [MAX_SCAN_MAX_ATTEMPTS, `Max attempts cannot exceed ${MAX_SCAN_MAX_ATTEMPTS}`],
       validate: {
         validator: isPositiveInt,
         message: 'Max attempts must be a positive integer',
