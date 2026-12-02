@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { ClientSession } from 'mongoose';
 import { redactMongoUri } from '../connection.js';
 import {
@@ -43,6 +43,27 @@ export interface PublicScanDispatchOutboxRecord {
 
 export function generateOutboxClaimToken(): string {
   return randomBytes(24).toString('hex');
+}
+
+export function constantTimeTokenMatch(expectedToken: string, providedToken: string): boolean {
+  if (expectedToken.length === 0 || providedToken.length === 0) {
+    return false;
+  }
+  const expectedDigest = createHash('sha256').update(expectedToken, 'utf8').digest();
+  const providedDigest = createHash('sha256').update(providedToken, 'utf8').digest();
+  return timingSafeEqual(expectedDigest, providedDigest);
+}
+
+export async function applyOptionalSession<TQuery>(
+  query: TQuery,
+  session?: ClientSession
+): Promise<Awaited<TQuery>> {
+  if (session && query && typeof (query as { session?: unknown }).session === 'function') {
+    return (await (
+      query as unknown as { session(s: ClientSession): Promise<Awaited<TQuery>> }
+    ).session(session)) as Awaited<TQuery>;
+  }
+  return await query;
 }
 
 export function formatScanDispatchJobId(scanId: string, dispatchGeneration: number): string {

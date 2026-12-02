@@ -15,6 +15,7 @@ import {
   createQueuedScan,
   createQueuedScanWithOutbox,
   disconnectDatabase,
+  failQueuedScanOnDispatchExhausted,
   failScanWithLease,
   finalizeExpiredMaxAttemptOutboxCandidate,
   findExhaustedScanDispatchOutboxCandidates,
@@ -28,6 +29,7 @@ import {
   listScansByProjectInOrganization,
   loadScanExecutionTarget,
   markScanDispatchSucceeded,
+  MAX_DISPATCH_GENERATION,
   MAX_OUTBOX_ATTEMPTS,
   OrganizationModel,
   OutboxDispatchStateValue,
@@ -35,7 +37,9 @@ import {
   ProjectRepositoryConnectionModel,
   rearmScanDispatchOutbox,
   reclaimExpiredScanLease,
+  reconcileActiveScanWithPendingOutbox,
   recordScanDispatchFailure,
+  recoverExpiredScanLeaseAndOutbox,
   recoverExpiredScanLeaseCandidate,
   releaseScanLeaseForRetry,
   renewScanWorkerLease,
@@ -2979,6 +2983,840 @@ describe.skipIf(!REPLICA_URI)(
           now: t0,
         })
       ).rejects.toMatchObject({ code: 'INVALID_OUTBOX_CLAIM_TOKEN' });
+    });
+
+    it('fails queued scans on dispatch exhaustion safely, idempotently, and under concurrent races (SEC-DISP-1)', async () => {
+      const t0 = new Date('2026-11-28T15:00:00.000Z');
+      const tFail = new Date(t0.getTime() + 10_000);
+
+      // Helper to exhaust an outbox cleanly up to MAX_OUTBOX_ATTEMPTS
+      const exhaustOutbox = async (scanId: string, lastError = 'Redis ECONNREFUSED') => {
+        await ScanDispatchOutboxModel.updateOne(
+          { scanId },
+          {
+            $set: {
+              state: OutboxDispatchStateValue.EXHAUSTED,
+              attempts: MAX_OUTBOX_ATTEMPTS,
+              exhaustedAt: t0,
+              dispatchedAt: null,
+              suppressedAt: null,
+              claimToken: null,
+              lastError,
+            },
+          }
+        );
+      };
+
+      // 1. Eligible queued unleased scan with EXHAUSTED outbox -> FAILED (BROKER_UNAVAILABLE) + SUPPRESSED outbox
+      const eligible = await createQueuedScanWithOutbox({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 8001,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        createdByUserId: userA,
+        now: t0,
+      });
+      await exhaustOutbox(
+        eligible.scan.id,
+        'Failed talking to redis://user:TopSecret99!@redis.internal:6379'
+      );
+
+      // Tenant mismatch check must fail safely with NOT_FOUND and leave documents untouched
+      await expect(
+        failQueuedScanOnDispatchExhausted({
+          scanId: eligible.scan.id,
+          organizationId: orgB,
+          projectId: projectA1,
+          now: tFail,
+        })
+      ).resolves.toEqual({ status: 'NOT_FOUND' });
+
+      // Wrong generation fence -> NOT_ELIGIBLE
+      await expect(
+        failQueuedScanOnDispatchExhausted({
+          scanId: eligible.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          dispatchGeneration: 2,
+          now: tFail,
+        })
+      ).resolves.toMatchObject({
+        status: 'NOT_ELIGIBLE',
+        scan: { status: ScanLifecycleStatusValue.QUEUED, isActive: true },
+        outbox: { state: OutboxDispatchStateValue.EXHAUSTED },
+      });
+
+      // Concurrent finalization attempts race -> strictly one FAILED_EXHAUSTED and one ALREADY_TERMINAL
+      const [fin1, fin2] = await Promise.all([
+        failQueuedScanOnDispatchExhausted({
+          scanId: eligible.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          dispatchGeneration: 1,
+          now: tFail,
+        }),
+        failQueuedScanOnDispatchExhausted({
+          scanId: eligible.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          dispatchGeneration: 1,
+          now: tFail,
+        }),
+      ]);
+      expect([fin1.status, fin2.status].sort()).toEqual(['ALREADY_TERMINAL', 'FAILED_EXHAUSTED']);
+
+      const finalEligibleScan = await findScanByIdInOrganization({
+        scanId: eligible.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+      });
+      expect(finalEligibleScan?.status).toBe(ScanLifecycleStatusValue.FAILED);
+      expect(finalEligibleScan?.isActive).toBe(false);
+      expect(finalEligibleScan?.failureCode).toBe(ScanFailureCodeValue.BROKER_UNAVAILABLE);
+      expect(finalEligibleScan?.failureMessage).toContain('[REDACTED_REDIS_URL]');
+      expect(finalEligibleScan?.failureMessage).not.toContain('TopSecret99!');
+      expect(finalEligibleScan?.failedAt).toEqual(tFail);
+
+      const finalEligibleOutbox = await ScanDispatchOutboxModel.findOne({
+        scanId: eligible.scan.id,
+      })
+        .select('+claimToken')
+        .lean();
+      expect(finalEligibleOutbox?.state).toBe(OutboxDispatchStateValue.SUPPRESSED);
+      expect(finalEligibleOutbox?.claimToken).toBeNull();
+      expect(finalEligibleOutbox?.exhaustedAt).toBeNull();
+      expect(
+        (await findExhaustedScanDispatchOutboxCandidates()).some(
+          (c) => c.scanId === eligible.scan.id
+        )
+      ).toBe(false);
+
+      // Repeated call remains idempotent ALREADY_TERMINAL without changing failedAt
+      await expect(
+        failQueuedScanOnDispatchExhausted({
+          scanId: eligible.scan.id,
+          now: new Date(tFail.getTime() + 5_000),
+        })
+      ).resolves.toMatchObject({
+        status: 'ALREADY_TERMINAL',
+        scan: { status: ScanLifecycleStatusValue.FAILED, failedAt: tFail },
+        outbox: { state: OutboxDispatchStateValue.SUPPRESSED },
+      });
+
+      // 2. Already CANCELLED scan and QUEUED scan with pending cancellation must NOT be overwritten to FAILED
+      const cancelledPair = await createQueuedScanWithOutbox({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 8002,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        createdByUserId: userA,
+        now: t0,
+      });
+      await requestScanCancellation({
+        scanId: cancelledPair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        requestedByUserId: userA,
+        reason: 'User cancelled',
+        now: t0,
+      });
+      await expect(
+        failQueuedScanOnDispatchExhausted({ scanId: cancelledPair.scan.id, now: tFail })
+      ).resolves.toMatchObject({
+        status: 'ALREADY_TERMINAL',
+        scan: { status: ScanLifecycleStatusValue.CANCELLED, isActive: false },
+        outbox: { state: OutboxDispatchStateValue.SUPPRESSED },
+      });
+
+      const pendingCancelPair = await createQueuedScanWithOutbox({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 8003,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        createdByUserId: userA,
+        now: t0,
+      });
+      await ScanModel.updateOne(
+        { _id: pendingCancelPair.scan.id },
+        {
+          $set: {
+            cancellation: { requestedAt: t0, requestedByUserId: userA, reason: 'Pending cancel' },
+          },
+        }
+      );
+      await exhaustOutbox(pendingCancelPair.scan.id);
+      await expect(
+        failQueuedScanOnDispatchExhausted({ scanId: pendingCancelPair.scan.id, now: tFail })
+      ).resolves.toMatchObject({
+        status: 'CANCELLED',
+        scan: { status: ScanLifecycleStatusValue.CANCELLED, isActive: false },
+        outbox: { state: OutboxDispatchStateValue.SUPPRESSED },
+      });
+
+      // 3. Already terminal (COMPLETED) scan preserves terminal status cleanly
+      const completedPair = await createQueuedScanWithOutbox({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 8004,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        createdByUserId: userA,
+        now: t0,
+      });
+      const compClaim = await claimQueuedScanForAcquisition({
+        scanId: completedPair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        workerId: 'worker-comp',
+        now: t0,
+      });
+      if (compClaim.status !== 'CLAIMED') throw new Error('Expected CLAIMED');
+      await transitionScanToInProgress({
+        scanId: completedPair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: compClaim.leaseToken,
+        acquisition: {
+          resolvedCommitSha: 'a'.repeat(40),
+          compressedArchiveBytes: 100,
+          extractedBytes: 200,
+          extractedFileCount: 1,
+        },
+        now: t0,
+      });
+      await completeScanWithLease({
+        scanId: completedPair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: compClaim.leaseToken,
+        now: t0,
+      });
+      await expect(
+        failQueuedScanOnDispatchExhausted({ scanId: completedPair.scan.id, now: tFail })
+      ).resolves.toMatchObject({
+        status: 'ALREADY_TERMINAL',
+        scan: { status: ScanLifecycleStatusValue.COMPLETED, isActive: false },
+        outbox: { state: OutboxDispatchStateValue.SUPPRESSED },
+      });
+
+      // 4. Already active/leased scan returns NOT_ELIGIBLE without altering active execution or lease
+      const activePair = await createQueuedScanWithOutbox({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 8005,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        createdByUserId: userA,
+        now: t0,
+      });
+      const activeClaim = await claimQueuedScanForAcquisition({
+        scanId: activePair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        workerId: 'worker-active',
+        leaseDurationMs: 60_000,
+        now: t0,
+      });
+      if (activeClaim.status !== 'CLAIMED') throw new Error('Expected CLAIMED');
+      await exhaustOutbox(activePair.scan.id);
+      await expect(
+        failQueuedScanOnDispatchExhausted({ scanId: activePair.scan.id, now: tFail })
+      ).resolves.toMatchObject({
+        status: 'NOT_ELIGIBLE',
+        scan: { status: ScanLifecycleStatusValue.ACQUIRING, isActive: true },
+        outbox: { state: OutboxDispatchStateValue.EXHAUSTED },
+      });
+
+      // 5. Concurrent race: requestScanCancellation vs failQueuedScanOnDispatchExhausted
+      const racePair = await createQueuedScanWithOutbox({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 8006,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        createdByUserId: userA,
+        now: t0,
+      });
+      await exhaustOutbox(racePair.scan.id);
+
+      const [raceCancel, raceExhaust] = await Promise.all([
+        requestScanCancellation({
+          scanId: racePair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          requestedByUserId: userA,
+          now: tFail,
+        }),
+        failQueuedScanOnDispatchExhausted({
+          scanId: racePair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          now: tFail,
+        }),
+      ]);
+      const racedScan = await findScanByIdInOrganization({
+        scanId: racePair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+      });
+      const racedOutbox = await ScanDispatchOutboxModel.findOne({
+        scanId: racePair.scan.id,
+      }).lean();
+      expect(racedScan?.isActive).toBe(false);
+      expect(racedOutbox?.state).toBe(OutboxDispatchStateValue.SUPPRESSED);
+      if (raceCancel.status === 'CANCELLED_IMMEDIATELY') {
+        expect(racedScan?.status).toBe(ScanLifecycleStatusValue.CANCELLED);
+        expect(raceExhaust.status).toBe('ALREADY_TERMINAL');
+      } else {
+        expect(raceCancel.status).toBe('ALREADY_TERMINAL');
+        expect(racedScan?.status).toBe(ScanLifecycleStatusValue.FAILED);
+        expect(raceExhaust.status).toBe('FAILED_EXHAUSTED');
+      }
+    });
+
+    it('reconciles active scans with stuck PENDING outboxes safely without invalidating worker leases (SEC-DISP-5)', async () => {
+      const t0 = new Date('2026-11-28T15:10:00.000Z');
+      const tMid = new Date(t0.getTime() + 15_000);
+      const tLater = new Date(t0.getTime() + 40_000);
+
+      // 1. Dispatcher claims outbox, enqueues job, crashes before markScanDispatchSucceeded; Worker claims Scan
+      const pair = await createQueuedScanWithOutbox({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 8101,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        createdByUserId: userA,
+        now: t0,
+      });
+      const dispatchClaim = await claimPendingScanDispatch({
+        scanId: pair.scan.id,
+        dispatchGeneration: 1,
+        claimWindowMs: 30_000,
+        now: t0,
+      });
+      if (dispatchClaim.status !== 'CLAIMED') throw new Error('Expected CLAIMED');
+
+      const workerClaim = await claimQueuedScanForAcquisition({
+        scanId: pair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        workerId: 'worker-crash-recovery',
+        leaseDurationMs: 60_000,
+        now: tMid,
+      });
+      if (workerClaim.status !== 'CLAIMED') throw new Error('Expected worker CLAIMED');
+
+      // Stale generation or wrong claimToken must reject cleanly before mutating outbox
+      await expect(
+        reconcileActiveScanWithPendingOutbox({
+          scanId: pair.scan.id,
+          expectedGeneration: 2,
+          now: tLater,
+        })
+      ).resolves.toEqual({ status: 'STALE_GENERATION' });
+      await expect(
+        reconcileActiveScanWithPendingOutbox({
+          scanId: pair.scan.id,
+          expectedGeneration: 1,
+          expectedClaimToken: 'wrong_claim_token_0000000000000000',
+          now: tLater,
+        })
+      ).resolves.toEqual({ status: 'STALE_CLAIM' });
+
+      // Concurrent reconcilers race -> one RECONCILED_DISPATCHED, one ALREADY_DISPATCHED; lease untouched!
+      const [rec1, rec2] = await Promise.all([
+        reconcileActiveScanWithPendingOutbox({
+          scanId: pair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          expectedGeneration: 1,
+          now: tLater,
+        }),
+        reconcileActiveScanWithPendingOutbox({
+          scanId: pair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          expectedGeneration: 1,
+          now: tLater,
+        }),
+      ]);
+      expect([rec1.status, rec2.status].sort()).toEqual([
+        'ALREADY_DISPATCHED',
+        'RECONCILED_DISPATCHED',
+      ]);
+
+      const rawScanAfterRec = await ScanModel.findById(pair.scan.id).select('+lease.token').lean();
+      expect(rawScanAfterRec?.status).toBe(ScanLifecycleStatusValue.ACQUIRING);
+      expect(rawScanAfterRec?.lease?.token).toBe(workerClaim.leaseToken);
+      expect(rawScanAfterRec?.lease?.workerId).toBe('worker-crash-recovery');
+
+      const rawOutboxAfterRec = await ScanDispatchOutboxModel.findOne({ scanId: pair.scan.id })
+        .select('+claimToken')
+        .lean();
+      expect(rawOutboxAfterRec?.state).toBe(OutboxDispatchStateValue.DISPATCHED);
+      expect(rawOutboxAfterRec?.dispatchGeneration).toBe(1);
+      expect(rawOutboxAfterRec?.claimToken).toBeNull();
+
+      // Active worker continues cleanly through IN_PROGRESS -> COMPLETED with original leaseToken
+      await expect(
+        transitionScanToInProgress({
+          scanId: pair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: workerClaim.leaseToken,
+          acquisition: {
+            resolvedCommitSha: 'e'.repeat(40),
+            compressedArchiveBytes: 256,
+            extractedBytes: 512,
+            extractedFileCount: 5,
+          },
+          now: tLater,
+        })
+      ).resolves.toMatchObject({ status: 'UPDATED', scan: { status: 'IN_PROGRESS' } });
+
+      await expect(
+        completeScanWithLease({
+          scanId: pair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: workerClaim.leaseToken,
+          now: new Date(tLater.getTime() + 1_000),
+        })
+      ).resolves.toMatchObject({
+        status: 'UPDATED',
+        scan: { status: 'COMPLETED', isActive: false },
+      });
+
+      // 2. Concurrent race between markScanDispatchSucceeded (dispatcher) and reconcileActiveScanWithPendingOutbox (reconciler)
+      const racePair = await createQueuedScanWithOutbox({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 8102,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        createdByUserId: userA,
+        now: t0,
+      });
+      const raceDispClaim = await claimPendingScanDispatch({
+        scanId: racePair.scan.id,
+        dispatchGeneration: 1,
+        claimWindowMs: 30_000,
+        now: t0,
+      });
+      if (raceDispClaim.status !== 'CLAIMED') throw new Error('Expected CLAIMED');
+      const raceWorkerClaim = await claimQueuedScanForAcquisition({
+        scanId: racePair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        workerId: 'worker-race',
+        leaseDurationMs: 60_000,
+        now: tMid,
+      });
+      if (raceWorkerClaim.status !== 'CLAIMED') throw new Error('Expected worker CLAIMED');
+
+      const [dispFinalize, recFinalize] = await Promise.all([
+        markScanDispatchSucceeded({
+          scanId: racePair.scan.id,
+          dispatchGeneration: 1,
+          claimToken: raceDispClaim.claimToken,
+          now: tMid,
+        }),
+        reconcileActiveScanWithPendingOutbox({
+          scanId: racePair.scan.id,
+          expectedGeneration: 1,
+          now: tMid,
+        }),
+      ]);
+      if (dispFinalize.status === 'DISPATCHED') {
+        expect(recFinalize.status).toBe('ALREADY_DISPATCHED');
+      } else {
+        expect(dispFinalize.status).toBe('STALE_GENERATION');
+        expect(recFinalize.status).toBe('RECONCILED_DISPATCHED');
+      }
+      const racedRawScan = await ScanModel.findById(racePair.scan.id).select('+lease.token').lean();
+      expect(racedRawScan?.lease?.token).toBe(raceWorkerClaim.leaseToken);
+      const racedRawOutbox = await ScanDispatchOutboxModel.findOne({ scanId: racePair.scan.id })
+        .select('+claimToken')
+        .lean();
+      expect(racedRawOutbox?.state).toBe(OutboxDispatchStateValue.DISPATCHED);
+      expect(racedRawOutbox?.claimToken).toBeNull();
+
+      // 3. Does NOT rearm QUEUED scans and rejects expired active leases (NOT_ELIGIBLE)
+      const queuedPair = await createQueuedScanWithOutbox({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 8103,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        createdByUserId: userA,
+        now: t0,
+      });
+      await expect(
+        reconcileActiveScanWithPendingOutbox({ scanId: queuedPair.scan.id, now: tMid })
+      ).resolves.toMatchObject({
+        status: 'NOT_ELIGIBLE',
+        scan: { status: ScanLifecycleStatusValue.QUEUED },
+        outbox: { state: OutboxDispatchStateValue.PENDING, dispatchGeneration: 1 },
+      });
+
+      const expiredActiveClaim = await claimQueuedScanForAcquisition({
+        scanId: queuedPair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        workerId: 'worker-expiring',
+        leaseDurationMs: 5_000,
+        now: t0,
+      });
+      if (expiredActiveClaim.status !== 'CLAIMED') throw new Error('Expected CLAIMED');
+      await expect(
+        reconcileActiveScanWithPendingOutbox({
+          scanId: queuedPair.scan.id,
+          now: new Date(t0.getTime() + 10_000),
+        })
+      ).resolves.toMatchObject({
+        status: 'NOT_ELIGIBLE',
+        outbox: { state: OutboxDispatchStateValue.PENDING },
+      });
+    });
+
+    it('coordinates recoverExpiredScanLeaseAndOutbox atomically across retries, exhaustion, cancellation, concurrent sweepers, stale workers, and rollbacks', async () => {
+      const t0 = new Date('2026-11-28T15:20:00.000Z');
+      const tExpired = new Date(t0.getTime() + 30_000);
+
+      // 1. Recoverable expired IN_PROGRESS scan with retry capacity -> QUEUED + gen 2, fences stale worker, returns authoritative scanMaxAttempts
+      const retryPair = await createQueuedScanWithOutbox({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 8201,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        createdByUserId: userA,
+        maxAttempts: 5,
+        now: t0,
+      });
+      const dispClaim1 = await claimPendingScanDispatch({
+        scanId: retryPair.scan.id,
+        dispatchGeneration: 1,
+        now: t0,
+      });
+      expect(dispClaim1.status).toBe('CLAIMED');
+      if (dispClaim1.status !== 'CLAIMED') throw new Error('Expected CLAIMED');
+      expect(dispClaim1.scanMaxAttempts).toBe(5);
+
+      await markScanDispatchSucceeded({
+        scanId: retryPair.scan.id,
+        dispatchGeneration: 1,
+        claimToken: dispClaim1.claimToken,
+        now: t0,
+      });
+
+      const w1 = await claimQueuedScanForAcquisition({
+        scanId: retryPair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        workerId: 'worker-crashed-1',
+        leaseDurationMs: 5_000,
+        now: t0,
+      });
+      if (w1.status !== 'CLAIMED') throw new Error('Expected w1 CLAIMED');
+      await transitionScanToInProgress({
+        scanId: retryPair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: w1.leaseToken,
+        acquisition: {
+          resolvedCommitSha: 'f'.repeat(40),
+          compressedArchiveBytes: 512,
+          extractedBytes: 1024,
+          extractedFileCount: 10,
+        },
+        now: new Date(t0.getTime() + 1_000),
+      });
+
+      // Stale generation fence must abort BEFORE modifying expired Scan
+      await expect(
+        recoverExpiredScanLeaseAndOutbox({
+          scanId: retryPair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          expectedGeneration: 9,
+          now: tExpired,
+        })
+      ).resolves.toMatchObject({
+        status: 'STALE_OR_CONFLICT',
+        scan: { status: ScanLifecycleStatusValue.IN_PROGRESS },
+        outbox: { dispatchGeneration: 1 },
+      });
+
+      // Competing recovery processes race concurrently -> strictly ONE REQUEUED_AND_REARMED (gen 2), ONE ALREADY_HANDLED (gen 2)
+      const [coordA, coordB] = await Promise.all([
+        recoverExpiredScanLeaseAndOutbox({
+          scanId: retryPair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          expectedGeneration: 1,
+          now: tExpired,
+        }),
+        recoverExpiredScanLeaseAndOutbox({
+          scanId: retryPair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          expectedGeneration: 1,
+          now: tExpired,
+        }),
+      ]);
+      const coordWinner = coordA.status === 'REQUEUED_AND_REARMED' ? coordA : coordB;
+      const coordLoser = coordA.status === 'REQUEUED_AND_REARMED' ? coordB : coordA;
+      expect(coordWinner.status).toBe('REQUEUED_AND_REARMED');
+      expect(['ALREADY_HANDLED', 'STALE_OR_CONFLICT']).toContain(coordLoser.status);
+      expect(coordLoser.scan?.status).toBe(ScanLifecycleStatusValue.QUEUED);
+      expect(coordLoser.outbox?.dispatchGeneration).toBe(2);
+      expect(coordWinner.scan?.status).toBe(ScanLifecycleStatusValue.QUEUED);
+      expect(coordWinner.scan?.lease).toBeNull();
+      expect(coordWinner.scan?.resolvedCommitSha).toBeNull();
+      expect(coordWinner.scan?.acquisition).toBeNull();
+      expect(coordWinner.outbox?.state).toBe(OutboxDispatchStateValue.PENDING);
+      expect(coordWinner.outbox?.dispatchGeneration).toBe(2);
+      if (coordWinner.status === 'REQUEUED_AND_REARMED') {
+        expect(coordWinner.jobId).toBe(`scan-${retryPair.scan.id}-2`);
+      }
+
+      // Stale worker cannot renew, complete, fail, or cancel after atomic recovery
+      await expect(
+        renewScanWorkerLease({
+          scanId: retryPair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: w1.leaseToken,
+          now: new Date(tExpired.getTime() + 1_000),
+        })
+      ).resolves.toMatchObject({ status: 'STALE_OR_CONFLICT' });
+      await expect(
+        completeScanWithLease({
+          scanId: retryPair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: w1.leaseToken,
+          now: new Date(tExpired.getTime() + 1_000),
+        })
+      ).resolves.toMatchObject({ status: 'STALE_OR_CONFLICT' });
+      await expect(
+        failScanWithLease({
+          scanId: retryPair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: w1.leaseToken,
+          failureCode: ScanFailureCodeValue.WORKER_INTERNAL_ERROR,
+          failureMessage: 'Should be rejected after recovery',
+          now: new Date(tExpired.getTime() + 1_000),
+        })
+      ).resolves.toMatchObject({ status: 'STALE_OR_CONFLICT' });
+      await expect(
+        cancelScanWithLease({
+          scanId: retryPair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: w1.leaseToken,
+          now: new Date(tExpired.getTime() + 1_000),
+        })
+      ).resolves.toMatchObject({ status: 'STALE_OR_CONFLICT' });
+
+      // Gen 2 dispatch claim returns authoritative scanMaxAttempts = 5; old gen 1 failure rejected
+      const dispClaim2 = await claimPendingScanDispatch({
+        scanId: retryPair.scan.id,
+        dispatchGeneration: 2,
+        now: tExpired,
+      });
+      expect(dispClaim2).toMatchObject({
+        status: 'CLAIMED',
+        jobId: `scan-${retryPair.scan.id}-2`,
+        scanMaxAttempts: 5,
+      });
+      await expect(
+        recordScanDispatchFailure({
+          scanId: retryPair.scan.id,
+          dispatchGeneration: 1,
+          claimToken: dispClaim1.claimToken,
+          errorMessage: 'Stale gen 1 failure',
+          now: tExpired,
+        })
+      ).resolves.toEqual({ status: 'STALE_GENERATION' });
+
+      // 2. Expired lease at maxAttempts (1/1) -> atomic FAILED (LEASE_EXPIRED) + SUPPRESSED outbox
+      const maxPair = await createQueuedScanWithOutbox({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 8202,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.SYSTEM,
+        maxAttempts: 1,
+        now: t0,
+      });
+      const maxWorker = await claimQueuedScanForAcquisition({
+        scanId: maxPair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        workerId: 'worker-max',
+        leaseDurationMs: 2_000,
+        now: t0,
+      });
+      if (maxWorker.status !== 'CLAIMED') throw new Error('Expected CLAIMED');
+
+      const exhaustedRecovery = await recoverExpiredScanLeaseAndOutbox({
+        scanId: maxPair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        now: tExpired,
+      });
+      expect(exhaustedRecovery).toMatchObject({
+        status: 'FINALIZED_EXHAUSTED',
+        scan: {
+          status: ScanLifecycleStatusValue.FAILED,
+          isActive: false,
+          failureCode: ScanFailureCodeValue.LEASE_EXPIRED,
+        },
+        outbox: { state: OutboxDispatchStateValue.SUPPRESSED },
+      });
+
+      // 3. Cancellation concurrent with expired lease recovery -> deterministic CANCELLED + SUPPRESSED
+      const cancelRacePair = await createQueuedScanWithOutbox({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 8203,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        createdByUserId: userA,
+        maxAttempts: 3,
+        now: t0,
+      });
+      await claimQueuedScanForAcquisition({
+        scanId: cancelRacePair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        workerId: 'worker-cancel-race',
+        leaseDurationMs: 2_000,
+        now: t0,
+      });
+      const [cancelWin, recWin] = await Promise.all([
+        requestScanCancellation({
+          scanId: cancelRacePair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          requestedByUserId: userA,
+          reason: 'Concurrent cancel during atomic recovery',
+          now: tExpired,
+        }),
+        recoverExpiredScanLeaseAndOutbox({
+          scanId: cancelRacePair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          now: tExpired,
+        }),
+      ]);
+      const finalCancelRaceScan = await findScanByIdInOrganization({
+        scanId: cancelRacePair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+      });
+      const finalCancelRaceOutbox = await ScanDispatchOutboxModel.findOne({
+        scanId: cancelRacePair.scan.id,
+      }).lean();
+      expect(finalCancelRaceScan?.status).toBe(ScanLifecycleStatusValue.CANCELLED);
+      expect(finalCancelRaceScan?.isActive).toBe(false);
+      expect(finalCancelRaceOutbox?.state).toBe(OutboxDispatchStateValue.SUPPRESSED);
+      expect(['CANCELLED_IMMEDIATELY', 'CANCELLATION_REQUESTED', 'ALREADY_TERMINAL']).toContain(
+        cancelWin.status
+      );
+      expect(['FINALIZED_CANCELLED', 'REQUEUED_AND_REARMED']).toContain(recWin.status);
+
+      // 4. Transaction rollback test: simulated failure inside rearm rolls back Scan recovery cleanly
+      const rollbackPair = await createQueuedScanWithOutbox({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 8204,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        createdByUserId: userA,
+        maxAttempts: 3,
+        now: t0,
+      });
+      const rbDisp = await claimPendingScanDispatch({
+        scanId: rollbackPair.scan.id,
+        dispatchGeneration: 1,
+        now: t0,
+      });
+      if (rbDisp.status !== 'CLAIMED') throw new Error('Expected CLAIMED');
+      await markScanDispatchSucceeded({
+        scanId: rollbackPair.scan.id,
+        dispatchGeneration: 1,
+        claimToken: rbDisp.claimToken,
+        now: t0,
+      });
+      await claimQueuedScanForAcquisition({
+        scanId: rollbackPair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        workerId: 'worker-rb',
+        leaseDurationMs: 2_000,
+        now: t0,
+      });
+
+      // Failure after Scan was provisionally updated inside tx must abort and leave Scan ACQUIRING + Outbox DISPATCHED gen 1
+      await ScanDispatchOutboxModel.updateOne(
+        { scanId: rollbackPair.scan.id },
+        { $set: { dispatchGeneration: MAX_DISPATCH_GENERATION } }
+      );
+      await expect(
+        recoverExpiredScanLeaseAndOutbox({
+          scanId: rollbackPair.scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          now: tExpired,
+        })
+      ).rejects.toMatchObject({ code: 'INVALID_DISPATCH_GENERATION' });
+
+      const rolledBackScan = await findScanByIdInOrganization({
+        scanId: rollbackPair.scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+      });
+      const rolledBackOutbox = await ScanDispatchOutboxModel.findOne({
+        scanId: rollbackPair.scan.id,
+      }).lean();
+      expect(rolledBackScan?.status).toBe(ScanLifecycleStatusValue.ACQUIRING);
+      expect(rolledBackScan?.lease?.workerId).toBe('worker-rb');
+      expect(rolledBackOutbox?.state).toBe(OutboxDispatchStateValue.DISPATCHED);
+      expect(rolledBackOutbox?.dispatchGeneration).toBe(MAX_DISPATCH_GENERATION);
     });
   }
 );

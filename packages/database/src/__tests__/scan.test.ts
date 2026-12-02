@@ -8,10 +8,12 @@ import {
 } from '@vibeshield/types';
 import {
   cancelScanWithLease,
+  claimPendingScanDispatch,
   claimQueuedScanForAcquisition,
   completeAcquisitionPreparedWithLease,
   completeScanWithLease,
   createQueuedScan,
+  failQueuedScanOnDispatchExhausted,
   failScanWithLease,
   finalizeExpiredMaxAttemptOutboxCandidate,
   findExpiredActiveScanLeaseCandidates,
@@ -20,11 +22,14 @@ import {
   isValidScanLifecycleTransition,
   loadScanExecutionTarget,
   markScanDispatchSucceeded,
+  MAX_DISPATCH_GENERATION,
   MAX_OUTBOX_ATTEMPTS,
   OutboxDispatchStateValue,
   ProjectModel,
   rearmScanDispatchOutbox,
+  reconcileActiveScanWithPendingOutbox,
   recordScanDispatchFailure,
+  recoverExpiredScanLeaseAndOutbox,
   releaseScanLeaseForRetry,
   renewScanWorkerLease,
   ScanDispatchOutboxModel,
@@ -1187,6 +1192,156 @@ describe('ScanModel & Scan Lifecycle Unit Tests', () => {
         },
         expect.objectContaining({ returnDocument: 'after', runValidators: true })
       );
+    });
+
+    it('validates input bounds, tenant mismatches, and fencing tokens for failQueuedScanOnDispatchExhausted, reconcileActiveScanWithPendingOutbox, recoverExpiredScanLeaseAndOutbox, and claimPendingScanDispatch', async () => {
+      const orgId = new mongoose.Types.ObjectId().toString();
+      const otherOrgId = new mongoose.Types.ObjectId().toString();
+      const projectId = new mongoose.Types.ObjectId().toString();
+      const scanId = new mongoose.Types.ObjectId().toString();
+      const now = new Date('2026-11-28T15:00:00.000Z');
+      const outboxFindSpy = vi.spyOn(ScanDispatchOutboxModel, 'findOne');
+      const scanUpdateSpy = vi.spyOn(ScanModel, 'findOneAndUpdate');
+
+      // Input validation rejects malformed ObjectIds, generation, and claim tokens BEFORE DB queries
+      await expect(
+        failQueuedScanOnDispatchExhausted({ scanId: 'not-an-id', now })
+      ).rejects.toMatchObject({ code: 'INVALID_SCAN_IDENTIFIER' });
+      await expect(
+        failQueuedScanOnDispatchExhausted({ scanId, organizationId: 'bad-org', now })
+      ).rejects.toMatchObject({ code: 'INVALID_SCAN_IDENTIFIER' });
+      await expect(
+        failQueuedScanOnDispatchExhausted({ scanId, dispatchGeneration: 0, now })
+      ).rejects.toMatchObject({ code: 'INVALID_DISPATCH_GENERATION' });
+
+      await expect(
+        reconcileActiveScanWithPendingOutbox({ scanId: 'bad-scan', now })
+      ).rejects.toMatchObject({ code: 'INVALID_SCAN_IDENTIFIER' });
+      await expect(
+        reconcileActiveScanWithPendingOutbox({
+          scanId,
+          expectedClaimToken: 'short',
+          now,
+        })
+      ).rejects.toMatchObject({ code: 'INVALID_OUTBOX_CLAIM_TOKEN' });
+
+      await expect(
+        recoverExpiredScanLeaseAndOutbox({
+          scanId,
+          organizationId: 'bad-org',
+          projectId,
+          now,
+        })
+      ).rejects.toMatchObject({ code: 'INVALID_SCAN_IDENTIFIER' });
+      await expect(
+        recoverExpiredScanLeaseAndOutbox({
+          scanId,
+          organizationId: orgId,
+          projectId,
+          expectedGeneration: MAX_DISPATCH_GENERATION + 1,
+          now,
+        })
+      ).rejects.toMatchObject({ code: 'INVALID_DISPATCH_GENERATION' });
+
+      expect(outboxFindSpy).not.toHaveBeenCalled();
+      expect(scanUpdateSpy).not.toHaveBeenCalled();
+
+      // Tenant mismatch on failQueuedScanOnDispatchExhausted fails safely with NOT_FOUND without mutating Scan
+      makeMockSession();
+      outboxFindSpy.mockResolvedValueOnce(
+        new ScanDispatchOutboxModel({
+          scanId,
+          organizationId: orgId,
+          projectId,
+          state: OutboxDispatchStateValue.EXHAUSTED,
+          attempts: MAX_OUTBOX_ATTEMPTS,
+          dispatchGeneration: 1,
+          exhaustedAt: now,
+        }) as never
+      );
+      await expect(
+        failQueuedScanOnDispatchExhausted({
+          scanId,
+          organizationId: otherOrgId,
+          projectId,
+          now,
+        })
+      ).resolves.toEqual({ status: 'NOT_FOUND' });
+      expect(scanUpdateSpy).not.toHaveBeenCalled();
+
+      // Active scan reconciliation enforces constant-time claimToken & generation fencing
+      const outboxWithClaim = new ScanDispatchOutboxModel({
+        scanId,
+        organizationId: orgId,
+        projectId,
+        state: OutboxDispatchStateValue.PENDING,
+        attempts: 1,
+        dispatchGeneration: 2,
+        claimToken: 'expected_claim_token_abcdef1234567890',
+        nextAttemptAt: now,
+      });
+      outboxFindSpy.mockReturnValueOnce({
+        select: () => ({
+          session: async () => outboxWithClaim,
+        }),
+      } as never);
+      await expect(
+        reconcileActiveScanWithPendingOutbox({
+          scanId,
+          expectedGeneration: 1,
+          now,
+        })
+      ).resolves.toEqual({ status: 'STALE_GENERATION' });
+
+      outboxFindSpy.mockReturnValueOnce({
+        select: () => ({
+          session: async () => outboxWithClaim,
+        }),
+      } as never);
+      await expect(
+        reconcileActiveScanWithPendingOutbox({
+          scanId,
+          expectedGeneration: 2,
+          expectedClaimToken: 'wrong_claim_token_abcdef123456789012',
+          now,
+        })
+      ).resolves.toEqual({ status: 'STALE_CLAIM' });
+      expect(scanUpdateSpy).not.toHaveBeenCalled();
+
+      // claimPendingScanDispatch rejects corrupted Scan maxAttempts < 1
+      outboxFindSpy.mockResolvedValueOnce(
+        new ScanDispatchOutboxModel({
+          scanId,
+          organizationId: orgId,
+          projectId,
+          state: OutboxDispatchStateValue.PENDING,
+          attempts: 0,
+          dispatchGeneration: 1,
+          nextAttemptAt: now,
+        }) as never
+      );
+      const validQueuedScan = new ScanModel(
+        makeValidScanInput({
+          _id: scanId,
+          organizationId: orgId,
+          projectId,
+          status: ScanLifecycleStatusValue.QUEUED,
+          isActive: true,
+        })
+      );
+      vi.spyOn(ScanModel, 'findOne').mockResolvedValueOnce(validQueuedScan as never);
+      scanUpdateSpy.mockResolvedValueOnce({
+        ...validQueuedScan.toObject(),
+        maxAttempts: 0,
+      } as never);
+
+      await expect(
+        claimPendingScanDispatch({
+          scanId,
+          dispatchGeneration: 1,
+          now,
+        })
+      ).rejects.toMatchObject({ code: 'INVALID_SCAN_CONFIGURATION' });
     });
   });
 });

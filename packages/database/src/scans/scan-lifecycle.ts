@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import type { ClientSession } from 'mongoose';
 import {
   isTerminalScanLifecycleStatus,
@@ -27,7 +27,12 @@ import {
 import { ScanModel, type ScanAttributes } from '../models/scan.model.js';
 import { isValidObjectId } from '../utils/normalization.js';
 import { redactGitHubSecrets } from '../utils/redaction.js';
-import { ScanLifecycleError, suppressScanDispatchOutboxInSession } from './scan-shared.js';
+import {
+  applyOptionalSession,
+  constantTimeTokenMatch,
+  ScanLifecycleError,
+  suppressScanDispatchOutboxInSession,
+} from './scan-shared.js';
 
 export { ScanLifecycleError };
 
@@ -272,18 +277,6 @@ export async function createQueuedScan(
   }
 
   return toPublicScanRecord(created);
-}
-
-async function applyOptionalSession<TQuery>(
-  query: TQuery,
-  session?: ClientSession
-): Promise<Awaited<TQuery>> {
-  if (session && query && typeof (query as { session?: unknown }).session === 'function') {
-    return (await (
-      query as unknown as { session(s: ClientSession): Promise<Awaited<TQuery>> }
-    ).session(session)) as Awaited<TQuery>;
-  }
-  return await query;
 }
 
 /**
@@ -1326,15 +1319,6 @@ export interface VerifyScanAcquisitionAuthorizationInput {
 export type VerifyScanAcquisitionAuthorizationResult =
   | { status: 'AUTHORIZED'; context: AuthorizedScanAcquisitionContext }
   | { status: 'DENIED'; reason: ScanAcquisitionDenialReason; message: string };
-
-function constantTimeTokenMatch(expectedToken: string, providedToken: string): boolean {
-  if (expectedToken.length === 0 || providedToken.length === 0) {
-    return false;
-  }
-  const expectedDigest = createHash('sha256').update(expectedToken, 'utf8').digest();
-  const providedDigest = createHash('sha256').update(providedToken, 'utf8').digest();
-  return timingSafeEqual(expectedDigest, providedDigest);
-}
 
 /**
  * Authoritatively verifies whether a leased worker may acquire repository source code for a scan.
