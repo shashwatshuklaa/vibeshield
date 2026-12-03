@@ -12,7 +12,7 @@
     "test:integration": "node scripts/run-mongo-integration.mjs",
     "test:integration:redis": "node scripts/run-redis-integration.mjs",
     "test:watch": "vitest",
-    "typecheck": "pnpm -r --if-present run typecheck"
+    "typecheck": "pnpm --filter './packages/*' --if-present run build && pnpm -r --if-present run typecheck"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",

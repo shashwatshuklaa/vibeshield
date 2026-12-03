@@ -41,11 +41,11 @@ jobs:
       - name: Run Prettier formatting check
         run: pnpm run format:check
 
-      - name: Run TypeScript typecheck
-        run: pnpm run typecheck
-
       - name: Build workspace packages
         run: pnpm run build
+
+      - name: Run TypeScript typecheck
+        run: pnpm run typecheck
 
       - name: Run Vitest unit tests
         run: pnpm test
