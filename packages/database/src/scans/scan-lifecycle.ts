@@ -60,6 +60,7 @@ const ALLOWED_SCAN_TRANSITIONS: Readonly<
   ]),
   [ScanLifecycleStatusValue.PREPARED]: new Set<ScanLifecycleStatus>(),
   [ScanLifecycleStatusValue.IN_PROGRESS]: new Set<ScanLifecycleStatus>([
+    ScanLifecycleStatusValue.QUEUED,
     ScanLifecycleStatusValue.IN_PROGRESS,
     ScanLifecycleStatusValue.ACQUIRING,
     ScanLifecycleStatusValue.COMPLETED,
@@ -207,6 +208,28 @@ export function toPublicScanRecord(
           extractedBytes: doc.acquisition.extractedBytes,
           extractedFileCount: doc.acquisition.extractedFileCount,
           acquisitionCompletedAt: doc.acquisition.acquisitionCompletedAt,
+        }
+      : null,
+    scannerStages: Array.isArray(doc.scannerStages)
+      ? doc.scannerStages.map((stage) => ({
+          scannerName: stage.scannerName,
+          category: stage.category,
+          status: stage.status,
+          scannerVersion: stage.scannerVersion ?? null,
+          startedAt: stage.startedAt ?? null,
+          finishedAt: stage.finishedAt ?? null,
+          findingCount: stage.findingCount ?? 0,
+          failureCode: stage.failureCode ?? null,
+        }))
+      : [],
+    findingSummary: doc.findingSummary
+      ? {
+          totalFindings: doc.findingSummary.totalFindings,
+          criticalCount: doc.findingSummary.criticalCount,
+          highCount: doc.findingSummary.highCount,
+          mediumCount: doc.findingSummary.mediumCount,
+          lowCount: doc.findingSummary.lowCount,
+          infoCount: doc.findingSummary.infoCount,
         }
       : null,
     failureCode: doc.failureCode ?? null,
@@ -602,6 +625,8 @@ export async function reclaimExpiredScanLease(input: {
           resolvedCommitSha: null,
           acquisition: null,
           inProgressAt: null,
+          scannerStages: [],
+          findingSummary: null,
           lease: {
             workerId,
             token: leaseToken,
@@ -1794,12 +1819,14 @@ export type ReleaseScanLeaseForRetryResult =
   | { status: 'INVALID_TRANSITION'; currentStatus: ScanLifecycleStatus; scan: PublicScanRecord };
 
 /**
- * Voluntarily releases a leased `ACQUIRING` scan back to `QUEUED` after a retryable failure so
- * BullMQ can schedule an immediate exponential-backoff retry without waiting for lease expiry.
+ * Voluntarily releases a leased `ACQUIRING` or `IN_PROGRESS` scan back to `QUEUED` after a
+ * retryable failure so BullMQ can schedule an immediate exponential-backoff retry without waiting
+ * for lease expiry.
  *
  * Distinction across lease mechanisms:
  * - `releaseScanLeaseForRetry`: called by the active leaseholder on transient error; preserves
- *   `attemptCount` & `idempotencyKey`, clears lease/resolvedCommitSha/acquisition, moves `ACQUIRING -> QUEUED`.
+ *   `attemptCount` & `idempotencyKey`, clears lease/resolvedCommitSha/acquisition/scannerStages,
+ *   and moves `ACQUIRING` or `IN_PROGRESS` -> `QUEUED`.
  * - `reclaimExpiredScanLease`: called by another worker after `lease.expiresAt <= now` to take over execution
  *   with a rotated `lease.token` and incremented `attemptCount`.
  * - Expired-lease recovery (`recoverExpiredScanLeaseCandidate`): coordinator/sweeper primitive that finalizes
@@ -1815,13 +1842,17 @@ export async function releaseScanLeaseForRetry(input: {
   assertValidIds(input.organizationId, input.projectId, input.scanId);
   const leaseToken = assertValidLeaseToken(input.leaseToken);
   const now = input.now ?? new Date();
+  const retryableStatuses: readonly ScanLifecycleStatus[] = [
+    ScanLifecycleStatusValue.ACQUIRING,
+    ScanLifecycleStatusValue.IN_PROGRESS,
+  ];
 
   const updated = await ScanModel.findOneAndUpdate(
     {
       _id: input.scanId,
       organizationId: input.organizationId,
       projectId: input.projectId,
-      status: ScanLifecycleStatusValue.ACQUIRING,
+      status: { $in: retryableStatuses },
       isActive: true,
       'cancellation.requestedAt': null,
       'lease.token': leaseToken,
@@ -1836,6 +1867,9 @@ export async function releaseScanLeaseForRetry(input: {
         resolvedCommitSha: null,
         acquisition: null,
         acquiringAt: null,
+        inProgressAt: null,
+        scannerStages: [],
+        findingSummary: null,
       },
     },
     {
@@ -1858,7 +1892,7 @@ export async function releaseScanLeaseForRetry(input: {
   }
 
   const publicScan = toPublicScanRecord(rawDoc);
-  if (rawDoc.status !== ScanLifecycleStatusValue.ACQUIRING || !rawDoc.isActive) {
+  if (!retryableStatuses.includes(rawDoc.status) || !rawDoc.isActive) {
     return {
       status: 'INVALID_TRANSITION',
       currentStatus: rawDoc.status,
@@ -2380,6 +2414,8 @@ export async function recoverExpiredScanLeaseCandidate(
           acquisition: null,
           acquiringAt: null,
           inProgressAt: null,
+          scannerStages: [],
+          findingSummary: null,
         },
       },
       {

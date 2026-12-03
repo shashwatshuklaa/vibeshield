@@ -1,0 +1,652 @@
+import mongoose from 'mongoose';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  FindingCategoryValue,
+  FindingConfidenceValue,
+  FindingStatusValue,
+  ScanLifecycleStatusValue,
+  ScannerStageStatusValue,
+  ScanTriggerSourceValue,
+  Severity,
+} from '@vibeshield/types';
+import {
+  claimQueuedScanForAcquisition,
+  completeAcquisitionPreparedWithLease,
+  completeScanWithLease,
+  connectDatabase,
+  createQueuedScan,
+  disconnectDatabase,
+  OrganizationModel,
+  persistScanFindingsWithLease,
+  reclaimExpiredScanLease,
+  releaseScanLeaseForRetry,
+  requestScanCancellation,
+  ScanFindingOccurrenceModel,
+  ScanModel,
+  setScanResolvedCommitWithLease,
+  transitionScanToInProgress,
+  updateScanScannerStagesWithLease,
+  VulnerabilityFindingModel,
+} from '../index.js';
+
+const REPLICA_URI = process.env.MONGODB_INTEGRATION_URI;
+
+function makeFindingInput(overrides: Record<string, unknown> = {}) {
+  return {
+    fingerprint: '1'.repeat(64),
+    scannerName: 'semgrep',
+    scannerVersion: '1.99.0',
+    ruleId: 'javascript.lang.security.audit.sqli',
+    category: FindingCategoryValue.SAST,
+    severity: Severity.HIGH,
+    confidence: FindingConfidenceValue.HIGH,
+    title: 'Potential SQL injection',
+    description: 'Untrusted input reaches database query.',
+    cweIds: ['CWE-89'],
+    cveIds: [],
+    references: ['https://cwe.mitre.org/data/definitions/89.html'],
+    location: {
+      filePath: 'src/db/query.ts',
+      startLine: 15,
+      endLine: 18,
+      startColumn: 3,
+      endColumn: 40,
+    },
+    evidence: {
+      redactedExcerpt: 'db.query(`SELECT * FROM users WHERE id = ${userId}`)',
+      digestSha256: '2'.repeat(64),
+    },
+    ...overrides,
+  };
+}
+
+describe.skipIf(!REPLICA_URI)(
+  'Scan Lifecycle IN_PROGRESS Retry & Normalized Finding Persistence Integration Tests',
+  () => {
+    let orgA: string;
+    let orgB: string;
+    let projectA1: string;
+    let projectA2: string;
+    let connA1: string;
+
+    beforeAll(async () => {
+      await connectDatabase(REPLICA_URI!, { serverSelectionTimeoutMS: 10_000 });
+      await Promise.all([
+        OrganizationModel.syncIndexes(),
+        ScanModel.syncIndexes(),
+        VulnerabilityFindingModel.syncIndexes(),
+        ScanFindingOccurrenceModel.syncIndexes(),
+      ]);
+    });
+
+    beforeEach(async () => {
+      await Promise.all([
+        OrganizationModel.deleteMany({}),
+        ScanModel.deleteMany({}),
+        VulnerabilityFindingModel.deleteMany({}),
+        ScanFindingOccurrenceModel.deleteMany({}),
+      ]);
+
+      const creatorId = new mongoose.Types.ObjectId();
+      const [createdOrgA, createdOrgB] = await OrganizationModel.create([
+        { name: 'Finding Org A', slug: 'finding-org-a', createdBy: creatorId },
+        { name: 'Finding Org B', slug: 'finding-org-b', createdBy: creatorId },
+      ]);
+      orgA = createdOrgA!._id.toString();
+      orgB = createdOrgB!._id.toString();
+      projectA1 = new mongoose.Types.ObjectId().toString();
+      projectA2 = new mongoose.Types.ObjectId().toString();
+      connA1 = new mongoose.Types.ObjectId().toString();
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    afterAll(async () => {
+      await disconnectDatabase();
+    });
+
+    async function createInProgressScan(
+      t0: Date,
+      options: { branch?: string; maxAttempts?: number; idempotencyKey?: string } = {}
+    ) {
+      const scan = await createQueuedScan({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 2001,
+        requestedRef: options.branch ?? 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        maxAttempts: options.maxAttempts ?? 3,
+        idempotencyKey: options.idempotencyKey ?? null,
+        now: t0,
+      });
+
+      const claimed = await claimQueuedScanForAcquisition({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        workerId: 'security-worker-1',
+        leaseDurationMs: 60_000,
+        now: t0,
+      });
+      if (claimed.status !== 'CLAIMED') {
+        throw new Error(`Expected CLAIMED, got ${claimed.status}`);
+      }
+
+      const sha = 'a'.repeat(40);
+      await setScanResolvedCommitWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: claimed.leaseToken,
+        resolvedCommitSha: sha,
+        now: t0,
+      });
+
+      const progressed = await transitionScanToInProgress({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: claimed.leaseToken,
+        acquisition: {
+          resolvedCommitSha: sha,
+          compressedArchiveBytes: 1024,
+          extractedBytes: 4096,
+          extractedFileCount: 12,
+        },
+        now: t0,
+      });
+      if (progressed.status !== 'UPDATED') {
+        throw new Error(`Expected UPDATED, got ${progressed.status}`);
+      }
+
+      return { scan: progressed.scan, leaseToken: claimed.leaseToken };
+    }
+
+    it('creates unique compound indexes on VulnerabilityFindingModel and ScanFindingOccurrenceModel', async () => {
+      const vfIndexes = await VulnerabilityFindingModel.collection.indexes();
+      expect(vfIndexes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'vuln_findings_org_project_branch_fp_unique',
+            unique: true,
+            key: { organizationId: 1, projectId: 1, branchKey: 1, fingerprint: 1 },
+          }),
+          expect.objectContaining({ name: 'vuln_findings_org_project_triage_idx' }),
+          expect.objectContaining({ name: 'vuln_findings_org_latest_scan_idx' }),
+        ])
+      );
+
+      const occIndexes = await ScanFindingOccurrenceModel.collection.indexes();
+      expect(occIndexes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'scan_occurrences_org_scan_fp_unique',
+            unique: true,
+            key: { organizationId: 1, scanId: 1, fingerprint: 1 },
+          }),
+          expect.objectContaining({ name: 'scan_occurrences_org_scan_sev_idx' }),
+          expect.objectContaining({ name: 'scan_occurrences_org_finding_idx' }),
+        ])
+      );
+    });
+
+    it('supports releaseScanLeaseForRetry from IN_PROGRESS, rejects stale/cancelled/terminal scans, and preserves PREPARED', async () => {
+      const t0 = new Date('2026-12-03T12:00:00.000Z');
+      const { scan, leaseToken } = await createInProgressScan(t0, {
+        maxAttempts: 3,
+        idempotencyKey: 'in-progress-retry-key',
+      });
+
+      const stageUpdate = await updateScanScannerStagesWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken,
+        expectedAttemptCount: 1,
+        stages: [
+          {
+            scannerName: 'semgrep',
+            category: FindingCategoryValue.SAST,
+            status: ScannerStageStatusValue.RUNNING,
+            scannerVersion: '1.99.0',
+            startedAt: t0,
+            finishedAt: null,
+            findingCount: 0,
+            failureCode: null,
+          },
+        ],
+        now: new Date(t0.getTime() + 500),
+      });
+      expect(stageUpdate.status).toBe('UPDATED');
+
+      // Wrong lease token cannot release IN_PROGRESS
+      await expect(
+        releaseScanLeaseForRetry({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: 'wrong_lease_token_1234567890',
+          now: new Date(t0.getTime() + 1_000),
+        })
+      ).resolves.toMatchObject({ status: 'STALE_OR_CONFLICT' });
+
+      // Valid lease token releases IN_PROGRESS -> QUEUED and resets stage/acquisition fields
+      const released = await releaseScanLeaseForRetry({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken,
+        now: new Date(t0.getTime() + 1_500),
+      });
+      expect(released.status).toBe('RELEASED');
+      if (released.status === 'RELEASED') {
+        expect(released.scan.status).toBe(ScanLifecycleStatusValue.QUEUED);
+        expect(released.scan.isActive).toBe(true);
+        expect(released.scan.attemptCount).toBe(1);
+        expect(released.scan.resolvedCommitSha).toBeNull();
+        expect(released.scan.inProgressAt).toBeNull();
+        expect(released.scan.scannerStages).toEqual([]);
+        expect(released.scan.findingSummary).toBeNull();
+        expect(released.scan.lease).toBeNull();
+      }
+
+      // Re-claim into IN_PROGRESS, request cancellation -> releaseScanLeaseForRetry returns CANCEL_REQUESTED
+      const attempt2 = await claimQueuedScanForAcquisition({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        workerId: 'security-worker-1',
+        leaseDurationMs: 60_000,
+        now: new Date(t0.getTime() + 2_000),
+      });
+      expect(attempt2.status).toBe('CLAIMED');
+      if (attempt2.status !== 'CLAIMED') return;
+
+      await setScanResolvedCommitWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: attempt2.leaseToken,
+        resolvedCommitSha: 'a'.repeat(40),
+        now: new Date(t0.getTime() + 2_100),
+      });
+      await transitionScanToInProgress({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: attempt2.leaseToken,
+        acquisition: {
+          resolvedCommitSha: 'a'.repeat(40),
+          compressedArchiveBytes: 100,
+          extractedBytes: 200,
+          extractedFileCount: 2,
+        },
+        now: new Date(t0.getTime() + 2_200),
+      });
+      await requestScanCancellation({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        reason: 'Stop scan',
+        now: new Date(t0.getTime() + 2_300),
+      });
+
+      await expect(
+        releaseScanLeaseForRetry({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: attempt2.leaseToken,
+          now: new Date(t0.getTime() + 2_400),
+        })
+      ).resolves.toMatchObject({ status: 'CANCEL_REQUESTED' });
+
+      // PREPARED terminal compatibility preserved and cannot be released for retry
+      const prepScan = await createQueuedScan({
+        organizationId: orgA,
+        projectId: projectA1,
+        repositoryConnectionId: connA1,
+        githubInstallationId: 1001,
+        githubRepositoryId: 2001,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        now: t0,
+      });
+      const prepClaim = await claimQueuedScanForAcquisition({
+        scanId: prepScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        workerId: 'security-worker-1',
+        leaseDurationMs: 60_000,
+        now: t0,
+      });
+      if (prepClaim.status !== 'CLAIMED') return;
+      await setScanResolvedCommitWithLease({
+        scanId: prepScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: prepClaim.leaseToken,
+        resolvedCommitSha: 'b'.repeat(40),
+        now: t0,
+      });
+      const prepared = await completeAcquisitionPreparedWithLease({
+        scanId: prepScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: prepClaim.leaseToken,
+        acquisition: { compressedArchiveBytes: 10, extractedBytes: 20, extractedFileCount: 1 },
+        now: t0,
+      });
+      expect(prepared.status).toBe('PREPARED');
+      await expect(
+        releaseScanLeaseForRetry({
+          scanId: prepScan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: prepClaim.leaseToken,
+          now: t0,
+        })
+      ).resolves.toMatchObject({
+        status: 'INVALID_TRANSITION',
+        currentStatus: ScanLifecycleStatusValue.PREPARED,
+      });
+    });
+
+    it('persists findings idempotently across duplicates, isolates branches, and reopens RESOLVED findings', async () => {
+      const t0 = new Date('2026-12-03T12:10:00.000Z');
+      const { scan: scan1, leaseToken: token1 } = await createInProgressScan(t0, {
+        branch: 'main',
+      });
+
+      const f1 = makeFindingInput({ fingerprint: '1'.repeat(64), severity: Severity.HIGH });
+      const f2 = makeFindingInput({
+        fingerprint: '3'.repeat(64),
+        scannerName: 'gitleaks',
+        scannerVersion: null,
+        ruleId: 'generic-secret',
+        category: FindingCategoryValue.SECRET,
+        severity: Severity.CRITICAL,
+        confidence: null,
+        title: 'Secret token pattern',
+        location: { filePath: 'src/env.ts', startLine: 3, endLine: 3 },
+        evidence: { redactedExcerpt: 'KEY="ghp_[REDACTED]"', digestSha256: '4'.repeat(64) },
+      });
+
+      const firstPersist = await persistScanFindingsWithLease({
+        scanId: scan1.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: token1,
+        expectedAttemptCount: 1,
+        findings: [f1, f2] as never,
+        now: t0,
+      });
+      expect(firstPersist.status).toBe('PERSISTED');
+      if (firstPersist.status === 'PERSISTED') {
+        expect(firstPersist.persistedCount).toBe(2);
+        expect(firstPersist.findingSummary).toEqual({
+          totalFindings: 2,
+          criticalCount: 1,
+          highCount: 1,
+          mediumCount: 0,
+          lowCount: 0,
+          infoCount: 0,
+        });
+      }
+
+      // Idempotent duplicate persistence call within the same scan
+      const dupPersist = await persistScanFindingsWithLease({
+        scanId: scan1.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: token1,
+        expectedAttemptCount: 1,
+        findings: [f1, f2] as never,
+        now: new Date(t0.getTime() + 1_000),
+      });
+      expect(dupPersist.status).toBe('PERSISTED');
+      expect(await VulnerabilityFindingModel.countDocuments({ organizationId: orgA })).toBe(2);
+      expect(await ScanFindingOccurrenceModel.countDocuments({ organizationId: orgA })).toBe(2);
+
+      await expect(
+        ScanFindingOccurrenceModel.updateOne(
+          { organizationId: orgA, scanId: scan1.id },
+          { $set: { title: 'mutated' } }
+        )
+      ).rejects.toThrow(/immutable/i);
+
+      await completeScanWithLease({
+        scanId: scan1.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: token1,
+        now: new Date(t0.getTime() + 2_000),
+      });
+
+      // Mark f1 RESOLVED and f2 DISMISSED on main
+      await VulnerabilityFindingModel.updateOne(
+        {
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: '1'.repeat(64),
+        },
+        {
+          $set: { status: FindingStatusValue.RESOLVED, resolvedAt: new Date(t0.getTime() + 3_000) },
+        }
+      );
+      await VulnerabilityFindingModel.updateOne(
+        {
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: '3'.repeat(64),
+        },
+        { $set: { status: FindingStatusValue.DISMISSED } }
+      );
+
+      // Scan 2 on main re-detects f1 (reopens RESOLVED -> OPEN) and f2 (preserves DISMISSED)
+      const t2 = new Date(t0.getTime() + 10_000);
+      const { scan: scan2, leaseToken: token2 } = await createInProgressScan(t2, {
+        branch: 'main',
+      });
+      const secondPersist = await persistScanFindingsWithLease({
+        scanId: scan2.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: token2,
+        findings: [f1, f2] as never,
+        now: t2,
+      });
+      expect(secondPersist.status).toBe('PERSISTED');
+
+      const mainF1 = await VulnerabilityFindingModel.findOne({
+        organizationId: orgA,
+        projectId: projectA1,
+        branchKey: 'main',
+        fingerprint: '1'.repeat(64),
+      }).lean();
+      const mainF2 = await VulnerabilityFindingModel.findOne({
+        organizationId: orgA,
+        projectId: projectA1,
+        branchKey: 'main',
+        fingerprint: '3'.repeat(64),
+      }).lean();
+      expect(mainF1?.status).toBe(FindingStatusValue.OPEN);
+      expect(mainF1?.resolvedAt).toBeNull();
+      expect(mainF1?.firstDetectedScanId?.toString()).toBe(scan1.id);
+      expect(mainF1?.latestScanId?.toString()).toBe(scan2.id);
+      expect(mainF2?.status).toBe(FindingStatusValue.DISMISSED);
+
+      // Scan 3 on feature branch creates separate branch-scoped VulnerabilityFinding
+      const t3 = new Date(t0.getTime() + 20_000);
+      const { scan: scan3, leaseToken: token3 } = await createInProgressScan(t3, {
+        branch: 'feature/auth',
+      });
+      await persistScanFindingsWithLease({
+        scanId: scan3.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: token3,
+        findings: [f1] as never,
+        now: t3,
+      });
+      expect(await VulnerabilityFindingModel.countDocuments({ organizationId: orgA })).toBe(3);
+      expect(await ScanFindingOccurrenceModel.countDocuments({ organizationId: orgA })).toBe(5);
+    });
+
+    it('blocks cross-organization, wrong-project, stale-attempt, expired-lease, and concurrent cancel writes', async () => {
+      const t0 = new Date('2026-12-03T12:20:00.000Z');
+      const { scan, leaseToken } = await createInProgressScan(t0);
+      const finding = makeFindingInput();
+
+      // Cross-org & wrong-project rejection
+      await expect(
+        persistScanFindingsWithLease({
+          scanId: scan.id,
+          organizationId: orgB,
+          projectId: projectA1,
+          leaseToken,
+          findings: [finding] as never,
+          now: t0,
+        })
+      ).resolves.toMatchObject({ status: 'NOT_FOUND' });
+
+      await expect(
+        persistScanFindingsWithLease({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA2,
+          leaseToken,
+          findings: [finding] as never,
+          now: t0,
+        })
+      ).resolves.toMatchObject({ status: 'NOT_FOUND' });
+
+      // Stale attemptCount rejection
+      await expect(
+        persistScanFindingsWithLease({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken,
+          expectedAttemptCount: 2,
+          findings: [finding] as never,
+          now: t0,
+        })
+      ).resolves.toMatchObject({ status: 'STALE_OR_CONFLICT' });
+
+      // Expired lease before reclaim -> STALE_OR_CONFLICT
+      await expect(
+        persistScanFindingsWithLease({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken,
+          findings: [finding] as never,
+          now: new Date(t0.getTime() + 61_000),
+        })
+      ).resolves.toMatchObject({ status: 'STALE_OR_CONFLICT' });
+
+      // Expired lease -> reclaimed by worker 2 -> worker 1 token permanently fenced across ACQUIRING & IN_PROGRESS
+      const reclaimed = await reclaimExpiredScanLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        workerId: 'security-worker-2',
+        leaseDurationMs: 60_000,
+        now: new Date(t0.getTime() + 61_000),
+      });
+      expect(reclaimed.status).toBe('RECLAIMED');
+      if (reclaimed.status !== 'RECLAIMED') return;
+
+      await expect(
+        persistScanFindingsWithLease({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken,
+          findings: [finding] as never,
+          now: new Date(t0.getTime() + 62_000),
+        })
+      ).resolves.toMatchObject({
+        status: 'INVALID_SCAN_STATE',
+        currentStatus: ScanLifecycleStatusValue.ACQUIRING,
+      });
+
+      const sha2 = 'd'.repeat(40);
+      await setScanResolvedCommitWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: reclaimed.leaseToken,
+        resolvedCommitSha: sha2,
+        now: new Date(t0.getTime() + 62_000),
+      });
+      await transitionScanToInProgress({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: reclaimed.leaseToken,
+        acquisition: {
+          resolvedCommitSha: sha2,
+          compressedArchiveBytes: 512,
+          extractedBytes: 2048,
+          extractedFileCount: 6,
+        },
+        now: new Date(t0.getTime() + 62_000),
+      });
+
+      await expect(
+        persistScanFindingsWithLease({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken,
+          findings: [finding] as never,
+          now: new Date(t0.getTime() + 62_500),
+        })
+      ).resolves.toMatchObject({ status: 'STALE_OR_CONFLICT' });
+      expect(await VulnerabilityFindingModel.countDocuments({ organizationId: orgA })).toBe(0);
+      expect(await ScanFindingOccurrenceModel.countDocuments({ organizationId: orgA })).toBe(0);
+
+      // Concurrent Promise.all race: persistScanFindingsWithLease vs requestScanCancellation
+      const tRace = new Date(t0.getTime() + 70_000);
+      const { scan: raceScan, leaseToken: raceToken } = await createInProgressScan(tRace);
+      const [persistOutcome, cancelOutcome] = await Promise.all([
+        persistScanFindingsWithLease({
+          scanId: raceScan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: raceToken,
+          findings: [finding] as never,
+          now: tRace,
+        }),
+        requestScanCancellation({
+          scanId: raceScan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          reason: 'Concurrent cancel',
+          now: tRace,
+        }),
+      ]);
+
+      expect(cancelOutcome.status).toBe('CANCELLATION_REQUESTED');
+      expect(['PERSISTED', 'CANCEL_REQUESTED', 'STALE_OR_CONFLICT']).toContain(
+        persistOutcome.status
+      );
+      if (persistOutcome.status !== 'PERSISTED') {
+        expect(
+          await ScanFindingOccurrenceModel.countDocuments({
+            organizationId: orgA,
+            scanId: raceScan.id,
+          })
+        ).toBe(0);
+      }
+    });
+  }
+);

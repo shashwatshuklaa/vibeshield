@@ -1,13 +1,21 @@
 import { Schema, type HydratedDocument, type Model, type Types } from 'mongoose';
 import {
+  FINDING_CATEGORIES,
+  isSafeScannerIdentifier,
   isTerminalScanLifecycleStatus,
+  MAX_FINDING_SCANNER_VERSION_LENGTH,
+  MAX_SCANNER_STAGES_PER_SCAN,
   SCAN_FAILURE_CODES,
   SCAN_LIFECYCLE_STATUSES,
   SCAN_TRIGGER_SOURCES,
+  SCANNER_STAGE_STATUSES,
   ScanLifecycleStatusValue,
+  ScannerStageStatusValue,
+  type FindingCategory,
   type ScanFailureCode,
   type ScanLifecycleStatus,
   type ScanTriggerSource,
+  type ScannerStageStatus,
 } from '@vibeshield/types';
 import { redactMongoUri } from '../connection.js';
 import { getOrCreateModel } from '../utils/normalization.js';
@@ -114,6 +122,26 @@ export interface ScanAcquisitionAttributes {
   acquisitionCompletedAt: Date;
 }
 
+export interface ScanScannerStageAttributes {
+  scannerName: string;
+  category: FindingCategory;
+  status: ScannerStageStatus;
+  scannerVersion: string | null;
+  startedAt: Date | null;
+  finishedAt: Date | null;
+  findingCount: number;
+  failureCode: string | null;
+}
+
+export interface ScanFindingSummaryAttributes {
+  totalFindings: number;
+  criticalCount: number;
+  highCount: number;
+  mediumCount: number;
+  lowCount: number;
+  infoCount: number;
+}
+
 export interface ScanAttributes {
   organizationId: Types.ObjectId;
   projectId: Types.ObjectId;
@@ -135,6 +163,8 @@ export interface ScanAttributes {
   lease: ScanWorkerLeaseAttributes | null;
   cancellation: ScanCancellationAttributes;
   acquisition: ScanAcquisitionAttributes | null;
+  scannerStages: ScanScannerStageAttributes[];
+  findingSummary: ScanFindingSummaryAttributes | null;
   failureCode: ScanFailureCode | null;
   failureMessage: string | null;
   queuedAt: Date;
@@ -255,6 +285,135 @@ const scanAcquisitionSchema = new Schema<ScanAcquisitionAttributes>(
     acquisitionCompletedAt: {
       type: Date,
       required: [true, 'Acquisition completion timestamp is required'],
+    },
+  },
+  {
+    _id: false,
+    strict: 'throw',
+  }
+);
+
+const SAFE_STAGE_FAILURE_CODE_REGEX = /^[A-Z0-9_]{1,64}$/;
+
+const scanScannerStageSchema = new Schema<ScanScannerStageAttributes>(
+  {
+    scannerName: {
+      type: String,
+      required: [true, 'Scanner name is required for a scanner stage'],
+      trim: true,
+      lowercase: true,
+      validate: {
+        validator: isSafeScannerIdentifier,
+        message: 'Scanner name must be a bounded lowercase identifier',
+      },
+    },
+    category: {
+      type: String,
+      required: [true, 'Scanner category is required'],
+      enum: {
+        values: FINDING_CATEGORIES,
+        message: 'Invalid scanner finding category',
+      },
+    },
+    status: {
+      type: String,
+      required: true,
+      enum: {
+        values: SCANNER_STAGE_STATUSES,
+        message: 'Invalid scanner stage status',
+      },
+      default: ScannerStageStatusValue.PENDING,
+    },
+    scannerVersion: {
+      type: String,
+      default: null,
+      trim: true,
+      maxlength: [
+        MAX_FINDING_SCANNER_VERSION_LENGTH,
+        `Scanner version cannot exceed ${MAX_FINDING_SCANNER_VERSION_LENGTH} characters`,
+      ],
+      validate: {
+        validator: (value: unknown) =>
+          value === null ||
+          (typeof value === 'string' &&
+            value.length >= 1 &&
+            !hasControlCharacter(value) &&
+            !INLINE_SECRET_CHECK_REGEX.test(value)),
+        message: 'Scanner version contains invalid or disallowed characters',
+      },
+    },
+    startedAt: {
+      type: Date,
+      default: null,
+    },
+    finishedAt: {
+      type: Date,
+      default: null,
+    },
+    findingCount: {
+      type: Number,
+      required: true,
+      default: 0,
+      validate: {
+        validator: isNonNegativeInt,
+        message: 'Stage finding count must be a non-negative integer',
+      },
+    },
+    failureCode: {
+      type: String,
+      default: null,
+      trim: true,
+      validate: {
+        validator: (value: unknown) =>
+          value === null ||
+          (typeof value === 'string' && SAFE_STAGE_FAILURE_CODE_REGEX.test(value)),
+        message: 'Stage failure code must be null or an uppercase identifier',
+      },
+    },
+  },
+  {
+    _id: false,
+    strict: 'throw',
+  }
+);
+
+const scanFindingSummarySchema = new Schema<ScanFindingSummaryAttributes>(
+  {
+    totalFindings: {
+      type: Number,
+      required: true,
+      default: 0,
+      validate: { validator: isNonNegativeInt, message: 'totalFindings must be non-negative int' },
+    },
+    criticalCount: {
+      type: Number,
+      required: true,
+      default: 0,
+      validate: { validator: isNonNegativeInt, message: 'criticalCount must be non-negative int' },
+    },
+    highCount: {
+      type: Number,
+      required: true,
+      default: 0,
+      validate: { validator: isNonNegativeInt, message: 'highCount must be non-negative int' },
+    },
+    mediumCount: {
+      type: Number,
+      required: true,
+      default: 0,
+      validate: { validator: isNonNegativeInt, message: 'mediumCount must be non-negative int' },
+    },
+    lowCount: {
+      type: Number,
+      required: true,
+      default: 0,
+      validate: { validator: isNonNegativeInt, message: 'lowCount must be non-negative int' },
+    },
+    infoCount: {
+      type: Number,
+      required: true,
+      default: 0,
+      validate: { validator: isNonNegativeInt, message: 'infoCount must be non-negative int' },
     },
   },
   {
@@ -424,6 +583,19 @@ export const scanSchema = new Schema<ScanAttributes>(
     },
     acquisition: {
       type: scanAcquisitionSchema,
+      default: null,
+    },
+    scannerStages: {
+      type: [scanScannerStageSchema],
+      default: () => [],
+      validate: {
+        validator: (value: unknown) =>
+          Array.isArray(value) && value.length <= MAX_SCANNER_STAGES_PER_SCAN,
+        message: `Scanner stages cannot exceed ${MAX_SCANNER_STAGES_PER_SCAN} entries`,
+      },
+    },
+    findingSummary: {
+      type: scanFindingSummarySchema,
       default: null,
     },
     failureCode: {

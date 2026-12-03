@@ -1,6 +1,7 @@
 // Enums
 export * from './enums/severity.js';
 export * from './enums/scan-status.js';
+export * from './enums/finding.js';
 
 // Entities
 export * from './entities/project.js';

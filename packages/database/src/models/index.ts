@@ -138,3 +138,31 @@ export {
   type ScanDispatchOutboxAttributes,
   type ScanDispatchOutboxDocument,
 } from './scan-dispatch-outbox.model.js';
+
+export {
+  FINDING_INLINE_SECRET_REGEX,
+  containsPlaintextSecretPattern,
+  scannerIdentitySchema,
+  findingLocationSchema,
+  findingEvidenceSchema,
+  toPublicScannerIdentity,
+  toPublicFindingLocation,
+  toPublicFindingEvidence,
+  type ScannerIdentityAttributes,
+  type FindingLocationAttributes,
+  type FindingEvidenceAttributes,
+} from './finding-shared.js';
+
+export {
+  vulnerabilityFindingSchema,
+  VulnerabilityFindingModel,
+  type VulnerabilityFindingAttributes,
+  type VulnerabilityFindingDocument,
+} from './vulnerability-finding.model.js';
+
+export {
+  scanFindingOccurrenceSchema,
+  ScanFindingOccurrenceModel,
+  type ScanFindingOccurrenceAttributes,
+  type ScanFindingOccurrenceDocument,
+} from './scan-finding-occurrence.model.js';
