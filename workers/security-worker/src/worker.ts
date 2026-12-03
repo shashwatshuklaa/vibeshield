@@ -1,6 +1,7 @@
 import { pathToFileURL } from 'node:url';
 import { extractRedisUrlPassword } from '@vibeshield/queue';
 import { loadWorkerConfig, type WorkerConfig } from './config/env.js';
+import { requireInternalAcquisitionConfig } from './acquisition/internal-acquisition-client.js';
 import {
   createSecurityWorkerRuntime,
   hasSecurityScanProcessor,
@@ -41,6 +42,10 @@ export async function startSecurityWorkerHost<TResult = unknown>(
   const canUseDefaultAcquisitionProcessor =
     config.internalApiBaseUrl !== undefined && config.internalWorkerAuthSecret !== undefined;
 
+  if (canUseDefaultAcquisitionProcessor) {
+    requireInternalAcquisitionConfig(config);
+  }
+
   const runtime = createSecurityWorkerRuntime({
     config,
     processor: options.processor,
@@ -50,33 +55,14 @@ export async function startSecurityWorkerHost<TResult = unknown>(
             shutdownSignal: AbortSignal;
             workerId: string;
             workerWorkspaceDir?: string;
-          }) => {
-            const fallbackProcessor = createScanAcquisitionProcessor({
+          }) =>
+            createScanAcquisitionProcessor({
               config,
               workerId: context.workerId,
+              workerWorkspaceDir: context.workerWorkspaceDir,
               logger,
               shutdownSignal: context.shutdownSignal,
-            });
-            let activeProcessor: typeof fallbackProcessor | null = null;
-
-            return ((
-              innerPayload: Parameters<SecurityScanJobProcessor>[0],
-              innerJob: Parameters<SecurityScanJobProcessor>[1]
-            ) => {
-              if (!activeProcessor) {
-                activeProcessor = context.workerWorkspaceDir
-                  ? createScanAcquisitionProcessor({
-                      config,
-                      workerId: context.workerId,
-                      workerWorkspaceDir: context.workerWorkspaceDir,
-                      logger,
-                      shutdownSignal: context.shutdownSignal,
-                    })
-                  : fallbackProcessor;
-              }
-              return activeProcessor(innerPayload, innerJob as never);
-            }) as unknown as SecurityScanJobProcessor<TResult>;
-          },
+            }) as unknown as SecurityScanJobProcessor<TResult>,
         }
       : {}),
     logger,

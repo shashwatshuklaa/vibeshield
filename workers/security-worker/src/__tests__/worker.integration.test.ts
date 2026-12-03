@@ -727,5 +727,49 @@ describe.skipIf(!REPLICA_URI)(
         await rm(sharedRoot, { recursive: true, force: true }).catch(() => undefined);
       }
     });
+
+    it('handles real MongoDB Promise.all race between requestScanCancellation and INVALID_BINDING finalization (REAUDIT-WRK-004)', async () => {
+      const ctx = await seedScanContext();
+
+      // Archive the parent project so loadScanExecutionTarget returns INVALID_BINDING (PROJECT_ARCHIVED)
+      await ProjectModel.updateOne({ _id: ctx.projectId }, { $set: { archivedAt: new Date() } });
+
+      const processor = createScanAcquisitionProcessor({
+        config: buildConfig(),
+        workerId: 'worker-invalid-race-1',
+        acquisitionClient: {
+          acquireRepositoryArchive: async () => {
+            throw new Error('Should not acquire archive on INVALID_BINDING');
+          },
+        },
+      });
+
+      const [workerOutcome, cancelOutcome] = await Promise.all([
+        processor({ scanId: ctx.scanId }, makeFakeJob(ctx.scanId)).catch((err) => err),
+        requestScanCancellation({
+          scanId: ctx.scanId,
+          organizationId: ctx.orgId,
+          projectId: ctx.projectId,
+          requestedByUserId: ctx.userId,
+          reason: 'Race cancel during invalid binding check',
+        }),
+      ]);
+
+      const finalScan = await ScanModel.findById(ctx.scanId).lean();
+      expect(finalScan?.isActive).toBe(false);
+      expect(finalScan?.lease).toBeNull();
+
+      if (finalScan?.status === ScanLifecycleStatusValue.CANCELLED) {
+        expect(workerOutcome).toEqual({ status: 'CANCELLED', scanId: ctx.scanId });
+      } else {
+        expect(finalScan?.status).toBe(ScanLifecycleStatusValue.FAILED);
+        expect(finalScan?.failureCode).toBe(ScanFailureCodeValue.PROJECT_ARCHIVED);
+        expect(workerOutcome).toBeInstanceOf(UnrecoverableError);
+        expect(cancelOutcome.status).toBe('ALREADY_TERMINAL');
+      }
+
+      const outbox = await ScanDispatchOutboxModel.findOne({ scanId: ctx.scanId }).lean();
+      expect(outbox?.state).toBe(OutboxDispatchStateValue.SUPPRESSED);
+    });
   }
 );

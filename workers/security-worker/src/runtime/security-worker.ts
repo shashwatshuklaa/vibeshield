@@ -209,6 +209,20 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
   let shutdownAbortController = new AbortController();
   let workspaceOwnership: WorkerWorkspaceOwnershipHandle | null = null;
 
+  const assertProcessorConfigured = (): void => {
+    const hasConfigured =
+      typeof options.processor === 'function' ||
+      typeof options.processorFactory === 'function' ||
+      typeof registeredScanProcessor === 'function';
+    if (!hasConfigured) {
+      throw new SecurityWorkerError(
+        'Refusing to start security worker without an explicitly registered scan job processor.',
+        'NO_PROCESSOR_REGISTERED',
+        secretValues
+      );
+    }
+  };
+
   const resolveProcessor = (): SecurityScanJobProcessor<TResult> => {
     const candidate =
       options.processor ??
@@ -216,9 +230,7 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
         ? options.processorFactory({
             shutdownSignal: shutdownAbortController.signal,
             workerId,
-            get workerWorkspaceDir() {
-              return workspaceOwnership?.workerWorkspaceDir;
-            },
+            workerWorkspaceDir: workspaceOwnership?.workerWorkspaceDir,
           })
         : null) ??
       (registeredScanProcessor as SecurityScanJobProcessor<TResult> | null);
@@ -263,13 +275,8 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
         shutdownAbortController = new AbortController();
       }
 
-      const processor = resolveProcessor();
+      assertProcessorConfigured();
       state = 'starting';
-
-      const wrappedProcessor = buildValidatedScanProcessor(
-        processor as SecurityScanJobProcessor<unknown>,
-        secretValues
-      );
 
       let createdHandle: ManagedWorkerHandle<ScanQueueJobPayload, unknown, 'scan'> | null = null;
       let dbConnectedByStart = false;
@@ -300,6 +307,12 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
             logger,
           });
         }
+
+        const processor = resolveProcessor();
+        const wrappedProcessor = buildValidatedScanProcessor(
+          processor as SecurityScanJobProcessor<unknown>,
+          secretValues
+        );
 
         createdHandle = workerFactory(wrappedProcessor, {
           redis: {

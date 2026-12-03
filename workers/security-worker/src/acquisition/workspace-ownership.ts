@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readdir, realpath, rmdir, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { isDatabaseConnected, ScanModel } from '@vibeshield/database';
@@ -14,6 +14,7 @@ import {
 
 export const WORKER_WORKSPACE_ROOT_PREFIX = 'vs-worker-';
 export const WORKER_LEASE_FILE_SUFFIX = '.lease.json';
+export const WORKER_LEASE_TMP_INFIX = '.lease.json.tmp-';
 const MAX_CLEANUP_SCAN_ENTRIES = 500;
 const MAX_LEASE_FILE_BYTES = 4096;
 const SAFE_WORKER_ID_REGEX = /^[a-zA-Z0-9._-]{1,128}$/;
@@ -52,6 +53,25 @@ export interface CleanupOrphanedWorkspacesOptions {
   hasActiveWorkerLeaseInDb?: (workerId: string) => Promise<boolean>;
   hasActiveScanLeaseInDb?: (scanId: string) => Promise<boolean>;
   logger?: WorkerLogger;
+}
+
+type LeaseReadResult =
+  | { status: 'MISSING' }
+  | { status: 'VALID'; record: WorkerWorkspaceLeaseRecord; mtimeMs: number }
+  | { status: 'CORRUPT'; mtimeMs: number };
+
+function isLeaseStagingEntry(entryName: string): boolean {
+  return (
+    entryName.startsWith(WORKER_WORKSPACE_ROOT_PREFIX) && entryName.includes(WORKER_LEASE_TMP_INFIX)
+  );
+}
+
+function isLeaseFileEntry(entryName: string): boolean {
+  return (
+    entryName.startsWith(WORKER_WORKSPACE_ROOT_PREFIX) &&
+    entryName.endsWith(WORKER_LEASE_FILE_SUFFIX) &&
+    !entryName.includes(WORKER_LEASE_TMP_INFIX)
+  );
 }
 
 function assertSafeWorkerIdForPath(workerId: string): string {
@@ -165,12 +185,27 @@ async function ensureTrustedDirectory(
   return realTarget;
 }
 
-async function writeLeaseFileSafely(
-  leaseFilePath: string,
-  baseParentRealpath: string,
-  record: WorkerWorkspaceLeaseRecord
+async function writeAllToFileHandle(
+  fh: Awaited<ReturnType<typeof open>>,
+  buffer: Buffer
 ): Promise<void> {
-  const noFollowFlag = fsConstants.O_NOFOLLOW ?? 0;
+  let offset = 0;
+  while (offset < buffer.byteLength) {
+    const { bytesWritten } = await fh.write(buffer, offset, buffer.byteLength - offset);
+    if (bytesWritten <= 0) {
+      throw new ArchiveExtractionError(
+        'WORKSPACE_ERROR',
+        'Failed to write complete workspace ownership lease record.'
+      );
+    }
+    offset += bytesWritten;
+  }
+}
+
+async function assertTargetLeaseFileSafeIfPresent(
+  leaseFilePath: string,
+  baseParentRealpath: string
+): Promise<void> {
   try {
     const existingStat = await lstat(leaseFilePath);
     assertOwnedNonSymlink(existingStat, 'file', [baseParentRealpath, leaseFilePath]);
@@ -179,39 +214,76 @@ async function writeLeaseFileSafely(
       throw err;
     }
   }
+}
 
-  const serialized = JSON.stringify(record);
-  const fh = await open(
-    leaseFilePath,
-    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | noFollowFlag,
-    0o600
-  );
+/**
+ * Atomically writes or renews a lease file via exclusive staging file (`O_CREAT | O_EXCL | O_NOFOLLOW`),
+ * full write + `fsync`, and atomic `rename` so concurrent readers never observe a truncated 0-byte file.
+ */
+async function writeLeaseFileSafely(
+  leaseFilePath: string,
+  baseParentRealpath: string,
+  record: WorkerWorkspaceLeaseRecord
+): Promise<void> {
+  const noFollowFlag = fsConstants.O_NOFOLLOW ?? 0;
+  await assertTargetLeaseFileSafeIfPresent(leaseFilePath, baseParentRealpath);
+
+  const stagingPath = `${leaseFilePath}.tmp-${randomUUID()}`;
+  const serializedBuffer = Buffer.from(JSON.stringify(record), 'utf8');
+  let renamed = false;
+
   try {
-    await fh.writeFile(serialized, 'utf8');
-    await fh.sync().catch(() => undefined);
+    const fh = await open(
+      stagingPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollowFlag,
+      0o600
+    );
+    try {
+      await writeAllToFileHandle(fh, serializedBuffer);
+      await fh.chmod(0o600).catch(() => undefined);
+      await fh.sync();
+    } finally {
+      await fh.close().catch(() => undefined);
+    }
+
+    await assertTargetLeaseFileSafeIfPresent(leaseFilePath, baseParentRealpath);
+    await rename(stagingPath, leaseFilePath);
+    renamed = true;
+
+    const dirFh = await open(baseParentRealpath, fsConstants.O_RDONLY | noFollowFlag).catch(
+      () => null
+    );
+    if (dirFh) {
+      try {
+        await dirFh.sync().catch(() => undefined);
+      } finally {
+        await dirFh.close().catch(() => undefined);
+      }
+    }
   } finally {
-    await fh.close().catch(() => undefined);
+    if (!renamed) {
+      await unlink(stagingPath).catch(() => undefined);
+    }
   }
-  await chmod(leaseFilePath, 0o600).catch(() => undefined);
 }
 
 async function readLeaseFileSafely(
   leaseFilePath: string,
   baseParentRealpath: string
-): Promise<WorkerWorkspaceLeaseRecord | null> {
+): Promise<LeaseReadResult> {
   let statInfo;
   try {
     statInfo = await lstat(leaseFilePath);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return null;
+      return { status: 'MISSING' };
     }
     throw err;
   }
 
   assertOwnedNonSymlink(statInfo, 'file', [baseParentRealpath, leaseFilePath]);
   if (statInfo.size > MAX_LEASE_FILE_BYTES) {
-    return null;
+    return { status: 'CORRUPT', mtimeMs: statInfo.mtimeMs };
   }
 
   const noFollowFlag = fsConstants.O_NOFOLLOW ?? 0;
@@ -233,17 +305,21 @@ async function readLeaseFileSafely(
       typeof parsed.expiresAt === 'string' &&
       Number.isFinite(Date.parse(parsed.expiresAt))
     ) {
-      return parsed as WorkerWorkspaceLeaseRecord;
+      return {
+        status: 'VALID',
+        record: parsed as WorkerWorkspaceLeaseRecord,
+        mtimeMs: statInfo.mtimeMs,
+      };
     }
-    return null;
+    return { status: 'CORRUPT', mtimeMs: statInfo.mtimeMs };
   } catch {
-    return null;
+    return { status: 'CORRUPT', mtimeMs: statInfo.mtimeMs };
   }
 }
 
 async function defaultHasActiveWorkerLeaseInDb(workerId: string): Promise<boolean> {
   if (!isDatabaseConnected()) {
-    return false;
+    throw new Error('MongoDB connection unavailable for worker workspace lease verification.');
   }
   const now = new Date();
   const match = await ScanModel.exists({
@@ -256,7 +332,7 @@ async function defaultHasActiveWorkerLeaseInDb(workerId: string): Promise<boolea
 
 async function defaultHasActiveScanLeaseInDb(scanId: string): Promise<boolean> {
   if (!isDatabaseConnected()) {
-    return false;
+    throw new Error('MongoDB connection unavailable for scan workspace lease verification.');
   }
   const now = new Date();
   const match = await ScanModel.exists({
@@ -270,8 +346,8 @@ async function defaultHasActiveScanLeaseInDb(scanId: string): Promise<boolean> {
 
 /**
  * Establishes and heartbeats an explicit worker-scoped workspace root (`vs-worker-<workerId>`)
- * and non-symlink lease marker inside `workspaceParentDir` so concurrent workers sharing a host
- * or scratch volume never delete each other's active workspaces.
+ * and atomically renewed non-symlink lease marker inside `workspaceParentDir` so concurrent
+ * workers sharing a host or scratch volume never delete each other's active workspaces.
  */
 export async function acquireWorkerWorkspaceLease(
   options: AcquireWorkerWorkspaceLeaseOptions
@@ -389,7 +465,7 @@ function isCleanupOptionsObject(
 
 /**
  * Safely removes abandoned workspace directories at worker startup without disturbing workspaces
- * owned by live sibling workers (verified via non-symlink lease markers + authoritative MongoDB leases).
+ * owned by live sibling workers (verified via atomic non-symlink lease markers + fail-closed MongoDB leases).
  */
 export async function cleanupOrphanedWorkspaces(
   workspaceParentDirOrOptions?: string | CleanupOrphanedWorkspacesOptions,
@@ -406,6 +482,7 @@ export async function cleanupOrphanedWorkspaces(
   const logger = opts.logger;
   const maxEntries = opts.maxEntriesToInspect ?? MAX_CLEANUP_SCAN_ENTRIES;
   const orphanGraceMs = opts.orphanGraceMs ?? 60_000;
+  const usingDefaultScanVerifier = opts.hasActiveScanLeaseInDb === undefined;
   const hasActiveWorkerLeaseInDb = opts.hasActiveWorkerLeaseInDb ?? defaultHasActiveWorkerLeaseInDb;
   const hasActiveScanLeaseInDb = opts.hasActiveScanLeaseInDb ?? defaultHasActiveScanLeaseInDb;
 
@@ -455,11 +532,31 @@ export async function cleanupOrphanedWorkspaces(
   let skippedActiveCount = 0;
 
   for (const entry of entries) {
+    // Pass S: Stale lease staging files (`vs-worker-<id>.lease.json.tmp-<uuid>`)
+    if (isLeaseStagingEntry(entry)) {
+      const stagingPath = path.join(baseRealpath, entry);
+      try {
+        const stagingStat = await lstat(stagingPath);
+        assertOwnedNonSymlink(stagingStat, 'file', [baseRealpath, stagingPath]);
+        if (Date.now() - stagingStat.mtimeMs < orphanGraceMs) {
+          skippedActiveCount += 1;
+          continue;
+        }
+        await unlink(stagingPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          failedCount += 1;
+          logger?.warn('Failed to clean up stale lease staging file.', {
+            stagingFileName: entry,
+            error: formatSafeWorkerMessage(err),
+          });
+        }
+      }
+      continue;
+    }
+
     // Pass A: Worker-scoped workspace directories (`vs-worker-<workerId>`)
-    if (
-      entry.startsWith(WORKER_WORKSPACE_ROOT_PREFIX) &&
-      !entry.endsWith(WORKER_LEASE_FILE_SUFFIX)
-    ) {
+    if (entry.startsWith(WORKER_WORKSPACE_ROOT_PREFIX) && !isLeaseFileEntry(entry)) {
       const candidateWorkerId = entry.slice(WORKER_WORKSPACE_ROOT_PREFIX.length);
       if (opts.currentWorkerId && candidateWorkerId === opts.currentWorkerId) {
         skippedActiveCount += 1;
@@ -481,10 +578,15 @@ export async function cleanupOrphanedWorkspaces(
           );
         }
 
-        const leaseRecord = await readLeaseFileSafely(leaseFilePath, baseRealpath);
+        const leaseState = await readLeaseFileSafely(leaseFilePath, baseRealpath);
         const nowMs = Date.now();
-        if (leaseRecord) {
-          if (Date.parse(leaseRecord.expiresAt) > nowMs) {
+        if (leaseState.status === 'VALID') {
+          if (Date.parse(leaseState.record.expiresAt) > nowMs) {
+            skippedActiveCount += 1;
+            continue;
+          }
+        } else if (leaseState.status === 'CORRUPT') {
+          if (nowMs - leaseState.mtimeMs < orphanGraceMs) {
             skippedActiveCount += 1;
             continue;
           }
@@ -513,7 +615,7 @@ export async function cleanupOrphanedWorkspaces(
           }
         }
 
-        // Remove expired lease marker if present.
+        // Remove expired/corrupt lease marker if present.
         try {
           const leaseStat = await lstat(leaseFilePath);
           assertOwnedNonSymlink(leaseStat, 'file', [baseRealpath, leaseFilePath]);
@@ -542,10 +644,7 @@ export async function cleanupOrphanedWorkspaces(
     }
 
     // Pass B: Orphaned standalone lease file whose worker directory no longer exists
-    if (
-      entry.startsWith(WORKER_WORKSPACE_ROOT_PREFIX) &&
-      entry.endsWith(WORKER_LEASE_FILE_SUFFIX)
-    ) {
+    if (isLeaseFileEntry(entry)) {
       const dirName = entry.slice(0, -WORKER_LEASE_FILE_SUFFIX.length);
       if (entrySet.has(dirName)) {
         continue;
@@ -556,8 +655,13 @@ export async function cleanupOrphanedWorkspaces(
       }
       const leaseFilePath = path.join(baseRealpath, entry);
       try {
-        const leaseRecord = await readLeaseFileSafely(leaseFilePath, baseRealpath);
-        if (leaseRecord && Date.parse(leaseRecord.expiresAt) > Date.now()) {
+        const leaseState = await readLeaseFileSafely(leaseFilePath, baseRealpath);
+        const nowMs = Date.now();
+        if (leaseState.status === 'VALID' && Date.parse(leaseState.record.expiresAt) > nowMs) {
+          skippedActiveCount += 1;
+          continue;
+        }
+        if (leaseState.status === 'CORRUPT' && nowMs - leaseState.mtimeMs < orphanGraceMs) {
           skippedActiveCount += 1;
           continue;
         }
@@ -581,14 +685,25 @@ export async function cleanupOrphanedWorkspaces(
       continue;
     }
 
-    const scanMatch = WORKSPACE_SCAN_ID_PREFIX_REGEX.exec(entry);
-    if (scanMatch && (await hasActiveScanLeaseInDb(scanMatch[1]!))) {
-      skippedActiveCount += 1;
-      continue;
-    }
-
     const candidatePath = path.join(baseRealpath, entry);
     try {
+      const dirStat = await lstat(candidatePath);
+      assertOwnedNonSymlink(dirStat, 'directory', [baseRealpath, candidatePath]);
+      if (Date.now() - dirStat.mtimeMs < orphanGraceMs) {
+        skippedActiveCount += 1;
+        continue;
+      }
+
+      const scanMatch = WORKSPACE_SCAN_ID_PREFIX_REGEX.exec(entry);
+      if (scanMatch) {
+        if (await hasActiveScanLeaseInDb(scanMatch[1]!)) {
+          skippedActiveCount += 1;
+          continue;
+        }
+      } else if (usingDefaultScanVerifier && !isDatabaseConnected()) {
+        throw new Error('MongoDB connection unavailable for workspace lease verification.');
+      }
+
       const outcome = await cleanupWorkspaceDirectory(candidatePath, baseRealpath);
       if (!outcome.alreadyCleaned) {
         removedCount += 1;

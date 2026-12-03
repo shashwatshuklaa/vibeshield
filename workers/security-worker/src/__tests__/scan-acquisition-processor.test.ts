@@ -1,4 +1,15 @@
-import { mkdtemp, mkdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdtemp,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -17,6 +28,7 @@ import {
   InternalAcquisitionError,
   loadWorkerConfig,
   WORKER_LEASE_FILE_SUFFIX,
+  WORKER_LEASE_TMP_INFIX,
   WORKER_WORKSPACE_ROOT_PREFIX,
   type AcquiredRepositoryArchive,
   type ExtractedWorkspaceHandle,
@@ -268,13 +280,232 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
       await mkdir(unrelatedDir);
       await symlink(outsideTarget, symlinkWs);
 
-      const result = await cleanupOrphanedWorkspaces(rootDir);
+      const result = await cleanupOrphanedWorkspaces({
+        workspaceParentDir: rootDir,
+        orphanGraceMs: 0,
+        hasActiveScanLeaseInDb: async () => false,
+      });
       expect(result.removedCount).toBe(1);
       expect(result.failedCount).toBe(1);
 
       await expect(stat(orphanWs)).rejects.toThrow();
       await expect(stat(unrelatedDir)).resolves.toBeDefined();
       await expect(stat(outsideTarget)).resolves.toBeDefined();
+    });
+
+    it('keeps lease files atomic during concurrent renew() and cleanupOrphanedWorkspaces() without zero-byte races (REAUDIT-WRK-001)', async () => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), 'vs-atomic-renew-'));
+      tempDirs.push(rootDir);
+
+      const handle = await acquireWorkerWorkspaceLease({
+        workerId: 'worker-atomic-1',
+        workspaceParentDir: rootDir,
+        leaseDurationMs: 10_000,
+        heartbeatIntervalMs: 3_000,
+      });
+      const activeSubdir = path.join(handle.workerWorkspaceDir, `vs-ws-${SCAN_ID}-live`);
+      await mkdir(activeSubdir, { mode: 0o700 });
+      await writeFile(path.join(activeSubdir, 'code.ts'), 'export const ok = true;');
+
+      // Backdate directory mtime so ONLY the atomic lease file protects it under orphanGraceMs: 0
+      const oldTime = new Date(Date.now() - 120_000);
+      await utimes(handle.workerWorkspaceDir, oldTime, oldTime);
+
+      try {
+        const renewTasks = Array.from({ length: 20 }, () => handle.renew());
+        const cleanupTasks = Array.from({ length: 10 }, () =>
+          cleanupOrphanedWorkspaces({
+            workspaceParentDir: rootDir,
+            currentWorkerId: 'worker-sibling-cleanup',
+            orphanGraceMs: 0,
+            hasActiveWorkerLeaseInDb: async () => false,
+            hasActiveScanLeaseInDb: async () => false,
+          })
+        );
+
+        const outcomes = await Promise.all([...renewTasks, ...cleanupTasks]);
+        for (const outcome of outcomes.slice(20)) {
+          const summary = outcome as Awaited<ReturnType<typeof cleanupOrphanedWorkspaces>>;
+          expect(summary.removedCount).toBe(0);
+          expect(summary.failedCount).toBe(0);
+          expect(summary.skippedActiveCount).toBeGreaterThanOrEqual(1);
+        }
+
+        // Active workspace, lease file, and zero leftover staging files
+        await expect(stat(activeSubdir)).resolves.toBeDefined();
+        const rawLease = await readFile(handle.leaseFilePath, 'utf8');
+        expect(() => JSON.parse(rawLease)).not.toThrow();
+        const entries = await readdir(rootDir);
+        expect(entries.some((e) => e.includes(WORKER_LEASE_TMP_INFIX))).toBe(false);
+      } finally {
+        await handle.release();
+      }
+    });
+
+    it('handles staging files and corrupt lease records safely under orphanGraceMs (REAUDIT-WRK-001)', async () => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), 'vs-staging-corrupt-'));
+      tempDirs.push(rootDir);
+
+      const freshTmp = path.join(
+        rootDir,
+        `${WORKER_WORKSPACE_ROOT_PREFIX}w1${WORKER_LEASE_TMP_INFIX}fresh`
+      );
+      const staleTmp = path.join(
+        rootDir,
+        `${WORKER_WORKSPACE_ROOT_PREFIX}w2${WORKER_LEASE_TMP_INFIX}stale`
+      );
+      await writeFile(freshTmp, '{"partial":');
+      await writeFile(staleTmp, '{"partial":');
+      const oldTime = new Date(Date.now() - 120_000);
+      await utimes(staleTmp, oldTime, oldTime);
+
+      // Corrupt lease file within grace window -> preserve worker dir; corrupt outside grace -> clean
+      const freshCorruptDir = path.join(rootDir, `${WORKER_WORKSPACE_ROOT_PREFIX}corrupt-fresh`);
+      const freshCorruptLease = path.join(
+        rootDir,
+        `${WORKER_WORKSPACE_ROOT_PREFIX}corrupt-fresh${WORKER_LEASE_FILE_SUFFIX}`
+      );
+      await mkdir(freshCorruptDir, { mode: 0o700 });
+      await writeFile(freshCorruptLease, '{bad-json');
+
+      const staleCorruptDir = path.join(rootDir, `${WORKER_WORKSPACE_ROOT_PREFIX}corrupt-stale`);
+      const staleCorruptScan = path.join(staleCorruptDir, 'vs-ws-oldcorrupt');
+      const staleCorruptLease = path.join(
+        rootDir,
+        `${WORKER_WORKSPACE_ROOT_PREFIX}corrupt-stale${WORKER_LEASE_FILE_SUFFIX}`
+      );
+      await mkdir(staleCorruptScan, { recursive: true, mode: 0o700 });
+      await writeFile(staleCorruptLease, '{bad-json');
+      await utimes(staleCorruptLease, oldTime, oldTime);
+
+      const result = await cleanupOrphanedWorkspaces({
+        workspaceParentDir: rootDir,
+        orphanGraceMs: 30_000,
+        hasActiveWorkerLeaseInDb: async () => false,
+        hasActiveScanLeaseInDb: async () => false,
+      });
+
+      expect(result.removedCount).toBe(1);
+      expect(result.skippedActiveCount).toBeGreaterThanOrEqual(2);
+      await expect(stat(freshTmp)).resolves.toBeDefined();
+      await expect(stat(staleTmp)).rejects.toThrow();
+      await expect(stat(freshCorruptDir)).resolves.toBeDefined();
+      await expect(stat(staleCorruptDir)).rejects.toThrow();
+    });
+
+    it('fails closed when MongoDB is disconnected or lease verification throws, and enforces Pass C orphanGraceMs (REAUDIT-WRK-003)', async () => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), 'vs-fail-closed-'));
+      tempDirs.push(rootDir);
+
+      // Direct Pass C scan dir (older than grace) + expired worker dir
+      const directScanDir = path.join(rootDir, `vs-ws-${SCAN_ID}-direct`);
+      await mkdir(directScanDir, { mode: 0o700 });
+      const oldTime = new Date(Date.now() - 120_000);
+      await utimes(directScanDir, oldTime, oldTime);
+
+      const expiredWorkerDir = path.join(rootDir, `${WORKER_WORKSPACE_ROOT_PREFIX}expired-1`);
+      const expiredScanDir = path.join(expiredWorkerDir, 'vs-ws-expired-scan');
+      const expiredLease = path.join(
+        rootDir,
+        `${WORKER_WORKSPACE_ROOT_PREFIX}expired-1${WORKER_LEASE_FILE_SUFFIX}`
+      );
+      await mkdir(expiredScanDir, { recursive: true, mode: 0o700 });
+      await writeFile(
+        expiredLease,
+        JSON.stringify({
+          workerId: 'expired-1',
+          leaseTokenNonce: 'n1',
+          acquiredAt: new Date(Date.now() - 120_000).toISOString(),
+          heartbeatAt: new Date(Date.now() - 90_000).toISOString(),
+          expiresAt: new Date(Date.now() - 30_000).toISOString(),
+        })
+      );
+
+      // 1. Default verifiers while Mongoose is disconnected -> MUST fail closed and skip both
+      const disconnectedRes = await cleanupOrphanedWorkspaces({
+        workspaceParentDir: rootDir,
+        orphanGraceMs: 10_000,
+      });
+      expect(disconnectedRes.removedCount).toBe(0);
+      expect(disconnectedRes.failedCount).toBe(2);
+      await expect(stat(directScanDir)).resolves.toBeDefined();
+      await expect(stat(expiredScanDir)).resolves.toBeDefined();
+
+      // 2. Explicit DB verifier throwing -> MUST fail closed and skip both
+      const queryErrorRes = await cleanupOrphanedWorkspaces({
+        workspaceParentDir: rootDir,
+        orphanGraceMs: 10_000,
+        hasActiveWorkerLeaseInDb: async () => {
+          throw new Error('Replica set unreachable');
+        },
+        hasActiveScanLeaseInDb: async () => {
+          throw new Error('Replica set unreachable');
+        },
+      });
+      expect(queryErrorRes.removedCount).toBe(0);
+      expect(queryErrorRes.failedCount).toBe(2);
+
+      // 3. Pass C fresh directory inside orphanGraceMs is skipped even when DB says no active lease
+      const freshDirectDir = path.join(rootDir, `vs-ws-${SCAN_ID}-fresh`);
+      await mkdir(freshDirectDir, { mode: 0o700 });
+      const graceRes = await cleanupOrphanedWorkspaces({
+        workspaceParentDir: rootDir,
+        orphanGraceMs: 30_000,
+        hasActiveWorkerLeaseInDb: async () => false,
+        hasActiveScanLeaseInDb: async () => false,
+      });
+      expect(graceRes.removedCount).toBe(2); // expiredScanDir + old directScanDir
+      expect(graceRes.skippedActiveCount).toBe(1); // freshDirectDir preserved
+      await expect(stat(freshDirectDir)).resolves.toBeDefined();
+    });
+
+    it('renews ownership lease automatically via timer past initial leaseDurationMs and logs safely on renewal failure (REAUDIT-WRK-004)', async () => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), 'vs-timer-renew-'));
+      tempDirs.push(rootDir);
+
+      const warnings: string[] = [];
+      const logger = {
+        info: () => undefined,
+        warn: (msg: string) => {
+          warnings.push(msg);
+        },
+        error: () => undefined,
+      };
+
+      const handle = await acquireWorkerWorkspaceLease({
+        workerId: 'worker-timer-1',
+        workspaceParentDir: rootDir,
+        leaseDurationMs: 1_200,
+        heartbeatIntervalMs: 500,
+        logger,
+      });
+
+      try {
+        const initialLease = JSON.parse(await readFile(handle.leaseFilePath, 'utf8')) as {
+          expiresAt: string;
+        };
+
+        // Wait past 1.25s (> initial leaseDurationMs); timer renewal (every 500ms) keeps it alive
+        await new Promise((resolve) => setTimeout(resolve, 1_300));
+
+        const renewedLease = JSON.parse(await readFile(handle.leaseFilePath, 'utf8')) as {
+          expiresAt: string;
+        };
+        expect(Date.parse(renewedLease.expiresAt)).toBeGreaterThan(
+          Date.parse(initialLease.expiresAt)
+        );
+        expect(Date.parse(renewedLease.expiresAt)).toBeGreaterThan(Date.now());
+
+        // Induce renewal failure (read-only parent dir) -> logs safe warning without crashing
+        await chmod(rootDir, 0o500);
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        expect(
+          warnings.some((w) => w.includes('Failed to renew worker workspace ownership lease'))
+        ).toBe(true);
+      } finally {
+        await chmod(rootDir, 0o700).catch(() => undefined);
+        await handle.release();
+      }
     });
 
     it('protects active sibling worker workspaces from startup cleanup while removing crashed expired worker workspaces and refusing symlinks', async () => {
@@ -735,6 +966,52 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
       expect(observedSignal!.aborted).toBe(false);
       await runtime.stop();
       expect(observedSignal!.aborted).toBe(true);
+    });
+
+    it('initializes workspaceOwnership BEFORE calling custom processorFactory so workerWorkspaceDir is concrete (REAUDIT-WRK-002)', async () => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), 'vs-factory-order-'));
+      tempDirs.push(rootDir);
+
+      let receivedWorkerId: string | undefined;
+      let receivedWorkspaceDir: string | undefined;
+
+      const dbManager: WorkerDatabaseManagerLike = {
+        async connect() {},
+        async disconnect() {},
+        isConnected: () => true,
+        getStatus: () => ({ state: 'connected', readyState: 1, isConnected: true }),
+      };
+
+      const runtime = createSecurityWorkerRuntime({
+        config: makeConfig({ workspaceParentDir: rootDir }),
+        workerId: 'worker-order-1',
+        databaseManager: dbManager,
+        processorFactory: ({ workerId, workerWorkspaceDir }) => {
+          receivedWorkerId = workerId;
+          receivedWorkspaceDir = workerWorkspaceDir;
+          return async () => undefined;
+        },
+        workerFactory: (_proc, opts) => ({
+          name: 'vibeshield-v1-scan-jobs',
+          concurrency: opts.concurrency ?? 2,
+          worker: {
+            on: () => undefined,
+            waitUntilReady: async () => undefined,
+            isRunning: () => true,
+            close: async () => undefined,
+          } as any,
+          close: async () => undefined,
+        }),
+      });
+
+      await runtime.start();
+      expect(receivedWorkerId).toBe('worker-order-1');
+      expect(receivedWorkspaceDir).toBeDefined();
+      expect(path.basename(receivedWorkspaceDir!)).toBe(
+        `${WORKER_WORKSPACE_ROOT_PREFIX}worker-order-1`
+      );
+      await expect(stat(receivedWorkspaceDir!)).resolves.toBeDefined();
+      await runtime.stop();
     });
   });
 });
