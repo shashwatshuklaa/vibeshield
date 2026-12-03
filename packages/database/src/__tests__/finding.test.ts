@@ -191,6 +191,53 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
     await expect(
       ScanFindingOccurrenceModel.updateMany({}, { $set: { title: 'tampered' } }).exec()
     ).rejects.toThrow(/immutable/i);
+
+    await expect(
+      ScanFindingOccurrenceModel.replaceOne({}, { title: 'tampered' }).exec()
+    ).rejects.toThrow(/immutable/i);
+
+    await expect(
+      ScanFindingOccurrenceModel.findOneAndReplace({}, { title: 'tampered' }).exec()
+    ).rejects.toThrow(/immutable/i);
+
+    await expect(
+      ScanFindingOccurrenceModel.bulkWrite([
+        {
+          updateOne: {
+            filter: {},
+            update: { $set: { title: 'tampered' } },
+            upsert: true,
+          },
+        },
+      ])
+    ).rejects.toThrow(/immutable/i);
+
+    await expect(
+      ScanFindingOccurrenceModel.bulkWrite([
+        {
+          replaceOne: {
+            filter: {},
+            replacement: makeValidOccurrenceDoc() as never,
+          },
+        },
+      ])
+    ).rejects.toThrow(/immutable/i);
+
+    await expect(
+      ScanFindingOccurrenceModel.bulkWrite([
+        {
+          updateMany: {
+            filter: {},
+            update: { $set: { title: 'tampered' } },
+          },
+        },
+      ])
+    ).rejects.toThrow(/immutable/i);
+
+    const existingDoc = new ScanFindingOccurrenceModel(makeValidOccurrenceDoc());
+    existingDoc.isNew = false;
+    existingDoc.title = 'mutated via save';
+    await expect(existingDoc.save()).rejects.toThrow(/immutable/i);
   });
 
   it('rejects adversarial inputs in persistScanFindingsWithLease before opening DB transactions', async () => {
@@ -305,6 +352,15 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
       findingSummary: null,
     });
 
+    const session = {
+      withTransaction: async (fn: () => Promise<unknown>) => await fn(),
+      endSession: async () => undefined,
+    };
+    vi.spyOn(mongoose, 'startSession').mockResolvedValue(session as never);
+    const deleteSpy = vi
+      .spyOn(ScanFindingOccurrenceModel, 'deleteMany')
+      .mockResolvedValue({ deletedCount: 0 } as never);
+
     const updateSpy = vi
       .spyOn(ScanModel, 'findOneAndUpdate')
       .mockResolvedValue(releasedDoc as never);
@@ -317,6 +373,10 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
       now,
     });
     expect(res.status).toBe('RELEASED');
+    expect(deleteSpy).toHaveBeenCalledWith(
+      { organizationId: orgId, scanId, attemptCount: { $lte: 1 } },
+      { session }
+    );
     expect(updateSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         status: {
@@ -337,23 +397,25 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
     // Terminal COMPLETED scan must return INVALID_TRANSITION, never QUEUED
     updateSpy.mockResolvedValueOnce(null as never);
     vi.spyOn(ScanModel, 'findOne').mockReturnValueOnce({
-      select: vi.fn(
-        async () =>
-          new ScanModel({
-            _id: scanId,
-            organizationId: orgId,
-            projectId,
-            repositoryConnectionId: new mongoose.Types.ObjectId(),
-            githubInstallationId: 1001,
-            githubRepositoryId: 2002,
-            requestedRef: 'main',
-            triggerSource: ScanTriggerSourceValue.MANUAL,
-            status: ScanLifecycleStatusValue.COMPLETED,
-            isActive: false,
-            attemptCount: 1,
-            maxAttempts: 3,
-          })
-      ),
+      select: vi.fn(() => ({
+        session: vi.fn(
+          async () =>
+            new ScanModel({
+              _id: scanId,
+              organizationId: orgId,
+              projectId,
+              repositoryConnectionId: new mongoose.Types.ObjectId(),
+              githubInstallationId: 1001,
+              githubRepositoryId: 2002,
+              requestedRef: 'main',
+              triggerSource: ScanTriggerSourceValue.MANUAL,
+              status: ScanLifecycleStatusValue.COMPLETED,
+              isActive: false,
+              attemptCount: 1,
+              maxAttempts: 3,
+            })
+        ),
+      })),
     } as never);
 
     const terminalRes = await releaseScanLeaseForRetry({

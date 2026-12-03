@@ -648,5 +648,251 @@ describe.skipIf(!REPLICA_URI)(
         ).toBe(0);
       }
     });
+
+    it('FIND-PERSIST-001: cleans abandoned-attempt occurrences on retry/reclaim and aggregates summary across repeated calls', async () => {
+      const t0 = new Date('2026-12-03T12:30:00.000Z');
+      const { scan, leaseToken: token1 } = await createInProgressScan(t0, { maxAttempts: 3 });
+
+      const f1 = makeFindingInput({ fingerprint: '1'.repeat(64), severity: Severity.HIGH });
+      const f2 = makeFindingInput({
+        fingerprint: '2'.repeat(64),
+        severity: Severity.LOW,
+        location: { filePath: 'src/low.ts', startLine: 5, endLine: 5 },
+      });
+      const f3 = makeFindingInput({
+        fingerprint: '3'.repeat(64),
+        scannerName: 'gitleaks',
+        category: FindingCategoryValue.SECRET,
+        severity: Severity.CRITICAL,
+        location: { filePath: 'src/secret.ts', startLine: 2, endLine: 2 },
+        evidence: { redactedExcerpt: 'KEY="ghp_[REDACTED]"', digestSha256: '4'.repeat(64) },
+      });
+
+      // Attempt 1 persists [f1, f2], then releases for retry
+      const p1 = await persistScanFindingsWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: token1,
+        expectedAttemptCount: 1,
+        findings: [f1, f2] as never,
+        now: t0,
+      });
+      expect(p1.status).toBe('PERSISTED');
+      expect(await ScanFindingOccurrenceModel.countDocuments({ scanId: scan.id })).toBe(2);
+
+      const released = await releaseScanLeaseForRetry({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: token1,
+        now: new Date(t0.getTime() + 1_000),
+      });
+      expect(released.status).toBe('RELEASED');
+      // Abandoned Attempt 1 occurrences must be cleaned atomically upon release
+      expect(await ScanFindingOccurrenceModel.countDocuments({ scanId: scan.id })).toBe(0);
+
+      // Attempt 2 claims and moves to IN_PROGRESS
+      const claim2 = await claimQueuedScanForAcquisition({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        workerId: 'security-worker-2',
+        leaseDurationMs: 60_000,
+        now: new Date(t0.getTime() + 2_000),
+      });
+      expect(claim2.status).toBe('CLAIMED');
+      if (claim2.status !== 'CLAIMED') return;
+
+      const sha2 = 'e'.repeat(40);
+      await setScanResolvedCommitWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: claim2.leaseToken,
+        resolvedCommitSha: sha2,
+        now: new Date(t0.getTime() + 2_100),
+      });
+      await transitionScanToInProgress({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: claim2.leaseToken,
+        acquisition: {
+          resolvedCommitSha: sha2,
+          compressedArchiveBytes: 256,
+          extractedBytes: 1024,
+          extractedFileCount: 4,
+        },
+        now: new Date(t0.getTime() + 2_200),
+      });
+
+      // Stale Attempt 1 worker cannot persist or clean Attempt 2
+      await expect(
+        persistScanFindingsWithLease({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: token1,
+          expectedAttemptCount: 1,
+          findings: [f1] as never,
+          now: new Date(t0.getTime() + 2_300),
+        })
+      ).resolves.toMatchObject({ status: 'STALE_OR_CONFLICT' });
+
+      // Attempt 2 persists incrementally: Stage 1 [f1] then Stage 2 [f1 (dup), f3]
+      const inc1 = await persistScanFindingsWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: claim2.leaseToken,
+        expectedAttemptCount: 2,
+        findings: [f1] as never,
+        now: new Date(t0.getTime() + 2_400),
+      });
+      expect(inc1.status).toBe('PERSISTED');
+      if (inc1.status === 'PERSISTED') {
+        expect(inc1.findingSummary).toEqual({
+          totalFindings: 1,
+          criticalCount: 0,
+          highCount: 1,
+          mediumCount: 0,
+          lowCount: 0,
+          infoCount: 0,
+        });
+      }
+
+      const inc2 = await persistScanFindingsWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: claim2.leaseToken,
+        expectedAttemptCount: 2,
+        findings: [f1, f3] as never,
+        now: new Date(t0.getTime() + 2_500),
+      });
+      expect(inc2.status).toBe('PERSISTED');
+      if (inc2.status === 'PERSISTED') {
+        expect(inc2.findingSummary).toEqual({
+          totalFindings: 2,
+          criticalCount: 1,
+          highCount: 1,
+          mediumCount: 0,
+          lowCount: 0,
+          infoCount: 0,
+        });
+      }
+
+      const persistedOccs = await ScanFindingOccurrenceModel.find({
+        organizationId: orgA,
+        scanId: scan.id,
+      }).lean();
+      expect(persistedOccs).toHaveLength(2);
+      expect(persistedOccs.every((o) => o.attemptCount === 2 && o.commitSha === sha2)).toBe(true);
+      expect(persistedOccs.map((o) => o.fingerprint).sort()).toEqual([
+        '1'.repeat(64),
+        '3'.repeat(64),
+      ]);
+
+      // Concurrent reclaimExpiredScanLease vs persistScanFindingsWithLease race on expired scan
+      const tExp = new Date(t0.getTime() + 70_000);
+      const [stalePersist, reclaimAttempt3] = await Promise.all([
+        persistScanFindingsWithLease({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: claim2.leaseToken,
+          expectedAttemptCount: 2,
+          findings: [f2] as never,
+          now: tExp,
+        }),
+        reclaimExpiredScanLease({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          workerId: 'security-worker-3',
+          leaseDurationMs: 60_000,
+          now: tExp,
+        }),
+      ]);
+      expect(stalePersist.status).toBe('STALE_OR_CONFLICT');
+      expect(reclaimAttempt3.status).toBe('RECLAIMED');
+      // Reclaim cleaned Attempt 2 occurrences so Attempt 3 starts clean
+      expect(await ScanFindingOccurrenceModel.countDocuments({ scanId: scan.id })).toBe(0);
+    });
+
+    it('FIND-PERSIST-002: rejects save(), bulkWrite() update/replace, and query mutations on persisted occurrences', async () => {
+      const t0 = new Date('2026-12-03T12:40:00.000Z');
+      const { scan, leaseToken } = await createInProgressScan(t0);
+      const f1 = makeFindingInput({
+        fingerprint: '7'.repeat(64),
+        title: 'Original Immutable Title',
+      });
+
+      const persisted = await persistScanFindingsWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken,
+        findings: [f1] as never,
+        now: t0,
+      });
+      expect(persisted.status).toBe('PERSISTED');
+
+      const doc = await ScanFindingOccurrenceModel.findOne({
+        organizationId: orgA,
+        scanId: scan.id,
+        fingerprint: '7'.repeat(64),
+      });
+      expect(doc).not.toBeNull();
+      if (!doc) return;
+
+      // 1. Document save() mutation must reject and leave DB unchanged
+      doc.title = 'Mutated via save()';
+      await expect(doc.save()).rejects.toThrow(/immutable/i);
+
+      // 2. bulkWrite() updateOne ($set), updateMany, and replaceOne must reject
+      await expect(
+        ScanFindingOccurrenceModel.bulkWrite([
+          {
+            updateOne: {
+              filter: { _id: doc._id },
+              update: { $set: { title: 'Mutated via bulkWrite updateOne' } },
+              upsert: false,
+            },
+          },
+        ])
+      ).rejects.toThrow(/immutable/i);
+
+      await expect(
+        ScanFindingOccurrenceModel.bulkWrite([
+          {
+            replaceOne: {
+              filter: { _id: doc._id },
+              replacement: { ...doc.toObject(), title: 'Mutated via replaceOne' } as never,
+            },
+          },
+        ])
+      ).rejects.toThrow(/immutable/i);
+
+      // 3. Query mutations must reject
+      await expect(
+        ScanFindingOccurrenceModel.findOneAndUpdate(
+          { _id: doc._id },
+          { $set: { title: 'Mutated via findOneAndUpdate' } }
+        )
+      ).rejects.toThrow(/immutable/i);
+
+      await expect(
+        ScanFindingOccurrenceModel.replaceOne({ _id: doc._id }, {
+          ...doc.toObject(),
+          title: 'Mutated via query replaceOne',
+        } as never)
+      ).rejects.toThrow(/immutable/i);
+
+      // Verify DB state remained completely intact
+      const reloaded = await ScanFindingOccurrenceModel.findById(doc._id).lean();
+      expect(reloaded?.title).toBe('Original Immutable Title');
+    });
   }
 );

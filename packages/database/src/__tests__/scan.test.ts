@@ -692,6 +692,7 @@ describe('ScanModel & Scan Lifecycle Unit Tests', () => {
     });
 
     it('fences releaseScanLeaseForRetry against stale workers, cancellations, and exhausted attempts', async () => {
+      makeMockSession();
       const orgId = new mongoose.Types.ObjectId().toString();
       const projId = new mongoose.Types.ObjectId().toString();
       const scanId = new mongoose.Types.ObjectId().toString();

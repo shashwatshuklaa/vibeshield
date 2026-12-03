@@ -66,25 +66,30 @@ export const scanFindingOccurrenceSchema = new Schema<ScanFindingOccurrenceAttri
       type: Schema.Types.ObjectId,
       ref: 'Organization',
       required: [true, 'Organization reference is required'],
+      immutable: true,
     },
     projectId: {
       type: Schema.Types.ObjectId,
       ref: 'Project',
       required: [true, 'Project reference is required'],
+      immutable: true,
     },
     scanId: {
       type: Schema.Types.ObjectId,
       ref: 'Scan',
       required: [true, 'Scan reference is required'],
+      immutable: true,
     },
     findingId: {
       type: Schema.Types.ObjectId,
       ref: 'VulnerabilityFinding',
       default: null,
+      immutable: true,
     },
     attemptCount: {
       type: Number,
       required: [true, 'Scan attemptCount is required'],
+      immutable: true,
       validate: {
         validator: isPositiveInt,
         message: 'attemptCount must be a positive integer',
@@ -95,6 +100,7 @@ export const scanFindingOccurrenceSchema = new Schema<ScanFindingOccurrenceAttri
       required: [true, 'Resolved commitSha is required'],
       trim: true,
       lowercase: true,
+      immutable: true,
       validate: {
         validator: (value: unknown) =>
           typeof value === 'string' && FULL_COMMIT_SHA_REGEX.test(value),
@@ -105,6 +111,7 @@ export const scanFindingOccurrenceSchema = new Schema<ScanFindingOccurrenceAttri
       type: String,
       required: [true, 'Finding fingerprint is required'],
       lowercase: true,
+      immutable: true,
       validate: {
         validator: isSha256Hex,
         message: 'Finding fingerprint must be a 64-character hex SHA-256 digest',
@@ -113,11 +120,13 @@ export const scanFindingOccurrenceSchema = new Schema<ScanFindingOccurrenceAttri
     scanner: {
       type: scannerIdentitySchema,
       required: [true, 'Scanner identity is required'],
+      immutable: true,
     },
     ruleId: {
       type: String,
       required: [true, 'Rule ID is required'],
       trim: true,
+      immutable: true,
       validate: {
         validator: (value: unknown) => isValidBoundedText(value, 1, MAX_FINDING_RULE_ID_LENGTH),
         message: 'Rule ID is invalid or exceeds bounds',
@@ -126,6 +135,7 @@ export const scanFindingOccurrenceSchema = new Schema<ScanFindingOccurrenceAttri
     category: {
       type: String,
       required: [true, 'Finding category is required'],
+      immutable: true,
       enum: {
         values: FINDING_CATEGORIES,
         message: 'Invalid finding category',
@@ -134,6 +144,7 @@ export const scanFindingOccurrenceSchema = new Schema<ScanFindingOccurrenceAttri
     severity: {
       type: String,
       required: [true, 'Finding severity is required'],
+      immutable: true,
       enum: {
         values: Object.values(Severity),
         message: 'Invalid finding severity',
@@ -142,6 +153,7 @@ export const scanFindingOccurrenceSchema = new Schema<ScanFindingOccurrenceAttri
     confidence: {
       type: String,
       default: null,
+      immutable: true,
       validate: {
         validator: (value: unknown) =>
           value === null ||
@@ -153,6 +165,7 @@ export const scanFindingOccurrenceSchema = new Schema<ScanFindingOccurrenceAttri
       type: String,
       required: [true, 'Finding title is required'],
       trim: true,
+      immutable: true,
       validate: {
         validator: (value: unknown) => isValidBoundedText(value, 1, MAX_FINDING_TITLE_LENGTH),
         message: 'Finding title is invalid, exceeds bounds, or contains disallowed content',
@@ -161,14 +174,17 @@ export const scanFindingOccurrenceSchema = new Schema<ScanFindingOccurrenceAttri
     location: {
       type: findingLocationSchema,
       required: [true, 'Occurrence location is required'],
+      immutable: true,
     },
     evidence: {
       type: findingEvidenceSchema,
       required: [true, 'Occurrence evidence object is required'],
+      immutable: true,
     },
     cweIds: {
       type: [String],
       default: () => [],
+      immutable: true,
       validate: {
         validator: (value: unknown) =>
           Array.isArray(value) &&
@@ -180,6 +196,7 @@ export const scanFindingOccurrenceSchema = new Schema<ScanFindingOccurrenceAttri
     cveIds: {
       type: [String],
       default: () => [],
+      immutable: true,
       validate: {
         validator: (value: unknown) =>
           Array.isArray(value) &&
@@ -191,6 +208,7 @@ export const scanFindingOccurrenceSchema = new Schema<ScanFindingOccurrenceAttri
     detectedAt: {
       type: Date,
       required: [true, 'detectedAt timestamp is required'],
+      immutable: true,
     },
   },
   {
@@ -210,6 +228,20 @@ function rejectOccurrenceMutation(): never {
   throw new Error('ScanFindingOccurrence records are immutable after insertion');
 }
 
+function isInsertOnlySetOnInsertUpdate(update: unknown, upsert: unknown): boolean {
+  if (upsert !== true || !update || Array.isArray(update) || typeof update !== 'object') {
+    return false;
+  }
+  const keys = Object.keys(update);
+  return keys.length === 1 && keys[0] === '$setOnInsert';
+}
+
+scanFindingOccurrenceSchema.pre('save', function () {
+  if (!this.isNew) {
+    rejectOccurrenceMutation();
+  }
+});
+
 scanFindingOccurrenceSchema.pre(['updateMany', 'replaceOne', 'findOneAndReplace'], function () {
   rejectOccurrenceMutation();
 });
@@ -217,13 +249,7 @@ scanFindingOccurrenceSchema.pre(['updateMany', 'replaceOne', 'findOneAndReplace'
 scanFindingOccurrenceSchema.pre(['updateOne', 'findOneAndUpdate'], function () {
   const options = this.getOptions();
   const update = this.getUpdate();
-  if (
-    !options.upsert ||
-    !update ||
-    Array.isArray(update) ||
-    typeof update !== 'object' ||
-    Object.keys(update).some((key) => key !== '$setOnInsert')
-  ) {
+  if (!isInsertOnlySetOnInsertUpdate(update, options.upsert)) {
     rejectOccurrenceMutation();
   }
 });
@@ -241,8 +267,40 @@ scanFindingOccurrenceSchema.index(
   { name: 'scan_occurrences_org_finding_idx' }
 );
 
-export const ScanFindingOccurrenceModel: Model<ScanFindingOccurrenceAttributes> =
+const BaseScanFindingOccurrenceModel: Model<ScanFindingOccurrenceAttributes> =
   getOrCreateModel<ScanFindingOccurrenceAttributes>(
     'ScanFindingOccurrence',
     scanFindingOccurrenceSchema
   );
+
+const originalBulkWrite = BaseScanFindingOccurrenceModel.bulkWrite.bind(
+  BaseScanFindingOccurrenceModel
+);
+
+const guardedBulkWrite: Model<ScanFindingOccurrenceAttributes>['bulkWrite'] = (async (
+  writes: Parameters<Model<ScanFindingOccurrenceAttributes>['bulkWrite']>[0],
+  options?: Parameters<Model<ScanFindingOccurrenceAttributes>['bulkWrite']>[1]
+) => {
+  if (Array.isArray(writes)) {
+    for (const op of writes) {
+      if (!op || typeof op !== 'object') {
+        rejectOccurrenceMutation();
+      }
+      if ('updateMany' in op || 'replaceOne' in op) {
+        rejectOccurrenceMutation();
+      }
+      if ('updateOne' in op) {
+        const updateOne = (op as { updateOne?: { update?: unknown; upsert?: unknown } }).updateOne;
+        if (!updateOne || !isInsertOnlySetOnInsertUpdate(updateOne.update, updateOne.upsert)) {
+          rejectOccurrenceMutation();
+        }
+      }
+    }
+  }
+  return await originalBulkWrite(writes, options as never);
+}) as Model<ScanFindingOccurrenceAttributes>['bulkWrite'];
+
+BaseScanFindingOccurrenceModel.bulkWrite = guardedBulkWrite;
+
+export const ScanFindingOccurrenceModel: Model<ScanFindingOccurrenceAttributes> =
+  BaseScanFindingOccurrenceModel;

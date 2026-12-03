@@ -318,9 +318,11 @@ function validateAndNormalizeFinding(
   };
 }
 
-function summarizeFindings(findings: readonly NormalizedValidatedFinding[]): ScanFindingSummary {
+function buildSummaryFromBuckets(
+  buckets: ReadonlyArray<{ _id: Severity; count: number }>
+): ScanFindingSummary {
   const summary: ScanFindingSummary = {
-    totalFindings: findings.length,
+    totalFindings: 0,
     criticalCount: 0,
     highCount: 0,
     mediumCount: 0,
@@ -328,22 +330,24 @@ function summarizeFindings(findings: readonly NormalizedValidatedFinding[]): Sca
     infoCount: 0,
   };
 
-  for (const finding of findings) {
-    switch (finding.severity) {
+  for (const bucket of buckets) {
+    const count = Number.isInteger(bucket.count) && bucket.count > 0 ? bucket.count : 0;
+    summary.totalFindings += count;
+    switch (bucket._id) {
       case Severity.CRITICAL:
-        summary.criticalCount += 1;
+        summary.criticalCount += count;
         break;
       case Severity.HIGH:
-        summary.highCount += 1;
+        summary.highCount += count;
         break;
       case Severity.MEDIUM:
-        summary.mediumCount += 1;
+        summary.mediumCount += count;
         break;
       case Severity.LOW:
-        summary.lowCount += 1;
+        summary.lowCount += count;
         break;
       case Severity.INFO:
-        summary.infoCount += 1;
+        summary.infoCount += count;
         break;
     }
   }
@@ -369,6 +373,17 @@ export type PersistScanFindingsResult =
  * `ScanFindingOccurrenceModel`) for an active `IN_PROGRESS` scan inside a MongoDB transaction,
  * strictly fenced by tenant `(organizationId, projectId)`, active `lease.token`, unexpired lease,
  * optional `expectedAttemptCount`, and absence of cancellation.
+ *
+ * Attempt & multi-call semantics:
+ * - Supports both single-shot persistence and repeated incremental calls (e.g., per-scanner stages)
+ *   within the SAME active `attemptCount`: duplicate `(organizationId, scanId, fingerprint)` writes
+ *   are idempotent (`$setOnInsert` only).
+ * - Before inserting occurrences for the current `attemptCount`, any stale occurrences left over
+ *   from abandoned prior attempts (`attemptCount !== scanDoc.attemptCount`) are deleted inside the
+ *   transaction (protected by the commit-point lease fence so stale workers cannot touch newer attempts).
+ * - `ScanModel.findingSummary` is authoritatively aggregated from all persisted `ScanFindingOccurrence`
+ *   documents for `(organizationId, scanId, attemptCount)` inside the same transaction, guaranteeing
+ *   exact consistency across incremental calls and retries (and enforcing `MAX_FINDINGS_PER_SCAN`).
  */
 export async function persistScanFindingsWithLease(
   input: {
@@ -419,7 +434,6 @@ export async function persistScanFindingsWithLease(
     }
   }
   const dedupedFindings = Array.from(dedupedByFingerprint.values());
-  const findingSummary = summarizeFindings(dedupedFindings);
   const now = input.now ?? new Date();
 
   const execute = async (session: ClientSession): Promise<PersistScanFindingsResult> => {
@@ -477,6 +491,17 @@ export async function persistScanFindingsWithLease(
     const branchKey = scanDoc.requestedRef;
     const resolvedCommitSha = scanDoc.resolvedCommitSha;
     const fingerprints = dedupedFindings.map((item) => item.fingerprint);
+
+    // Belt-and-suspenders cleanup of any occurrences belonging to abandoned attempts for this scan.
+    // The commit-point ScanModel fence ensures a stale worker cannot commit this delete against a newer attempt.
+    await ScanFindingOccurrenceModel.deleteMany(
+      {
+        organizationId: scanDoc.organizationId,
+        scanId: scanDoc._id,
+        attemptCount: { $ne: scanDoc.attemptCount },
+      },
+      { session }
+    );
 
     if (dedupedFindings.length > 0) {
       await VulnerabilityFindingModel.bulkWrite(
@@ -588,6 +613,33 @@ export async function persistScanFindingsWithLease(
           },
         })),
         { ordered: false, session }
+      );
+    }
+
+    const severityBuckets = await ScanFindingOccurrenceModel.aggregate<{
+      _id: Severity;
+      count: number;
+    }>([
+      {
+        $match: {
+          organizationId: scanDoc.organizationId,
+          scanId: scanDoc._id,
+          attemptCount: scanDoc.attemptCount,
+        },
+      },
+      {
+        $group: {
+          _id: '$severity',
+          count: { $sum: 1 },
+        },
+      },
+    ]).session(session);
+
+    const findingSummary = buildSummaryFromBuckets(severityBuckets);
+    if (findingSummary.totalFindings > MAX_FINDINGS_PER_SCAN) {
+      throw new ScanLifecycleError(
+        `Persisted scan findings exceed maximum of ${MAX_FINDINGS_PER_SCAN} per scan`,
+        'FINDING_LIMIT_EXCEEDED'
       );
     }
 

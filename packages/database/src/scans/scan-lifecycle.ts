@@ -25,6 +25,7 @@ import {
   RepositoryAccessStateValue,
 } from '../models/project-repository-connection.model.js';
 import { ScanModel, type ScanAttributes } from '../models/scan.model.js';
+import { ScanFindingOccurrenceModel } from '../models/scan-finding-occurrence.model.js';
 import { isValidObjectId } from '../utils/normalization.js';
 import { redactGitHubSecrets } from '../utils/redaction.js';
 import {
@@ -598,6 +599,10 @@ export async function reclaimExpiredScanLease(input: {
 
     if (cancelledExpired) {
       await suppressScanDispatchOutboxInSession({ scanId: input.scanId, now }, session);
+      await ScanFindingOccurrenceModel.deleteMany(
+        { organizationId: input.organizationId, scanId: input.scanId },
+        { session }
+      );
       return {
         status: 'CANCELLED',
         scan: toPublicScanRecord(cancelledExpired),
@@ -647,6 +652,14 @@ export async function reclaimExpiredScanLease(input: {
     );
 
     if (reclaimed) {
+      await ScanFindingOccurrenceModel.deleteMany(
+        {
+          organizationId: input.organizationId,
+          scanId: input.scanId,
+          attemptCount: { $lt: reclaimed.attemptCount },
+        },
+        { session }
+      );
       return {
         status: 'RECLAIMED',
         scan: toPublicScanRecord(reclaimed),
@@ -687,6 +700,10 @@ export async function reclaimExpiredScanLease(input: {
 
     if (exhausted) {
       await suppressScanDispatchOutboxInSession({ scanId: input.scanId, now }, session);
+      await ScanFindingOccurrenceModel.deleteMany(
+        { organizationId: input.organizationId, scanId: input.scanId },
+        { session }
+      );
       return {
         status: 'MAX_ATTEMPTS_EXHAUSTED',
         scan: toPublicScanRecord(exhausted),
@@ -723,6 +740,10 @@ export async function reclaimExpiredScanLease(input: {
 
     if (cancelledAfterRace) {
       await suppressScanDispatchOutboxInSession({ scanId: input.scanId, now }, session);
+      await ScanFindingOccurrenceModel.deleteMany(
+        { organizationId: input.organizationId, scanId: input.scanId },
+        { session }
+      );
       return {
         status: 'CANCELLED',
         scan: toPublicScanRecord(cancelledAfterRace),
@@ -1847,74 +1868,91 @@ export async function releaseScanLeaseForRetry(input: {
     ScanLifecycleStatusValue.IN_PROGRESS,
   ];
 
-  const updated = await ScanModel.findOneAndUpdate(
-    {
-      _id: input.scanId,
-      organizationId: input.organizationId,
-      projectId: input.projectId,
-      status: { $in: retryableStatuses },
-      isActive: true,
-      'cancellation.requestedAt': null,
-      'lease.token': leaseToken,
-      'lease.expiresAt': { $gt: now },
-      $expr: { $lt: ['$attemptCount', '$maxAttempts'] },
-    },
-    {
-      $set: {
-        status: ScanLifecycleStatusValue.QUEUED,
+  return await runInTransaction(async (session) => {
+    const updated = await ScanModel.findOneAndUpdate(
+      {
+        _id: input.scanId,
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        status: { $in: retryableStatuses },
         isActive: true,
-        lease: null,
-        resolvedCommitSha: null,
-        acquisition: null,
-        acquiringAt: null,
-        inProgressAt: null,
-        scannerStages: [],
-        findingSummary: null,
+        'cancellation.requestedAt': null,
+        'lease.token': leaseToken,
+        'lease.expiresAt': { $gt: now },
+        $expr: { $lt: ['$attemptCount', '$maxAttempts'] },
       },
-    },
-    {
-      returnDocument: 'after',
-      runValidators: true,
+      {
+        $set: {
+          status: ScanLifecycleStatusValue.QUEUED,
+          isActive: true,
+          lease: null,
+          resolvedCommitSha: null,
+          acquisition: null,
+          acquiringAt: null,
+          inProgressAt: null,
+          scannerStages: [],
+          findingSummary: null,
+        },
+      },
+      {
+        returnDocument: 'after',
+        runValidators: true,
+        session,
+      }
+    );
+
+    if (updated) {
+      await ScanFindingOccurrenceModel.deleteMany(
+        {
+          organizationId: input.organizationId,
+          scanId: input.scanId,
+          attemptCount: { $lte: updated.attemptCount },
+        },
+        { session }
+      );
+      return { status: 'RELEASED', scan: toPublicScanRecord(updated) };
     }
-  );
 
-  if (updated) {
-    return { status: 'RELEASED', scan: toPublicScanRecord(updated) };
-  }
+    const rawDoc = await findRawScanForFencingCheck(
+      {
+        scanId: input.scanId,
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+      },
+      session
+    );
+    if (!rawDoc) {
+      return { status: 'NOT_FOUND' };
+    }
 
-  const rawDoc = await findRawScanForFencingCheck({
-    scanId: input.scanId,
-    organizationId: input.organizationId,
-    projectId: input.projectId,
-  });
-  if (!rawDoc) {
-    return { status: 'NOT_FOUND' };
-  }
+    const publicScan = toPublicScanRecord(rawDoc);
+    if (!retryableStatuses.includes(rawDoc.status) || !rawDoc.isActive) {
+      return {
+        status: 'INVALID_TRANSITION',
+        currentStatus: rawDoc.status,
+        scan: publicScan,
+      };
+    }
+    if (
+      !rawDoc.lease ||
+      typeof rawDoc.lease.token !== 'string' ||
+      !constantTimeTokenMatch(rawDoc.lease.token, leaseToken) ||
+      new Date(rawDoc.lease.expiresAt).getTime() <= now.getTime()
+    ) {
+      return { status: 'STALE_OR_CONFLICT', scan: publicScan };
+    }
+    if (
+      rawDoc.cancellation?.requestedAt !== null &&
+      rawDoc.cancellation?.requestedAt !== undefined
+    ) {
+      return { status: 'CANCEL_REQUESTED', scan: publicScan };
+    }
+    if (rawDoc.attemptCount >= rawDoc.maxAttempts) {
+      return { status: 'ATTEMPTS_EXHAUSTED', scan: publicScan };
+    }
 
-  const publicScan = toPublicScanRecord(rawDoc);
-  if (!retryableStatuses.includes(rawDoc.status) || !rawDoc.isActive) {
-    return {
-      status: 'INVALID_TRANSITION',
-      currentStatus: rawDoc.status,
-      scan: publicScan,
-    };
-  }
-  if (
-    !rawDoc.lease ||
-    typeof rawDoc.lease.token !== 'string' ||
-    !constantTimeTokenMatch(rawDoc.lease.token, leaseToken) ||
-    new Date(rawDoc.lease.expiresAt).getTime() <= now.getTime()
-  ) {
     return { status: 'STALE_OR_CONFLICT', scan: publicScan };
-  }
-  if (rawDoc.cancellation?.requestedAt !== null && rawDoc.cancellation?.requestedAt !== undefined) {
-    return { status: 'CANCEL_REQUESTED', scan: publicScan };
-  }
-  if (rawDoc.attemptCount >= rawDoc.maxAttempts) {
-    return { status: 'ATTEMPTS_EXHAUSTED', scan: publicScan };
-  }
-
-  return { status: 'STALE_OR_CONFLICT', scan: publicScan };
+  });
 }
 
 export interface ScanExecutionTarget {
@@ -2358,6 +2396,10 @@ export async function recoverExpiredScanLeaseCandidate(
 
     if (cancelled) {
       await suppressScanDispatchOutboxInSession({ scanId: input.scanId, now }, session);
+      await ScanFindingOccurrenceModel.deleteMany(
+        { organizationId: input.organizationId, scanId: input.scanId },
+        { session }
+      );
       return { status: 'FINALIZED_CANCELLED', scan: toPublicScanRecord(cancelled) };
     }
 
@@ -2391,6 +2433,10 @@ export async function recoverExpiredScanLeaseCandidate(
 
     if (exhausted) {
       await suppressScanDispatchOutboxInSession({ scanId: input.scanId, now }, session);
+      await ScanFindingOccurrenceModel.deleteMany(
+        { organizationId: input.organizationId, scanId: input.scanId },
+        { session }
+      );
       return { status: 'FINALIZED_EXHAUSTED', scan: toPublicScanRecord(exhausted) };
     }
 
@@ -2426,6 +2472,14 @@ export async function recoverExpiredScanLeaseCandidate(
     );
 
     if (requeued) {
+      await ScanFindingOccurrenceModel.deleteMany(
+        {
+          organizationId: input.organizationId,
+          scanId: input.scanId,
+          attemptCount: { $lte: requeued.attemptCount },
+        },
+        { session }
+      );
       return { status: 'REQUEUED_FOR_RECOVERY', scan: toPublicScanRecord(requeued) };
     }
 
@@ -2457,6 +2511,10 @@ export async function recoverExpiredScanLeaseCandidate(
 
     if (cancelledAfterRace) {
       await suppressScanDispatchOutboxInSession({ scanId: input.scanId, now }, session);
+      await ScanFindingOccurrenceModel.deleteMany(
+        { organizationId: input.organizationId, scanId: input.scanId },
+        { session }
+      );
       return { status: 'FINALIZED_CANCELLED', scan: toPublicScanRecord(cancelledAfterRace) };
     }
 
