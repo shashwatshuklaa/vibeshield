@@ -77,6 +77,7 @@ function makeBaseDeps(
     findActivePendingOutboxCandidates: vi.fn(async () => []),
     reconcileActivePendingOutbox: vi.fn(async () => ({ status: 'NOT_FOUND' as const })),
     findDispatchedCandidates: vi.fn(async () => []),
+    findAttemptedPendingCandidates: vi.fn(async () => []),
     suppressOutbox: vi.fn(async () => ({ status: 'NOT_FOUND' as const })),
     rearmOutbox: vi.fn(async () => ({ status: 'NOT_FOUND' as const })),
     logger: makeLogger(),
@@ -628,5 +629,154 @@ describe('Scan Reconciler Unit Tests', () => {
 
     const s2 = await reconciler.reconcileOnce();
     expect(s2.activeOutboxesReconciled).toBe(1);
+  });
+
+  it('REC-005: awaits an in-flight manual reconcileOnce() when stop() is called from idle state and handles start/stop races', async () => {
+    vi.useFakeTimers();
+    let releaseSweep!: () => void;
+    const sweepGate = new Promise<void>((resolve) => {
+      releaseSweep = resolve;
+    });
+
+    const reconciler = createScanReconciler(
+      makeBaseDeps({
+        findExpiredClaimedCandidates: vi.fn(async () => {
+          await sweepGate;
+          return [];
+        }),
+      })
+    );
+
+    const manualSweep = reconciler.reconcileOnce();
+    expect(reconciler.getStatus().state).toBe('idle');
+    expect(reconciler.getStatus().inFlightSweep).toBe(true);
+
+    let stop1Resolved = false;
+    let stop2Resolved = false;
+    const stop1 = reconciler.stop().then(() => {
+      stop1Resolved = true;
+    });
+    const stop2 = reconciler.stop().then(() => {
+      stop2Resolved = true;
+    });
+
+    // start() while stopping must not schedule timers
+    reconciler.start();
+    await Promise.resolve();
+    expect(stop1Resolved).toBe(false);
+    expect(stop2Resolved).toBe(false);
+    expect(reconciler.getStatus().state).toBe('stopping');
+
+    releaseSweep();
+    await Promise.all([manualSweep, stop1, stop2]);
+
+    expect(stop1Resolved).toBe(true);
+    expect(stop2Resolved).toBe(true);
+    expect(reconciler.getStatus().state).toBe('stopped');
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(reconciler.getStatus().inFlightSweep).toBe(false);
+  });
+
+  it('REC-004 & REC-006: handles Redis outage/recovery, reconciles EXHAUSTED outbox for active leased scan, and recovers dead PENDING outbox', async () => {
+    let queueReady = false;
+    const exhaustedOutbox = makeOutboxRecord({
+      scanId: SCAN_ID_1,
+      state: 'EXHAUSTED',
+      attempts: 25,
+    });
+    const pendingDeadOutbox = makeOutboxRecord({
+      scanId: SCAN_ID_2,
+      state: 'PENDING',
+      attempts: 2,
+    });
+    const pendingNotEnqueuedOutbox = makeOutboxRecord({
+      scanId: '65f100000000000000000003',
+      state: 'PENDING',
+      attempts: 1,
+    });
+
+    const reconcileActivePendingOutbox = vi.fn(async () => ({
+      status: 'RECONCILED_DISPATCHED' as const,
+      scan: {} as never,
+      outbox: { ...exhaustedOutbox, state: 'DISPATCHED' as const },
+    }));
+    const rearmOrExhaustMissingJob = vi.fn(async ({ scanId }: { scanId: string }) => ({
+      status: 'REARMED' as const,
+      outbox: { ...pendingDeadOutbox, scanId, dispatchGeneration: 2 },
+      jobId: `scan-${scanId}-2`,
+    }));
+
+    const reconciler = createScanReconciler(
+      makeBaseDeps({
+        isQueueReady: () => queueReady,
+        queue: {
+          getJob: vi.fn(async (jobId: string) => {
+            if (jobId === pendingDeadOutbox.jobId) {
+              return { getState: async () => 'completed' };
+            }
+            return null;
+          }),
+        },
+        findExhaustedCandidates: vi.fn(async () => [exhaustedOutbox]),
+        failExhaustedScan: vi.fn(async () => ({
+          status: 'NOT_ELIGIBLE' as const,
+          scan: {
+            id: SCAN_ID_1,
+            status: 'IN_PROGRESS',
+            isActive: true,
+            lease: {
+              workerId: 'w1',
+              acquiredAt: new Date(),
+              heartbeatAt: new Date(),
+              expiresAt: new Date(Date.now() + 60_000),
+            },
+          } as never,
+          outbox: exhaustedOutbox,
+        })),
+        reconcileActivePendingOutbox,
+        findAttemptedPendingCandidates: vi.fn(async () => [
+          {
+            outbox: pendingDeadOutbox,
+            scan: {
+              status: 'QUEUED',
+              isActive: true,
+              cancellationRequestedAt: null,
+              hasLease: false,
+              attemptCount: 0,
+              maxAttempts: 3,
+            },
+          },
+          {
+            outbox: pendingNotEnqueuedOutbox,
+            scan: {
+              status: 'QUEUED',
+              isActive: true,
+              cancellationRequestedAt: null,
+              hasLease: false,
+              attemptCount: 0,
+              maxAttempts: 3,
+            },
+          },
+        ]),
+        rearmOrExhaustMissingJob,
+      })
+    );
+
+    // Sweep 1 (Redis down): MongoDB Pass B still reconciles active EXHAUSTED outbox; Pass E skipped
+    const s1 = await reconciler.reconcileOnce();
+    expect(s1.activeOutboxesReconciled).toBe(1);
+    expect(s1.missingJobCheckSkippedQueueUnavailable).toBe(true);
+    expect(rearmOrExhaustMissingJob).not.toHaveBeenCalled();
+
+    // Sweep 2 (Redis recovered): Pass E re-arms dead 'completed' PENDING job, ignores missing null PENDING job
+    queueReady = true;
+    const s2 = await reconciler.reconcileOnce();
+    expect(s2.missingJobCheckSkippedQueueUnavailable).toBe(false);
+    expect(s2.missingJobsRearmed).toBe(1);
+    expect(rearmOrExhaustMissingJob).toHaveBeenCalledTimes(1);
+    expect(rearmOrExhaustMissingJob).toHaveBeenCalledWith(
+      expect.objectContaining({ scanId: SCAN_ID_2, allowPendingWithAttempts: true })
+    );
   });
 });

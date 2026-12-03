@@ -478,4 +478,100 @@ describe('API Server Lifecycle Integration', () => {
       'db:disconnect',
     ]);
   });
+
+  it('starts the scan recovery reconciler in MongoDB-only mode when QUEUE_ENABLED=false or optional Redis fails at boot', async () => {
+    const logger = createMockLogger();
+    const port1 = await getFreePort();
+    const startReconciler1 = vi.fn();
+    const stopReconciler1 = vi.fn(async () => undefined);
+    let capturedIsQueueReady1: (() => boolean) | undefined;
+
+    await startServer({
+      envSource: {
+        NODE_ENV: 'test',
+        PORT: String(port1),
+        HOST: '127.0.0.1',
+        MONGODB_URI: 'mongodb://localhost:27017/vibeshield_test',
+        JWT_ACCESS_SECRET: TEST_JWT_SECRET,
+        QUEUE_ENABLED: 'false',
+      },
+      connectDb: vi.fn(async () => undefined),
+      disconnectDb: vi.fn(async () => undefined),
+      createScanReconcilerFn: (deps) => {
+        capturedIsQueueReady1 = deps.isQueueReady;
+        return {
+          start: startReconciler1,
+          stop: stopReconciler1,
+          reconcileOnce: vi.fn(),
+          getStatus: () => ({
+            state: 'running',
+            inFlightSweep: false,
+            stopRequested: false,
+            lastSweepAt: null,
+          }),
+        };
+      },
+      logger,
+    });
+
+    expect(startReconciler1).toHaveBeenCalledTimes(1);
+    expect(capturedIsQueueReady1?.()).toBe(false);
+    await shutdownServer('SIGTERM', { disconnectDb: vi.fn(async () => undefined), logger });
+    expect(stopReconciler1).toHaveBeenCalledTimes(1);
+
+    const port2 = await getFreePort();
+    const startReconciler2 = vi.fn();
+    const stopReconciler2 = vi.fn(async () => undefined);
+    let capturedIsQueueReady2: (() => boolean) | undefined;
+
+    await startServer({
+      envSource: {
+        NODE_ENV: 'test',
+        PORT: String(port2),
+        HOST: '127.0.0.1',
+        MONGODB_URI: 'mongodb://localhost:27017/vibeshield_test',
+        JWT_ACCESS_SECRET: TEST_JWT_SECRET,
+        QUEUE_ENABLED: 'true',
+        REDIS_REQUIRED: 'false',
+        REDIS_URL: 'redis://127.0.0.1:6379/0',
+        SCAN_OUTBOX_DISPATCHER_ENABLED: 'false',
+      },
+      connectDb: vi.fn(async () => undefined),
+      disconnectDb: vi.fn(async () => undefined),
+      connectQueue: vi.fn(async () => {
+        throw new Error('Redis unreachable at boot');
+      }),
+      disconnectQueue: vi.fn(async () => undefined),
+      getQueueStatus: () => ({
+        enabled: true,
+        state: 'unavailable',
+        isConnected: false,
+        required: false,
+      }),
+      createScanReconcilerFn: (deps) => {
+        capturedIsQueueReady2 = deps.isQueueReady;
+        return {
+          start: startReconciler2,
+          stop: stopReconciler2,
+          reconcileOnce: vi.fn(),
+          getStatus: () => ({
+            state: 'running',
+            inFlightSweep: false,
+            stopRequested: false,
+            lastSweepAt: null,
+          }),
+        };
+      },
+      logger,
+    });
+
+    expect(startReconciler2).toHaveBeenCalledTimes(1);
+    expect(capturedIsQueueReady2?.()).toBe(false);
+    await shutdownServer('SIGTERM', {
+      disconnectDb: vi.fn(async () => undefined),
+      disconnectQueue: vi.fn(async () => undefined),
+      logger,
+    });
+    expect(stopReconciler2).toHaveBeenCalledTimes(1);
+  });
 });

@@ -1320,7 +1320,14 @@ export async function reconcileActiveScanWithPendingOutbox(
       };
     }
 
-    if (existingOutbox.state !== OutboxDispatchStateValue.PENDING) {
+    const allowedOutboxStates =
+      expectedClaimToken !== undefined
+        ? [OutboxDispatchStateValue.PENDING]
+        : [OutboxDispatchStateValue.PENDING, OutboxDispatchStateValue.EXHAUSTED];
+
+    if (
+      !allowedOutboxStates.includes(existingOutbox.state as (typeof allowedOutboxStates)[number])
+    ) {
       return {
         status: 'NOT_ELIGIBLE',
         scan: toPublicScanRecord(existingScan),
@@ -1365,7 +1372,10 @@ export async function reconcileActiveScanWithPendingOutbox(
       scanId: input.scanId,
       organizationId: existingOutbox.organizationId,
       projectId: existingOutbox.projectId,
-      state: OutboxDispatchStateValue.PENDING,
+      state:
+        expectedClaimToken !== undefined
+          ? OutboxDispatchStateValue.PENDING
+          : { $in: [OutboxDispatchStateValue.PENDING, OutboxDispatchStateValue.EXHAUSTED] },
       dispatchGeneration: existingOutbox.dispatchGeneration,
     };
     if (expectedClaimToken !== undefined) {
@@ -2039,6 +2049,72 @@ export async function findDispatchedScanOutboxWithScanStatusCandidates(
   });
 }
 
+/**
+ * Queries a bounded page of `PENDING` outbox records that have attempted enqueueing at least once
+ * (`attempts >= 1`) using `_id` keyset pagination, paired with authoritative `Scan` state so
+ * Pass E can detect dead (`failed`/`completed`) deterministic BullMQ jobs without waiting for
+ * 25 dispatch retries.
+ */
+export async function findAttemptedPendingOutboxWithScanStatusCandidates(
+  input: {
+    limit?: number;
+    afterId?: string | null;
+  } = {}
+): Promise<DispatchedOutboxScanCandidate[]> {
+  const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), 100);
+  if (input.afterId && !isValidObjectId(input.afterId)) {
+    throw new ScanLifecycleError(
+      'Invalid cursor outbox ObjectId identifier',
+      'INVALID_SCAN_IDENTIFIER'
+    );
+  }
+
+  const outboxFilter: Record<string, unknown> = {
+    state: OutboxDispatchStateValue.PENDING,
+    attempts: { $gte: 1 },
+  };
+  if (input.afterId) {
+    outboxFilter._id = { $gt: input.afterId };
+  }
+
+  const outboxDocs = await ScanDispatchOutboxModel.find(outboxFilter).sort({ _id: 1 }).limit(limit);
+  if (outboxDocs.length === 0) {
+    return [];
+  }
+
+  const scanIds = outboxDocs.map((doc) => doc.scanId);
+  const scanDocs = await ScanModel.find({ _id: { $in: scanIds } })
+    .select(
+      '_id organizationId projectId status isActive cancellation.requestedAt attemptCount maxAttempts lease.expiresAt'
+    )
+    .lean();
+
+  const scanById = new Map(scanDocs.map((doc) => [doc._id.toString(), doc]));
+
+  return outboxDocs.map((outboxDoc) => {
+    const outbox = toPublicScanDispatchOutboxRecord(outboxDoc);
+    const scanDoc = scanById.get(outbox.scanId);
+    if (
+      !scanDoc ||
+      scanDoc.organizationId.toString() !== outbox.organizationId ||
+      scanDoc.projectId.toString() !== outbox.projectId
+    ) {
+      return { outbox, scan: null };
+    }
+    return {
+      outbox,
+      scan: {
+        status: scanDoc.status,
+        isActive: scanDoc.isActive === true,
+        cancellationRequestedAt: scanDoc.cancellation?.requestedAt ?? null,
+        hasLease: scanDoc.lease !== null && scanDoc.lease !== undefined,
+        attemptCount: scanDoc.attemptCount,
+        maxAttempts: scanDoc.maxAttempts,
+      },
+    };
+  });
+}
+
 export type RearmOrExhaustMissingJobOutboxResult =
   | { status: 'REARMED'; outbox: PublicScanDispatchOutboxRecord; jobId: string }
   | {
@@ -2064,6 +2140,7 @@ export async function rearmOrExhaustMissingJobOutbox(
     scanId: string;
     expectedGeneration: number;
     maxRecoveryAttempts?: number;
+    allowPendingWithAttempts?: boolean;
     reason?: string;
     now?: Date;
   },
@@ -2093,10 +2170,13 @@ export async function rearmOrExhaustMissingJobOutbox(
       return { status: 'NOT_FOUND' };
     }
 
-    if (
-      existingOutbox.state !== OutboxDispatchStateValue.DISPATCHED ||
-      existingOutbox.dispatchGeneration !== expectedGeneration
-    ) {
+    const isEligibleState =
+      existingOutbox.state === OutboxDispatchStateValue.DISPATCHED ||
+      (input.allowPendingWithAttempts === true &&
+        existingOutbox.state === OutboxDispatchStateValue.PENDING &&
+        existingOutbox.attempts >= 1);
+
+    if (!isEligibleState || existingOutbox.dispatchGeneration !== expectedGeneration) {
       return { status: 'STALE_OR_CONFLICT' };
     }
 
@@ -2207,7 +2287,7 @@ export async function rearmOrExhaustMissingJobOutbox(
       const rearmed = await ScanDispatchOutboxModel.findOneAndUpdate(
         {
           scanId: input.scanId,
-          state: OutboxDispatchStateValue.DISPATCHED,
+          state: existingOutbox.state,
           dispatchGeneration: expectedGeneration,
           recoveryAttempts: { $lt: maxRecoveryAttempts },
         },
@@ -2278,7 +2358,7 @@ export async function rearmOrExhaustMissingJobOutbox(
         scanId: input.scanId,
         organizationId: existingOutbox.organizationId,
         projectId: existingOutbox.projectId,
-        state: OutboxDispatchStateValue.DISPATCHED,
+        state: existingOutbox.state,
         dispatchGeneration: expectedGeneration,
         recoveryAttempts: { $gte: maxRecoveryAttempts },
       },

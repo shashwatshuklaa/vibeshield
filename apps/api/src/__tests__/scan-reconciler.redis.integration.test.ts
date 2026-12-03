@@ -122,6 +122,7 @@ describe.skipIf(!REDIS_URI)('Scan Reconciler Real Redis + BullMQ Integration Tes
       findExhaustedCandidates: async () => [],
       findExpiredLeaseCandidates: async () => [],
       findActivePendingOutboxCandidates: async () => [],
+      findAttemptedPendingCandidates: async () => [],
       findDispatchedCandidates: async () => [
         {
           outbox: makeDispatchedOutbox(liveScanId, 1, t0),
@@ -194,5 +195,139 @@ describe.skipIf(!REDIS_URI)('Scan Reconciler Real Redis + BullMQ Integration Tes
     expect(summary.outcome).toBe('completed');
     expect(summary.missingJobCheckSkippedQueueUnavailable).toBe(true);
     expect(rearmOutbox).not.toHaveBeenCalled();
+  });
+
+  it('REC-006 & REC-007: recovers completed deterministic BullMQ jobs on DISPATCHED and attempted PENDING outboxes while recovering from transient Redis outage', async () => {
+    if (!redisManager) {
+      redisManager = new RedisConnectionManager();
+      await redisManager.connect({
+        url: REDIS_URI!,
+        connectTimeoutMs: 5_000,
+        commandTimeoutMs: 5_000,
+      });
+    }
+    if (!queueHandle) {
+      queueHandle = createScanJobsQueue(redisManager);
+    }
+
+    const completedDispatchedId = makeScanId();
+    const completedPendingId = makeScanId();
+    const notYetEnqueuedPendingId = makeScanId();
+
+    await queueHandle.queue.add(
+      'scan',
+      { scanId: completedDispatchedId },
+      buildScanDispatchJobOptions({
+        scanId: completedDispatchedId,
+        dispatchGeneration: 1,
+        maxAttempts: 3,
+      })
+    );
+    await queueHandle.queue.add(
+      'scan',
+      { scanId: completedPendingId },
+      buildScanDispatchJobOptions({
+        scanId: completedPendingId,
+        dispatchGeneration: 1,
+        maxAttempts: 3,
+      })
+    );
+
+    const worker = createBullWorker(QUEUE_NAMES.SCAN_JOBS, async () => ({ ok: true }), {
+      redis: { url: REDIS_URI!, connectTimeoutMs: 5_000, commandTimeoutMs: 5_000 },
+      concurrency: 2,
+    });
+    let completedCount = 0;
+    await new Promise<void>((resolve) => {
+      worker.worker.on('completed', () => {
+        completedCount += 1;
+        if (completedCount >= 2) resolve();
+      });
+    });
+    await worker.close();
+
+    let queueAvailable = false;
+    const rearmedIds: string[] = [];
+    const t0 = new Date('2026-12-03T10:00:00.000Z');
+    const tLater = new Date(t0.getTime() + 30_000);
+
+    const reconciler = createScanReconciler({
+      queue: queueHandle.queue,
+      config: { pollIntervalMs: 5_000, batchSize: 20, missingJobMinAgeMs: 15_000, jitterMaxMs: 0 },
+      isQueueReady: () => queueAvailable,
+      findExpiredClaimedCandidates: async () => [],
+      findExpiredMaxAttemptCandidates: async () => [],
+      findExhaustedCandidates: async () => [],
+      findExpiredLeaseCandidates: async () => [],
+      findActivePendingOutboxCandidates: async () => [],
+      findAttemptedPendingCandidates: async () => [],
+      findDispatchedCandidates: async () => [
+        {
+          outbox: makeDispatchedOutbox(completedDispatchedId, 1, t0),
+          scan: {
+            status: 'QUEUED',
+            isActive: true,
+            cancellationRequestedAt: null,
+            hasLease: false,
+            attemptCount: 0,
+            maxAttempts: 3,
+          },
+        },
+      ],
+      findAttemptedPendingCandidates: async () => [
+        {
+          outbox: {
+            ...makeDispatchedOutbox(completedPendingId, 1, t0),
+            state: 'PENDING',
+            dispatchedAt: null,
+          },
+          scan: {
+            status: 'QUEUED',
+            isActive: true,
+            cancellationRequestedAt: null,
+            hasLease: false,
+            attemptCount: 0,
+            maxAttempts: 3,
+          },
+        },
+        {
+          outbox: {
+            ...makeDispatchedOutbox(notYetEnqueuedPendingId, 1, t0),
+            state: 'PENDING',
+            dispatchedAt: null,
+          },
+          scan: {
+            status: 'QUEUED',
+            isActive: true,
+            cancellationRequestedAt: null,
+            hasLease: false,
+            attemptCount: 0,
+            maxAttempts: 3,
+          },
+        },
+      ],
+      rearmOrExhaustMissingJob: vi.fn(async ({ scanId }) => {
+        rearmedIds.push(scanId);
+        return {
+          status: 'REARMED' as const,
+          outbox: makeDispatchedOutbox(scanId, 2, tLater),
+          jobId: `scan-${scanId}-2`,
+        };
+      }),
+      now: () => tLater,
+    });
+
+    // Outage sweep skips Pass E cleanly
+    const sOutage = await reconciler.reconcileOnce();
+    expect(sOutage.missingJobCheckSkippedQueueUnavailable).toBe(true);
+    expect(rearmedIds).toEqual([]);
+
+    // Recovery sweep re-arms both completed jobs (DISPATCHED + PENDING), ignores null PENDING
+    queueAvailable = true;
+    const sRecovered = await reconciler.reconcileOnce();
+    expect(sRecovered.missingJobCheckSkippedQueueUnavailable).toBe(false);
+    expect(sRecovered.missingJobsRearmed).toBe(2);
+    expect(rearmedIds).toEqual([completedDispatchedId, completedPendingId]);
+    expect(rearmedIds).not.toContain(notYetEnqueuedPendingId);
   });
 });

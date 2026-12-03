@@ -354,17 +354,21 @@ export async function startServer(dependencies: ServerDependencies = {}): Promis
   }
   activeScanDispatcher = startedDispatcher;
 
-  // 8. Start bounded Scan Recovery Reconciler when queue is enabled and initialized
+  // 8. Start bounded Scan Recovery Reconciler unless explicitly disabled (runs MongoDB-only
+  // recovery passes even when Redis/queue is disabled or unavailable at boot)
   const reconcilerConfig = toScanReconcilerConfig(config);
   let startedReconciler: ScanReconciler | null = null;
-  if (reconcilerConfig && (ownedScanQueue !== null || createScanReconcilerFn !== undefined)) {
+  if (reconcilerConfig) {
     const reconcilerFactory = createScanReconcilerFn ?? createScanReconciler;
     startedReconciler = reconcilerFactory({
-      queue: (ownedScanQueue?.queue ?? {}) as ScanReconcilerQueueLike,
+      queue: (ownedScanQueue?.queue ?? null) as ScanReconcilerQueueLike | null,
       config: reconcilerConfig,
       isDatabaseReady: isDatabaseConnected,
       isQueueReady: () =>
-        ownedRedisManager ? ownedRedisManager.isConnected() : resolvedGetQueueStatus().isConnected,
+        ownedScanQueue !== null &&
+        (ownedRedisManager
+          ? ownedRedisManager.isConnected()
+          : resolvedGetQueueStatus().isConnected),
       logger,
     });
     startedReconciler.start();

@@ -410,13 +410,19 @@ describe('API Environment Configuration', () => {
     });
     expect(toScanReconcilerConfig(explicitlyDisabled)).toBeNull();
 
-    expect(() =>
-      getApiConfig({
-        MONGODB_URI: 'mongodb://localhost:27017/vibeshield_dev',
-        JWT_ACCESS_SECRET: TEST_JWT_SECRET,
-        SCAN_RECONCILER_ENABLED: 'true',
-      })
-    ).toThrow(EnvValidationError);
+    const queueDisabledReconcilerEnabled = getApiConfig({
+      MONGODB_URI: 'mongodb://localhost:27017/vibeshield_dev',
+      JWT_ACCESS_SECRET: TEST_JWT_SECRET,
+      QUEUE_ENABLED: 'false',
+      SCAN_RECONCILER_ENABLED: 'true',
+    });
+    expect(toScanReconcilerConfig(queueDisabledReconcilerEnabled)).toEqual({
+      enabled: true,
+      pollIntervalMs: 10_000,
+      batchSize: 20,
+      missingJobMinAgeMs: 15_000,
+      jitterMaxMs: 500,
+    });
 
     expect(() =>
       getApiConfig({

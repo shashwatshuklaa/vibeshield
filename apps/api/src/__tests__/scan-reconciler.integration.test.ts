@@ -23,6 +23,7 @@ import {
   ScanLifecycleStatusValue,
   ScanTriggerSourceValue,
 } from '@vibeshield/types';
+import { createScanOutboxDispatcher } from '../modules/scans/scan-outbox-dispatcher.js';
 import { createScanReconciler } from '../modules/scans/scan-reconciler.js';
 
 const REPLICA_URI = process.env.MONGODB_INTEGRATION_URI;
@@ -698,5 +699,170 @@ describe.skipIf(!REPLICA_URI)('Scan Reconciler MongoDB Replica-Set Integration T
     expect(dbCancelled?.status).toBe(ScanLifecycleStatusValue.CANCELLED);
     expect(dbCancelled?.isActive).toBe(false);
     expect(dbCancelOutbox?.state).toBe(OutboxDispatchStateValue.SUPPRESSED);
+  });
+
+  it('REC-006 & REC-007: reconciles EXHAUSTED outbox on active leased scan and handles concurrent Promise.all dispatcher/lease-renewal/cancellation races safely', async () => {
+    const { userId, orgId, projectId, repoConnId } = await seedTenantContext();
+    const t0 = new Date('2026-12-03T10:00:00.000Z');
+
+    // 1. EXHAUSTED outbox on active leased scan (post-enqueue crash on attempt 25) -> DISPATCHED
+    const { scan: exhaustedActiveScan } = await createTestScan({
+      orgId,
+      projectId,
+      repoConnId,
+      userId,
+      now: t0,
+    });
+    await claimQueuedScanForAcquisition({
+      scanId: exhaustedActiveScan.id,
+      organizationId: orgId,
+      projectId,
+      workerId: 'worker-exhausted-active',
+      leaseDurationMs: 60_000,
+      now: t0,
+    });
+    await ScanDispatchOutboxModel.updateOne(
+      { scanId: exhaustedActiveScan.id },
+      {
+        $set: {
+          state: OutboxDispatchStateValue.EXHAUSTED,
+          attempts: MAX_OUTBOX_ATTEMPTS,
+          exhaustedAt: t0,
+          claimToken: null,
+        },
+      }
+    );
+
+    // 2. Expired claim raced concurrently between Dispatcher.pollOnce() and Reconciler.reconcileOnce()
+    const { scan: racedDispatchScan } = await createTestScan({
+      orgId,
+      projectId,
+      repoConnId,
+      userId,
+      now: t0,
+    });
+    await claimPendingScanDispatch({
+      scanId: racedDispatchScan.id,
+      dispatchGeneration: 1,
+      claimWindowMs: 5_000,
+      now: t0,
+    });
+
+    // 3. Worker lease renewal raced concurrently against Reconciler.reconcileOnce()
+    const { scan: renewRaceScan } = await createTestScan({
+      orgId,
+      projectId,
+      repoConnId,
+      userId,
+      now: t0,
+    });
+    const acquiredRenew = await claimQueuedScanForAcquisition({
+      scanId: renewRaceScan.id,
+      organizationId: orgId,
+      projectId,
+      workerId: 'worker-renew-race',
+      leaseDurationMs: 20_000,
+      now: t0,
+    });
+    const renewToken = acquiredRenew.status === 'CLAIMED' ? acquiredRenew.leaseToken : '';
+
+    // 4. Cancellation raced concurrently against Reconciler.reconcileOnce() on an expired lease
+    const { scan: cancelRaceScan } = await createTestScan({
+      orgId,
+      projectId,
+      repoConnId,
+      userId,
+      now: t0,
+    });
+    await claimQueuedScanForAcquisition({
+      scanId: cancelRaceScan.id,
+      organizationId: orgId,
+      projectId,
+      workerId: 'worker-cancel-race',
+      leaseDurationMs: 5_000,
+      now: t0,
+    });
+
+    const tRace = new Date(t0.getTime() + 10_000);
+    const enqueuedJobIds: string[] = [];
+
+    const dispatcher = createScanOutboxDispatcher({
+      queue: {
+        add: async (_name, payload, opts) => {
+          enqueuedJobIds.push(`${opts?.jobId}:${payload.scanId}`);
+          return { id: opts?.jobId };
+        },
+        getJob: async () => null,
+      },
+      config: {
+        pollIntervalMs: 1_000,
+        batchSize: 20,
+        claimWindowMs: 30_000,
+        retryBaseDelayMs: 1_000,
+        retryMaxDelayMs: 10_000,
+        backoffDelayMs: 1_000,
+        jitterMaxMs: 0,
+      },
+      now: () => tRace,
+    });
+
+    const reconcilerA = createScanReconciler({
+      queue: { getJob: async () => ({ getState: async () => 'waiting' }) },
+      config: { pollIntervalMs: 5_000, batchSize: 20, missingJobMinAgeMs: 15_000, jitterMaxMs: 0 },
+      now: () => tRace,
+    });
+    const reconcilerB = createScanReconciler({
+      queue: { getJob: async () => ({ getState: async () => 'waiting' }) },
+      config: { pollIntervalMs: 5_000, batchSize: 20, missingJobMinAgeMs: 15_000, jitterMaxMs: 0 },
+      now: () => tRace,
+    });
+
+    await Promise.all([
+      dispatcher.pollOnce(),
+      reconcilerA.reconcileOnce(),
+      reconcilerB.reconcileOnce(),
+      renewScanWorkerLease({
+        scanId: renewRaceScan.id,
+        organizationId: orgId,
+        projectId,
+        leaseToken: renewToken,
+        leaseDurationMs: 60_000,
+        now: tRace,
+      }),
+      requestScanCancellation({
+        scanId: cancelRaceScan.id,
+        organizationId: orgId,
+        projectId,
+        requestedByUserId: userId,
+        reason: 'Concurrent cancel race',
+        now: tRace,
+      }),
+    ]);
+
+    // Exhausted outbox on active scan reconciled cleanly without disturbing active lease
+    const dbExhaustedActiveScan = await ScanModel.findById(exhaustedActiveScan.id);
+    const dbExhaustedActiveOutbox = await ScanDispatchOutboxModel.findOne({
+      scanId: exhaustedActiveScan.id,
+    });
+    expect(dbExhaustedActiveScan?.status).toBe(ScanLifecycleStatusValue.ACQUIRING);
+    expect(dbExhaustedActiveScan?.isActive).toBe(true);
+    expect(dbExhaustedActiveOutbox?.state).toBe(OutboxDispatchStateValue.DISPATCHED);
+    expect(dbExhaustedActiveOutbox?.exhaustedAt).toBeNull();
+
+    // Renewed lease remained active and was never recovered/re-queued
+    const dbRenewScan = await ScanModel.findById(renewRaceScan.id);
+    expect(dbRenewScan?.status).toBe(ScanLifecycleStatusValue.ACQUIRING);
+    expect(dbRenewScan?.isActive).toBe(true);
+
+    // Cancelled scan converged to CANCELLED (or cancellation requested if raced before expiry) and never revived
+    const dbCancelRace = await ScanModel.findById(cancelRaceScan.id);
+    expect(dbCancelRace?.cancellation?.requestedAt).not.toBeNull();
+
+    // Raced dispatch scan never produced duplicate generations or invalid outbox state
+    const dbRacedOutbox = await ScanDispatchOutboxModel.findOne({ scanId: racedDispatchScan.id });
+    expect([OutboxDispatchStateValue.PENDING, OutboxDispatchStateValue.DISPATCHED]).toContain(
+      dbRacedOutbox?.state
+    );
+    expect(enqueuedJobIds.length).toBeLessThanOrEqual(2);
   });
 });

@@ -2,6 +2,7 @@ import {
   failQueuedScanOnDispatchExhausted,
   finalizeExpiredMaxAttemptOutboxCandidate,
   findActiveLeasedScansWithPendingOutboxCandidates,
+  findAttemptedPendingOutboxWithScanStatusCandidates,
   findDispatchedScanOutboxWithScanStatusCandidates,
   findExhaustedScanDispatchOutboxCandidates,
   findExpiredActiveScanLeaseCandidates,
@@ -55,6 +56,7 @@ export interface ScanReconcilerDependencies {
   findActivePendingOutboxCandidates?: typeof findActiveLeasedScansWithPendingOutboxCandidates;
   reconcileActivePendingOutbox?: typeof reconcileActiveScanWithPendingOutbox;
   findDispatchedCandidates?: typeof findDispatchedScanOutboxWithScanStatusCandidates;
+  findAttemptedPendingCandidates?: typeof findAttemptedPendingOutboxWithScanStatusCandidates;
   suppressOutbox?: typeof suppressScanDispatchOutbox;
   rearmOutbox?: typeof rearmScanDispatchOutbox;
   rearmOrExhaustMissingJob?: typeof rearmOrExhaustMissingJobOutbox;
@@ -136,6 +138,7 @@ export function createScanReconciler(dependencies: ScanReconcilerDependencies): 
     findActivePendingOutboxCandidates = findActiveLeasedScansWithPendingOutboxCandidates,
     reconcileActivePendingOutbox = reconcileActiveScanWithPendingOutbox,
     findDispatchedCandidates = findDispatchedScanOutboxWithScanStatusCandidates,
+    findAttemptedPendingCandidates = findAttemptedPendingOutboxWithScanStatusCandidates,
     suppressOutbox = suppressScanDispatchOutbox,
     rearmOutbox,
     rearmOrExhaustMissingJob: rearmOrExhaustMissingJobOverride,
@@ -183,6 +186,7 @@ export function createScanReconciler(dependencies: ScanReconcilerDependencies): 
   let lastSkippedQueueLogged = false;
   let activePendingCursor: ActiveLeasedScanCursor | null = null;
   let missingJobsCursor: DispatchedOutboxCursor | null = null;
+  let pendingDeadJobsAfterId: string | null = null;
 
   function clearScheduledTimer(): void {
     if (pollTimer !== null) {
@@ -313,6 +317,27 @@ export function createScanReconciler(dependencies: ScanReconcilerDependencies): 
         } else if (result.status === 'ALREADY_TERMINAL') {
           summary.terminalOutboxesSuppressed += 1;
         } else if (result.status === 'NOT_ELIGIBLE') {
+          const isActivelyLeased =
+            result.scan.isActive &&
+            (result.scan.status === ScanLifecycleStatusValue.ACQUIRING ||
+              result.scan.status === ScanLifecycleStatusValue.IN_PROGRESS) &&
+            result.scan.lease !== null;
+          if (isActivelyLeased) {
+            const reconciled = await reconcileActivePendingOutbox({
+              scanId: candidate.scanId,
+              organizationId: candidate.organizationId,
+              projectId: candidate.projectId,
+              expectedGeneration: candidate.dispatchGeneration,
+              now: now(),
+            });
+            if (reconciled.status === 'RECONCILED_DISPATCHED') {
+              summary.activeOutboxesReconciled += 1;
+              logger.info?.(
+                `[VibeShield Reconciler] Reconciled EXHAUSTED outbox for actively leased scan to DISPATCHED (scanId=${candidate.scanId}, organizationId=${candidate.organizationId}, projectId=${candidate.projectId}, generation=${candidate.dispatchGeneration})`
+              );
+              continue;
+            }
+          }
           summary.staleOrConflictCount += 1;
         }
       } catch (error) {
@@ -542,10 +567,111 @@ export function createScanReconciler(dependencies: ScanReconcilerDependencies): 
       if (lastProcessedCursor) {
         missingJobsCursor = lastProcessedCursor;
       }
-    } else if (candidates.length < batchSize) {
+      return;
+    }
+    if (candidates.length < batchSize) {
       missingJobsCursor = null;
     } else {
       missingJobsCursor = lastProcessedCursor;
+    }
+
+    // Inspect attempted PENDING outboxes for dead (failed/completed) deterministic BullMQ jobs
+    // so we do not waste 25 dispatch retries when Redis already proves the job cannot execute.
+    const pendingCandidates = await findAttemptedPendingCandidates({
+      limit: batchSize,
+      ...(pendingDeadJobsAfterId ? { afterId: pendingDeadJobsAfterId } : {}),
+    });
+
+    let lastPendingId: string | null = null;
+    let pendingInterrupted = false;
+    for (const { outbox, scan } of pendingCandidates) {
+      if (stopRequested) {
+        pendingInterrupted = true;
+        break;
+      }
+      lastPendingId = outbox.id;
+
+      if (
+        !scan ||
+        !scan.isActive ||
+        isTerminalScanLifecycleStatus(scan.status as ScanLifecycleStatus) ||
+        scan.cancellationRequestedAt !== null
+      ) {
+        continue;
+      }
+      if (
+        scan.status !== ScanLifecycleStatusValue.QUEUED ||
+        scan.hasLease ||
+        scan.attemptCount >= scan.maxAttempts
+      ) {
+        continue;
+      }
+
+      let deadReason: string | null = null;
+      try {
+        const existingJob = await queue.getJob(outbox.jobId);
+        if (existingJob) {
+          const jobState = await existingJob.getState();
+          if (!LIVE_BULLMQ_JOB_STATES.has(jobState)) {
+            deadReason = `Deterministic BullMQ job ${outbox.jobId} entered ${jobState} state while outbox remained PENDING`;
+          }
+        }
+      } catch (queueError) {
+        summary.passErrorCount += 1;
+        logger.warn?.(
+          `[VibeShield Reconciler] Failed BullMQ job inspection for pending jobId=${outbox.jobId}: ${sanitizeReconcilerError(queueError)}`
+        );
+        continue;
+      }
+
+      if (!deadReason) {
+        continue;
+      }
+      if (stopRequested) {
+        pendingInterrupted = true;
+        break;
+      }
+
+      try {
+        const recovered = await resolvedRearmOrExhaustMissingJob({
+          scanId: outbox.scanId,
+          expectedGeneration: outbox.dispatchGeneration,
+          maxRecoveryAttempts: maxMissingJobRecoveryAttempts,
+          allowPendingWithAttempts: true,
+          reason: deadReason,
+          now: now(),
+        });
+        if (recovered.status === 'REARMED') {
+          summary.missingJobsRearmed += 1;
+          logger.warn?.(
+            `[VibeShield Reconciler] Re-armed PENDING outbox with dead BullMQ job (scanId=${outbox.scanId}, organizationId=${outbox.organizationId}, projectId=${outbox.projectId}, previousJobId=${outbox.jobId}, newJobId=${recovered.jobId}, recoveryAttempts=${recovered.outbox.recoveryAttempts ?? 1}/${maxMissingJobRecoveryAttempts})`
+          );
+        } else if (recovered.status === 'EXHAUSTED_FAILED') {
+          summary.missingJobsExhaustedFailed += 1;
+          logger.error?.(
+            `[VibeShield Reconciler] Failed scan after exhausting recovery budget on PENDING dead BullMQ job (scanId=${outbox.scanId}, organizationId=${outbox.organizationId}, projectId=${outbox.projectId}, generation=${outbox.dispatchGeneration})`
+          );
+        } else if (recovered.status === 'SUPPRESSED_TERMINAL') {
+          summary.terminalOutboxesSuppressed += 1;
+        } else if (recovered.status === 'STALE_OR_CONFLICT') {
+          summary.staleOrConflictCount += 1;
+        }
+      } catch (error) {
+        summary.passErrorCount += 1;
+        logger.error?.(
+          `[VibeShield Reconciler] Failed PENDING dead-job recovery (scanId=${outbox.scanId}, generation=${outbox.dispatchGeneration}): ${sanitizeReconcilerError(error)}`
+        );
+      }
+    }
+
+    if (pendingInterrupted) {
+      if (lastPendingId) {
+        pendingDeadJobsAfterId = lastPendingId;
+      }
+    } else if (pendingCandidates.length < batchSize) {
+      pendingDeadJobsAfterId = null;
+    } else {
+      pendingDeadJobsAfterId = lastPendingId;
     }
   }
 
@@ -641,20 +767,19 @@ export function createScanReconciler(dependencies: ScanReconcilerDependencies): 
   }
 
   async function stop(): Promise<void> {
-    if (state === 'stopped' || state === 'idle') {
-      stopRequested = true;
-      clearScheduledTimer();
-      state = 'stopped';
-      return;
-    }
     if (stopPromise) {
       return stopPromise;
     }
 
     stopRequested = true;
-    state = 'stopping';
     clearScheduledTimer();
 
+    if (!inFlightSweepPromise) {
+      state = 'stopped';
+      return;
+    }
+
+    state = 'stopping';
     stopPromise = (async () => {
       if (inFlightSweepPromise) {
         await inFlightSweepPromise.catch(() => undefined);

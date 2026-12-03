@@ -540,8 +540,9 @@ const baseApiEnvSchema = baseEnvSchema.extend({
     .optional(),
 
   /**
-   * Enables or disables the API-side periodic scan recovery & reconciliation sweeper when
-   * QUEUE_ENABLED=true. Defaults to enabled whenever QUEUE_ENABLED=true unless set to 'false'.
+   * Enables or disables the API-side periodic scan recovery & reconciliation sweeper.
+   * Defaults to enabled unless explicitly set to 'false'; when queue/Redis is unavailable,
+   * MongoDB-only recovery passes still run while BullMQ missing-job checks are skipped.
    */
   SCAN_RECONCILER_ENABLED: z
     .enum(['true', 'false'])
@@ -741,14 +742,6 @@ export const apiEnvSchema = baseApiEnvSchema.superRefine((env, ctx) => {
       code: z.ZodIssueCode.custom,
       path: ['QUEUE_ENABLED'],
       message: 'QUEUE_ENABLED must be true when SCAN_OUTBOX_DISPATCHER_ENABLED is true',
-    });
-  }
-
-  if (env.SCAN_RECONCILER_ENABLED && !env.QUEUE_ENABLED) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['QUEUE_ENABLED'],
-      message: 'QUEUE_ENABLED must be true when SCAN_RECONCILER_ENABLED is true',
     });
   }
 
@@ -956,11 +949,11 @@ export function toScanDispatcherConfig(env: ApiEnv): ScanDispatcherRuntimeConfig
 }
 
 /**
- * Extracts validated scan recovery reconciler configuration, or returns `null` when queue
- * functionality is disabled or `SCAN_RECONCILER_ENABLED` is explicitly `'false'`.
+ * Extracts validated scan recovery reconciler configuration, or returns `null` when
+ * `SCAN_RECONCILER_ENABLED` is explicitly `'false'`.
  */
 export function toScanReconcilerConfig(env: ApiEnv): ScanReconcilerRuntimeConfig | null {
-  if (!env.QUEUE_ENABLED || !env.REDIS_URL || env.SCAN_RECONCILER_ENABLED === false) {
+  if (env.SCAN_RECONCILER_ENABLED === false) {
     return null;
   }
 
