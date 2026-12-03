@@ -7,6 +7,7 @@ import { EnvValidationError } from '@vibeshield/env';
 import { UnrecoverableError, type Job, type ScanQueueJobPayload } from '@vibeshield/queue';
 import { ScanFailureCodeValue, ScanLifecycleStatusValue } from '@vibeshield/types';
 import {
+  acquireWorkerWorkspaceLease,
   ArchiveExtractionError,
   buildValidatedScanProcessor,
   cleanupOrphanedWorkspaces,
@@ -15,6 +16,8 @@ import {
   createWorkerLogger,
   InternalAcquisitionError,
   loadWorkerConfig,
+  WORKER_LEASE_FILE_SUFFIX,
+  WORKER_WORKSPACE_ROOT_PREFIX,
   type AcquiredRepositoryArchive,
   type ExtractedWorkspaceHandle,
   type ScanAcquisitionLifecycleDeps,
@@ -150,14 +153,15 @@ function makeLifecycleMocks(
       status: 'UPDATED' as const,
       scan: makePublicScan() as any,
     })),
-    findScanByIdInOrganization: vi.fn(async () => makePublicScan() as any),
-    transitionScanToInProgress: vi.fn(async () => ({
-      status: 'UPDATED' as const,
-      scan: makePublicScan({ status: ScanLifecycleStatusValue.IN_PROGRESS }) as any,
-    })),
-    completeScanWithLease: vi.fn(async () => ({
-      status: 'UPDATED' as const,
-      scan: makePublicScan({ status: ScanLifecycleStatusValue.COMPLETED, isActive: false }) as any,
+    completeAcquisitionPreparedWithLease: vi.fn(async () => ({
+      status: 'PREPARED' as const,
+      scan: makePublicScan({
+        status: ScanLifecycleStatusValue.PREPARED,
+        isActive: false,
+        preparedAt: new Date(),
+        completedAt: null,
+        lease: null,
+      }) as any,
     })),
     failScanWithLease: vi.fn(async () => ({
       status: 'UPDATED' as const,
@@ -272,10 +276,78 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
       await expect(stat(unrelatedDir)).resolves.toBeDefined();
       await expect(stat(outsideTarget)).resolves.toBeDefined();
     });
+
+    it('protects active sibling worker workspaces from startup cleanup while removing crashed expired worker workspaces and refusing symlinks', async () => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), 'vs-shared-ws-'));
+      tempDirs.push(rootDir);
+
+      // Worker 1 holds a live ownership lease on the shared root
+      const worker1Lease = await acquireWorkerWorkspaceLease({
+        workerId: 'worker-live-1',
+        workspaceParentDir: rootDir,
+        leaseDurationMs: 30_000,
+        heartbeatIntervalMs: 10_000,
+      });
+      const worker1ActiveScanDir = path.join(
+        worker1Lease.workerWorkspaceDir,
+        `vs-ws-${SCAN_ID}-active`
+      );
+      await mkdir(worker1ActiveScanDir);
+      await writeFile(path.join(worker1ActiveScanDir, 'repo.txt'), 'active-work');
+
+      // Crashed worker left an expired lease file + workspace
+      const crashedDir = path.join(rootDir, `${WORKER_WORKSPACE_ROOT_PREFIX}worker-crashed-2`);
+      const crashedScanDir = path.join(crashedDir, `vs-ws-${SCAN_ID}-crashed`);
+      const crashedLeasePath = path.join(
+        rootDir,
+        `${WORKER_WORKSPACE_ROOT_PREFIX}worker-crashed-2${WORKER_LEASE_FILE_SUFFIX}`
+      );
+      await mkdir(crashedScanDir, { recursive: true, mode: 0o700 });
+      await writeFile(path.join(crashedScanDir, 'stale.txt'), 'stale-data');
+      await writeFile(
+        crashedLeasePath,
+        JSON.stringify({
+          workerId: 'worker-crashed-2',
+          leaseTokenNonce: 'nonce-1',
+          acquiredAt: new Date(Date.now() - 120_000).toISOString(),
+          heartbeatAt: new Date(Date.now() - 90_000).toISOString(),
+          expiresAt: new Date(Date.now() - 30_000).toISOString(),
+        })
+      );
+
+      // Attacker symlink planted in shared root
+      const outsideTarget = await mkdtemp(path.join(os.tmpdir(), 'vs-outside-worker-'));
+      tempDirs.push(outsideTarget);
+      await writeFile(path.join(outsideTarget, 'secret.txt'), 'preserve');
+      await symlink(outsideTarget, path.join(rootDir, `${WORKER_WORKSPACE_ROOT_PREFIX}evil-sym`));
+
+      try {
+        const result = await cleanupOrphanedWorkspaces({
+          workspaceParentDir: rootDir,
+          currentWorkerId: 'worker-booting-3',
+          hasActiveWorkerLeaseInDb: async () => false,
+          hasActiveScanLeaseInDb: async () => false,
+        });
+
+        expect(result.removedCount).toBe(1);
+        expect(result.skippedActiveCount).toBe(1);
+        expect(result.failedCount).toBe(1);
+
+        // Live sibling worker workspace MUST remain untouched
+        await expect(stat(worker1ActiveScanDir)).resolves.toBeDefined();
+        // Crashed worker workspace and lease marker MUST be removed
+        await expect(stat(crashedDir)).rejects.toThrow();
+        await expect(stat(crashedLeasePath)).rejects.toThrow();
+        // Outside symlink target MUST remain untouched
+        await expect(stat(path.join(outsideTarget, 'secret.txt'))).resolves.toBeDefined();
+      } finally {
+        await worker1Lease.release();
+      }
+    });
   });
 
   describe('Happy path, payload validation, and duplicate delivery', () => {
-    it('executes full lifecycle (claim -> acquire -> extract -> IN_PROGRESS -> COMPLETED) and cleans up workspace without leaking secrets', async () => {
+    it('executes acquisition lifecycle (claim -> acquire -> extract -> PREPARED) without marking unscanned scan COMPLETED or leaking secrets', async () => {
       const logMessages: string[] = [];
       const logger = createWorkerLogger('debug', [WORKER_SECRET, 'RedisSecretPass99!'], {
         info: (msg) => logMessages.push(msg),
@@ -299,13 +371,12 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
 
       const result = await processor({ scanId: SCAN_ID }, makeFakeJob());
       expect(result).toMatchObject({
-        status: 'COMPLETED',
+        status: 'PREPARED',
         scanId: SCAN_ID,
         resolvedCommitSha: COMMIT_SHA,
       });
       expect(lifecycle.claimQueuedScanForAcquisition).toHaveBeenCalledTimes(1);
-      expect(lifecycle.transitionScanToInProgress).toHaveBeenCalledTimes(1);
-      expect(lifecycle.completeScanWithLease).toHaveBeenCalledTimes(1);
+      expect(lifecycle.completeAcquisitionPreparedWithLease).toHaveBeenCalledTimes(1);
       expect(cleanupSpy).toHaveBeenCalledTimes(1);
       expect(logMessages.join('\n')).not.toContain(LEASE_TOKEN);
       expect(logMessages.join('\n')).not.toContain(WORKER_SECRET);
@@ -406,7 +477,7 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
       const result = await processor({ scanId: SCAN_ID }, makeFakeJob());
       expect(result).toEqual({ status: 'LEASE_LOST', scanId: SCAN_ID });
       expect(renewSpy).toHaveBeenCalledTimes(2);
-      expect(lifecycle.completeScanWithLease).not.toHaveBeenCalled();
+      expect(lifecycle.completeAcquisitionPreparedWithLease).not.toHaveBeenCalled();
       expect(lifecycle.failScanWithLease).not.toHaveBeenCalled();
       expect(lifecycle.cancelScanWithLease).not.toHaveBeenCalled();
     });
@@ -437,7 +508,7 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
         'Scan worker lease heartbeat failed during execution.'
       );
       expect(lifecycle.releaseScanLeaseForRetry).toHaveBeenCalledTimes(1);
-      expect(lifecycle.completeScanWithLease).not.toHaveBeenCalled();
+      expect(lifecycle.completeAcquisitionPreparedWithLease).not.toHaveBeenCalled();
     });
 
     it('detects cancellation via heartbeat and transitions to CANCELLED without overwriting', async () => {
@@ -468,14 +539,14 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
       const result = await processor({ scanId: SCAN_ID }, makeFakeJob());
       expect(result).toEqual({ status: 'CANCELLED', scanId: SCAN_ID });
       expect(lifecycle.cancelScanWithLease).toHaveBeenCalledTimes(1);
-      expect(lifecycle.completeScanWithLease).not.toHaveBeenCalled();
+      expect(lifecycle.completeAcquisitionPreparedWithLease).not.toHaveBeenCalled();
       expect(lifecycle.failScanWithLease).not.toHaveBeenCalled();
     });
 
-    it('honors CANCEL_REQUESTED returned by completeScanWithLease and cleans up workspace', async () => {
+    it('honors CANCEL_REQUESTED returned by completeAcquisitionPreparedWithLease and cleans up workspace', async () => {
       const cleanupSpy = vi.fn(async () => ({ cleaned: true as const, alreadyCleaned: false }));
       const lifecycle = makeLifecycleMocks({
-        completeScanWithLease: vi.fn(async () => ({
+        completeAcquisitionPreparedWithLease: vi.fn(async () => ({
           status: 'CANCEL_REQUESTED' as const,
           scan: makePublicScan() as any,
         })),
@@ -492,6 +563,36 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
       expect(result).toEqual({ status: 'CANCELLED', scanId: SCAN_ID });
       expect(lifecycle.cancelScanWithLease).toHaveBeenCalledTimes(1);
       expect(cleanupSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('honors CANCEL_REQUESTED during INVALID_BINDING pre-claim failure without overwriting cancellation (WRK-004)', async () => {
+      const lifecycle = makeLifecycleMocks({
+        loadScanExecutionTarget: vi.fn(async () => ({
+          status: 'INVALID_BINDING' as const,
+          scanId: SCAN_ID,
+          organizationId: ORG_ID,
+          projectId: PROJECT_ID,
+          currentStatus: ScanLifecycleStatusValue.QUEUED,
+          reason: 'PROJECT_ARCHIVED' as const,
+          failureCode: ScanFailureCodeValue.PROJECT_ARCHIVED,
+          message: 'Parent project is archived.',
+        })),
+        failScanWithLease: vi.fn(async () => ({
+          status: 'CANCEL_REQUESTED' as const,
+          scan: makePublicScan() as any,
+        })),
+      });
+
+      const processor = createScanAcquisitionProcessor({
+        config: makeConfig(),
+        acquisitionClient: { acquireRepositoryArchive: vi.fn(async () => makeFakeArchive()) },
+        lifecycle,
+      });
+
+      const result = await processor({ scanId: SCAN_ID }, makeFakeJob());
+      expect(result).toEqual({ status: 'CANCELLED', scanId: SCAN_ID });
+      expect(lifecycle.failScanWithLease).toHaveBeenCalledTimes(1);
+      expect(lifecycle.cancelScanWithLease).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -546,20 +647,22 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
       );
     });
 
-    it('fails permanently without retry on ArchiveExtractionError security violations and cleans up workspace', async () => {
+    it('fails permanently without retry on ArchiveExtractionError security violations, aborts unconsumed stream (WRK-003), and preserves failure cause', async () => {
+      const archive = makeFakeArchive();
       const lifecycle = makeLifecycleMocks();
       const processor = createScanAcquisitionProcessor({
         config: makeConfig(),
-        acquisitionClient: { acquireRepositoryArchive: vi.fn(async () => makeFakeArchive()) },
+        acquisitionClient: { acquireRepositoryArchive: vi.fn(async () => archive) },
         extractArchive: vi.fn(async () => {
           throw new ArchiveExtractionError('INVALID_ARCHIVE_PATH', 'Path traversal ../etc/passwd');
         }),
         lifecycle,
       });
 
-      await expect(processor({ scanId: SCAN_ID }, makeFakeJob())).rejects.toBeInstanceOf(
-        UnrecoverableError
-      );
+      const err = await processor({ scanId: SCAN_ID }, makeFakeJob()).catch((caught) => caught);
+      expect(err).toBeInstanceOf(UnrecoverableError);
+      expect((err as Error).message).toContain('Path traversal');
+      expect(archive.abort).toHaveBeenCalledTimes(1);
       expect(lifecycle.releaseScanLeaseForRetry).not.toHaveBeenCalled();
       expect(lifecycle.failScanWithLease).toHaveBeenCalledWith(
         expect.objectContaining({

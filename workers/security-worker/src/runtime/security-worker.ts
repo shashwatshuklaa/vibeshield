@@ -19,8 +19,13 @@ import {
   type WorkerHealthSummary,
   type WorkerLifecycleState,
 } from '@vibeshield/queue';
+import {
+  acquireWorkerWorkspaceLease,
+  cleanupOrphanedWorkspaces,
+  type WorkerWorkspaceOwnershipHandle,
+} from '../acquisition/workspace-ownership.js';
 import type { WorkerConfig } from '../config/env.js';
-import { cleanupOrphanedWorkspaces } from '../scans/scan-acquisition-processor.js';
+import { createDefaultWorkerId } from '../scans/scan-acquisition-processor.js';
 import { createWorkerLogger, formatSafeWorkerMessage, type WorkerLogger } from '../utils/logger.js';
 
 export type SecurityScanJobProcessor<TResult = void> = (
@@ -68,9 +73,12 @@ export interface SecurityWorkerStatus extends WorkerHealthSummary {
 
 export interface SecurityWorkerRuntimeOptions<TResult = unknown> {
   config: WorkerConfig;
+  workerId?: string;
   processor?: SecurityScanJobProcessor<TResult>;
   processorFactory?: (context: {
     shutdownSignal: AbortSignal;
+    workerId: string;
+    workerWorkspaceDir?: string;
   }) => SecurityScanJobProcessor<TResult>;
   cleanupOrphanedWorkspacesOnStart?: boolean;
   logger?: WorkerLogger;
@@ -79,8 +87,10 @@ export interface SecurityWorkerRuntimeOptions<TResult = unknown> {
 }
 
 export interface SecurityWorkerRuntime {
+  readonly workerId: string;
   readonly queueName: string;
   readonly shutdownSignal: AbortSignal;
+  readonly workerWorkspaceDir?: string;
   start(): Promise<void>;
   stop(): Promise<{ timedOut: boolean }>;
   getStatus(): SecurityWorkerStatus;
@@ -192,16 +202,24 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
       },
     });
 
+  const workerId = options.workerId ?? createDefaultWorkerId();
   let state: WorkerLifecycleState = 'not_initialized';
   let handle: ManagedWorkerHandle<ScanQueueJobPayload, unknown, 'scan'> | null = null;
   let stopPromise: Promise<{ timedOut: boolean }> | null = null;
   let shutdownAbortController = new AbortController();
+  let workspaceOwnership: WorkerWorkspaceOwnershipHandle | null = null;
 
   const resolveProcessor = (): SecurityScanJobProcessor<TResult> => {
     const candidate =
       options.processor ??
       (options.processorFactory
-        ? options.processorFactory({ shutdownSignal: shutdownAbortController.signal })
+        ? options.processorFactory({
+            shutdownSignal: shutdownAbortController.signal,
+            workerId,
+            get workerWorkspaceDir() {
+              return workspaceOwnership?.workerWorkspaceDir;
+            },
+          })
         : null) ??
       (registeredScanProcessor as SecurityScanJobProcessor<TResult> | null);
     if (typeof candidate !== 'function') {
@@ -215,9 +233,13 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
   };
 
   return {
+    workerId,
     queueName: QUEUE_NAMES.SCAN_JOBS,
     get shutdownSignal(): AbortSignal {
       return shutdownAbortController.signal;
+    },
+    get workerWorkspaceDir(): string | undefined {
+      return workspaceOwnership?.workerWorkspaceDir;
     },
 
     async start(): Promise<void> {
@@ -264,7 +286,19 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
         }
 
         if (options.cleanupOrphanedWorkspacesOnStart !== false) {
-          await cleanupOrphanedWorkspaces(config.workspaceParentDir, logger);
+          workspaceOwnership = await acquireWorkerWorkspaceLease({
+            workerId,
+            workspaceParentDir: config.workspaceParentDir,
+            leaseDurationMs: config.leaseDurationMs,
+            heartbeatIntervalMs: config.heartbeatIntervalMs,
+            logger,
+          });
+          await cleanupOrphanedWorkspaces({
+            workspaceParentDir: config.workspaceParentDir,
+            currentWorkerId: workerId,
+            orphanGraceMs: config.leaseDurationMs + 10_000,
+            logger,
+          });
         }
 
         createdHandle = workerFactory(wrappedProcessor, {
@@ -346,6 +380,10 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
         if (createdHandle) {
           await createdHandle.close(true).catch(() => undefined);
         }
+        if (workspaceOwnership) {
+          await workspaceOwnership.release().catch(() => undefined);
+          workspaceOwnership = null;
+        }
         if (dbConnectedByStart || databaseManager.isConnected()) {
           await databaseManager.disconnect().catch(() => undefined);
         }
@@ -398,6 +436,18 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
           closeError = err;
         } finally {
           handle = null;
+        }
+
+        try {
+          if (workspaceOwnership) {
+            await workspaceOwnership.release();
+          }
+        } catch (wsErr) {
+          if (!closeError) {
+            closeError = wsErr;
+          }
+        } finally {
+          workspaceOwnership = null;
         }
 
         try {

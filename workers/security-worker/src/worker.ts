@@ -46,12 +46,37 @@ export async function startSecurityWorkerHost<TResult = unknown>(
     processor: options.processor,
     ...(!options.processor && !hasSecurityScanProcessor() && canUseDefaultAcquisitionProcessor
       ? {
-          processorFactory: ({ shutdownSignal }: { shutdownSignal: AbortSignal }) =>
-            createScanAcquisitionProcessor({
+          processorFactory: (context: {
+            shutdownSignal: AbortSignal;
+            workerId: string;
+            workerWorkspaceDir?: string;
+          }) => {
+            const fallbackProcessor = createScanAcquisitionProcessor({
               config,
+              workerId: context.workerId,
               logger,
-              shutdownSignal,
-            }) as unknown as SecurityScanJobProcessor<TResult>,
+              shutdownSignal: context.shutdownSignal,
+            });
+            let activeProcessor: typeof fallbackProcessor | null = null;
+
+            return ((
+              innerPayload: Parameters<SecurityScanJobProcessor>[0],
+              innerJob: Parameters<SecurityScanJobProcessor>[1]
+            ) => {
+              if (!activeProcessor) {
+                activeProcessor = context.workerWorkspaceDir
+                  ? createScanAcquisitionProcessor({
+                      config,
+                      workerId: context.workerId,
+                      workerWorkspaceDir: context.workerWorkspaceDir,
+                      logger,
+                      shutdownSignal: context.shutdownSignal,
+                    })
+                  : fallbackProcessor;
+              }
+              return activeProcessor(innerPayload, innerJob as never);
+            }) as unknown as SecurityScanJobProcessor<TResult>;
+          },
         }
       : {}),
     logger,

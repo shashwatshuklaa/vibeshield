@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -8,6 +8,7 @@ import zlib from 'node:zlib';
 import { pack as createTarPack } from 'tar-stream';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
+  claimQueuedScanForAcquisition,
   connectDatabase,
   createQueuedScanWithOutbox,
   DatabaseConnectionManager,
@@ -42,8 +43,11 @@ import {
 import {
   createScanAcquisitionProcessor,
   createSecurityWorkerRuntime,
+  extractRepositoryArchive,
   InternalAcquisitionError,
   loadWorkerConfig,
+  WORKER_LEASE_FILE_SUFFIX,
+  WORKER_WORKSPACE_ROOT_PREFIX,
   type AcquiredRepositoryArchive,
   type WorkerConfig,
 } from '../index.js';
@@ -307,7 +311,7 @@ describe.skipIf(!REPLICA_URI)(
       };
     }
 
-    it('claims queued scan, acquires/extracts archive, transitions to COMPLETED, suppresses outbox, and cleans workspace', async () => {
+    it('claims queued scan, acquires/extracts archive, transitions to PREPARED (not COMPLETED), suppresses outbox, and cleans workspace', async () => {
       const ctx = await seedScanContext();
       const tarball = await buildSampleTarGzBuffer();
       const commitSha = 'b'.repeat(40);
@@ -343,14 +347,16 @@ describe.skipIf(!REPLICA_URI)(
 
       const outcome = await processor({ scanId: ctx.scanId }, makeFakeJob(ctx.scanId));
       expect(outcome).toMatchObject({
-        status: 'COMPLETED',
+        status: 'PREPARED',
         scanId: ctx.scanId,
         resolvedCommitSha: commitSha,
       });
 
       const scanDoc = await ScanModel.findById(ctx.scanId).lean();
-      expect(scanDoc?.status).toBe(ScanLifecycleStatusValue.COMPLETED);
+      expect(scanDoc?.status).toBe(ScanLifecycleStatusValue.PREPARED);
       expect(scanDoc?.isActive).toBe(false);
+      expect(scanDoc?.preparedAt).toBeInstanceOf(Date);
+      expect(scanDoc?.completedAt).toBeNull();
       expect(scanDoc?.lease).toBeNull();
       expect(scanDoc?.acquisition?.resolvedCommitSha).toBe(commitSha);
       expect(scanDoc?.acquisition?.extractedFileCount).toBe(1);
@@ -402,7 +408,7 @@ describe.skipIf(!REPLICA_URI)(
       ]);
 
       const statuses = [res1.status, res2.status].sort();
-      expect(statuses).toContain('COMPLETED');
+      expect(statuses).toContain('PREPARED');
       expect(statuses.some((s) => s === 'SKIPPED_NOT_CLAIMABLE' || s === 'SKIPPED_TERMINAL')).toBe(
         true
       );
@@ -547,6 +553,179 @@ describe.skipIf(!REPLICA_URI)(
 
       const outbox = await ScanDispatchOutboxModel.findOne({ scanId: ctx.scanId }).lean();
       expect(outbox?.state).toBe(OutboxDispatchStateValue.SUPPRESSED);
+    });
+
+    it('handles Promise.all race between requestScanCancellation and post-extraction PREPARED finalization atomically', async () => {
+      const ctx = await seedScanContext();
+      const tarball = await buildSampleTarGzBuffer();
+      const commitSha = 'e'.repeat(40);
+
+      let extractionEntered!: () => void;
+      const extractionEnteredPromise = new Promise<void>((resolve) => {
+        extractionEntered = resolve;
+      });
+      let allowExtractionFinish!: () => void;
+      const allowExtractionFinishPromise = new Promise<void>((resolve) => {
+        allowExtractionFinish = resolve;
+      });
+
+      const processor = createScanAcquisitionProcessor({
+        config: buildConfig({ heartbeatIntervalMs: 5_000, leaseDurationMs: 20_000 }),
+        workerId: 'worker-race-1',
+        acquisitionClient: {
+          acquireRepositoryArchive: async ({ scanId, leaseToken }) => {
+            await setScanResolvedCommitWithLease({
+              scanId,
+              organizationId: ctx.orgId,
+              projectId: ctx.projectId,
+              leaseToken,
+              resolvedCommitSha: commitSha,
+            });
+            return {
+              scanId,
+              contentType: 'application/gzip',
+              declaredContentLength: tarball.length,
+              maxArchiveBytes: 1024 * 1024,
+              stream: Readable.from([tarball]),
+              bytesReceived: () => tarball.length,
+              abort: () => undefined,
+            };
+          },
+        },
+        extractArchive: async (input) => {
+          const handle = await extractRepositoryArchive(input);
+          extractionEntered();
+          await allowExtractionFinishPromise;
+          return handle;
+        },
+      });
+
+      const workerPromise = processor({ scanId: ctx.scanId }, makeFakeJob(ctx.scanId));
+      await extractionEnteredPromise;
+
+      allowExtractionFinish();
+      const [workerOutcome, cancelOutcome] = await Promise.all([
+        workerPromise,
+        requestScanCancellation({
+          scanId: ctx.scanId,
+          organizationId: ctx.orgId,
+          projectId: ctx.projectId,
+          requestedByUserId: ctx.userId,
+          reason: 'Concurrent race cancellation',
+        }),
+      ]);
+
+      expect(['PREPARED', 'CANCELLED']).toContain(workerOutcome.status);
+      const finalScan = await ScanModel.findById(ctx.scanId).lean();
+      expect(finalScan?.isActive).toBe(false);
+      expect([ScanLifecycleStatusValue.PREPARED, ScanLifecycleStatusValue.CANCELLED]).toContain(
+        finalScan?.status
+      );
+      if (cancelOutcome.status === 'CANCELLATION_REQUESTED') {
+        expect(workerOutcome.status).toBe('CANCELLED');
+        expect(finalScan?.status).toBe(ScanLifecycleStatusValue.CANCELLED);
+      }
+
+      const outbox = await ScanDispatchOutboxModel.findOne({ scanId: ctx.scanId }).lean();
+      expect(outbox?.state).toBe(OutboxDispatchStateValue.SUPPRESSED);
+      expect(await readdir(workspaceRoot)).toEqual([]);
+    });
+
+    it('runs startup cleanup safely across sibling workers on a shared volume with real MongoDB leases', async () => {
+      const ctx = await seedScanContext();
+      const sharedRoot = await mkdtemp(path.join(workspaceRoot, 'shared-host-'));
+
+      try {
+        const makeStubDbManager = () => {
+          let connected = true;
+          return {
+            async connect() {
+              connected = true;
+            },
+            async disconnect() {
+              connected = false;
+            },
+            isConnected: () => connected,
+            getStatus: () => ({
+              state: connected ? ('connected' as const) : ('disconnected' as const),
+              readyState: connected ? 1 : 0,
+              isConnected: connected,
+            }),
+          };
+        };
+
+        const runtime1 = createSecurityWorkerRuntime({
+          config: buildConfig({ workspaceParentDir: sharedRoot, leaseDurationMs: 20_000 }),
+          workerId: 'worker-active-1',
+          databaseManager: makeStubDbManager(),
+          processor: async () => undefined,
+          workerFactory: (_proc, opts) => ({
+            name: QUEUE_NAMES.SCAN_JOBS,
+            concurrency: opts.concurrency ?? 2,
+            worker: new MockWorkerHandle() as unknown as ManagedWorkerHandle['worker'],
+            close: async () => undefined,
+          }),
+        });
+
+        await runtime1.start();
+        // Worker 1 creates an active workspace + active DB lease
+        const activeClaim = await claimQueuedScanForAcquisition({
+          scanId: ctx.scanId,
+          organizationId: ctx.orgId,
+          projectId: ctx.projectId,
+          workerId: runtime1.workerId,
+          leaseDurationMs: 30_000,
+        });
+        expect(activeClaim.status).toBe('CLAIMED');
+        const activeWsPath = path.join(runtime1.workerWorkspaceDir!, `vs-ws-${ctx.scanId}-live`);
+        await mkdir(activeWsPath, { recursive: true });
+        await writeFile(path.join(activeWsPath, 'code.ts'), 'export const x = 1;');
+
+        // Crashed Worker X left expired lease file + orphaned workspace
+        const deadDir = path.join(sharedRoot, `${WORKER_WORKSPACE_ROOT_PREFIX}worker-dead-x`);
+        const deadScanDir = path.join(deadDir, 'vs-ws-dead-123');
+        const deadLease = path.join(
+          sharedRoot,
+          `${WORKER_WORKSPACE_ROOT_PREFIX}worker-dead-x${WORKER_LEASE_FILE_SUFFIX}`
+        );
+        await mkdir(deadScanDir, { recursive: true, mode: 0o700 });
+        await writeFile(path.join(deadScanDir, 'old.txt'), 'dead');
+        await writeFile(
+          deadLease,
+          JSON.stringify({
+            workerId: 'worker-dead-x',
+            leaseTokenNonce: 'dead-nonce',
+            acquiredAt: new Date(Date.now() - 120_000).toISOString(),
+            heartbeatAt: new Date(Date.now() - 90_000).toISOString(),
+            expiresAt: new Date(Date.now() - 30_000).toISOString(),
+          })
+        );
+
+        const runtime2 = createSecurityWorkerRuntime({
+          config: buildConfig({ workspaceParentDir: sharedRoot, leaseDurationMs: 20_000 }),
+          workerId: 'worker-sibling-2',
+          databaseManager: makeStubDbManager(),
+          processor: async () => undefined,
+          workerFactory: (_proc, opts) => ({
+            name: QUEUE_NAMES.SCAN_JOBS,
+            concurrency: opts.concurrency ?? 2,
+            worker: new MockWorkerHandle() as unknown as ManagedWorkerHandle['worker'],
+            close: async () => undefined,
+          }),
+        });
+
+        await runtime2.start();
+        // Worker 2 startup must preserve Worker 1's active workspace while cleaning crashed Worker X
+        await expect(stat(activeWsPath)).resolves.toBeDefined();
+        await expect(stat(deadDir)).rejects.toThrow();
+        await expect(stat(deadLease)).rejects.toThrow();
+
+        await rm(activeWsPath, { recursive: true, force: true });
+        await runtime1.stop();
+        await runtime2.stop();
+      } finally {
+        await rm(sharedRoot, { recursive: true, force: true }).catch(() => undefined);
+      }
     });
   }
 );

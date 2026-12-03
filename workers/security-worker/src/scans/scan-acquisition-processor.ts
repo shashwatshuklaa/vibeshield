@@ -1,17 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { readdir } from 'node:fs/promises';
 import os from 'node:os';
-import path from 'node:path';
 import {
   cancelScanWithLease,
   claimQueuedScanForAcquisition,
-  completeScanWithLease,
+  completeAcquisitionPreparedWithLease,
   failScanWithLease,
-  findScanByIdInOrganization,
   loadScanExecutionTarget,
   releaseScanLeaseForRetry,
   renewScanWorkerLease,
-  transitionScanToInProgress,
 } from '@vibeshield/database';
 import {
   extractRedisUrlPassword,
@@ -26,10 +22,7 @@ import {
 } from '@vibeshield/types';
 import {
   ArchiveExtractionError,
-  cleanupWorkspaceDirectory,
-  DEFAULT_WORKSPACE_ROOT_DIRNAME,
   extractRepositoryArchive,
-  WORKSPACE_DIR_PREFIX,
   type ArchiveExtractionLimits,
   type ExtractedWorkspaceHandle,
   type ExtractionMetadata,
@@ -38,15 +31,18 @@ import {
   createInternalAcquisitionClient,
   InternalAcquisitionError,
   requireInternalAcquisitionConfig,
+  type AcquiredRepositoryArchive,
   type InternalAcquisitionClient,
 } from '../acquisition/internal-acquisition-client.js';
 import type { WorkerConfig } from '../config/env.js';
 import type { SecurityScanJobProcessor } from '../runtime/security-worker.js';
 import { createWorkerLogger, formatSafeWorkerMessage, type WorkerLogger } from '../utils/logger.js';
 
+export { cleanupOrphanedWorkspaces } from '../acquisition/workspace-ownership.js';
+
 export type ScanAcquisitionProcessorResult =
   | {
-      status: 'COMPLETED';
+      status: 'PREPARED';
       scanId: string;
       resolvedCommitSha: string;
       metadata: ExtractionMetadata;
@@ -74,9 +70,7 @@ export interface ScanAcquisitionLifecycleDeps {
   loadScanExecutionTarget: typeof loadScanExecutionTarget;
   claimQueuedScanForAcquisition: typeof claimQueuedScanForAcquisition;
   renewScanWorkerLease: typeof renewScanWorkerLease;
-  findScanByIdInOrganization: typeof findScanByIdInOrganization;
-  transitionScanToInProgress: typeof transitionScanToInProgress;
-  completeScanWithLease: typeof completeScanWithLease;
+  completeAcquisitionPreparedWithLease: typeof completeAcquisitionPreparedWithLease;
   failScanWithLease: typeof failScanWithLease;
   cancelScanWithLease: typeof cancelScanWithLease;
   releaseScanLeaseForRetry: typeof releaseScanLeaseForRetry;
@@ -85,6 +79,11 @@ export interface ScanAcquisitionLifecycleDeps {
 export interface CreateScanAcquisitionProcessorOptions {
   config: WorkerConfig;
   workerId?: string;
+  /**
+   * Worker-owned parent directory created under `acquireWorkerWorkspaceLease`.
+   * Falls back to `config.workspaceParentDir` when omitted.
+   */
+  workerWorkspaceDir?: string;
   logger?: WorkerLogger;
   shutdownSignal?: AbortSignal;
   acquisitionClient?: Pick<InternalAcquisitionClient, 'acquireRepositoryArchive'>;
@@ -100,7 +99,8 @@ interface ClassifiedExecutionError {
 }
 
 /**
- * Generates a unique, bounded worker instance identity suitable for MongoDB lease tracking.
+ * Generates a unique, bounded worker instance identity suitable for MongoDB lease tracking
+ * and per-worker filesystem ownership isolation.
  */
 export function createDefaultWorkerId(): string {
   const safeHost = os
@@ -108,57 +108,6 @@ export function createDefaultWorkerId(): string {
     .replace(/[^a-zA-Z0-9._-]/g, '-')
     .slice(0, 48);
   return `worker-${safeHost || 'host'}-${process.pid}-${randomUUID().slice(0, 8)}`.slice(0, 128);
-}
-
-/**
- * Removes orphaned `vs-ws-*` workspace directories left behind by prior crashed worker processes
- * using the hardened containment-checked `cleanupWorkspaceDirectory` helper.
- */
-export async function cleanupOrphanedWorkspaces(
-  workspaceParentDir: string | undefined,
-  logger?: WorkerLogger
-): Promise<{ removedCount: number; failedCount: number }> {
-  const parentDir = path.resolve(
-    workspaceParentDir ?? path.join(os.tmpdir(), DEFAULT_WORKSPACE_ROOT_DIRNAME)
-  );
-
-  let entries: string[];
-  try {
-    entries = await readdir(parentDir);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return { removedCount: 0, failedCount: 0 };
-    }
-    logger?.warn('Unable to scan worker workspace root for orphaned directories.', {
-      error: formatSafeWorkerMessage(error),
-    });
-    return { removedCount: 0, failedCount: 1 };
-  }
-
-  let removedCount = 0;
-  let failedCount = 0;
-
-  for (const entry of entries) {
-    if (!entry.startsWith(WORKSPACE_DIR_PREFIX)) {
-      continue;
-    }
-
-    const candidatePath = path.join(parentDir, entry);
-    try {
-      const outcome = await cleanupWorkspaceDirectory(candidatePath, parentDir);
-      if (!outcome.alreadyCleaned) {
-        removedCount += 1;
-      }
-    } catch (error) {
-      failedCount += 1;
-      logger?.warn('Failed to clean up orphaned workspace directory.', {
-        workspaceDirName: entry,
-        error: formatSafeWorkerMessage(error),
-      });
-    }
-  }
-
-  return { removedCount, failedCount };
 }
 
 function classifyScanExecutionError(
@@ -310,18 +259,28 @@ function isShutdownError(error: unknown): boolean {
 }
 
 /**
- * Creates the authoritative BullMQ scan job processor handling:
+ * Creates the authoritative BullMQ scan acquisition processor handling:
  * - Authoritative MongoDB target resolution & tenant-scoped claim fencing
  * - Lease heartbeat renewal & cancellation observation
  * - Internal API repository acquisition & defensive archive extraction
- * - Fenced `ACQUIRING -> IN_PROGRESS -> COMPLETED` / `FAILED` / `CANCELLED` transitions
+ * - Fenced `ACQUIRING -> PREPARED` (quiescent pre-scanner state) / `FAILED` / `CANCELLED` transitions
  * - Authoritative retry-attempt alignment & isolated temporary workspace cleanup
+ *
+ * Lifecycle & scanner continuation contract:
+ * - In this pre-scanner milestone, the processor transitions cleanly to `PREPARED` (`isActive: false`,
+ *   `completedAt: null`) via `completeAcquisitionPreparedWithLease` so scans never falsely report
+ *   `COMPLETED` before security scanners and finding persistence have executed.
+ * - Because ephemeral `vs-ws-*` temporary workspaces are removed before returning, future scanner
+ *   integration (`Task 1.7.3.7.6`) will run scanner stages inside the same active worker lease
+ *   directly against `workspaceHandle.workspacePath` (transitioning `ACQUIRING -> IN_PROGRESS -> COMPLETED`)
+ *   without reacquiring; separate multi-stage workers would reacquire from immutable `resolvedCommitSha`.
  */
 export function createScanAcquisitionProcessor(
   options: CreateScanAcquisitionProcessorOptions
 ): SecurityScanJobProcessor<ScanAcquisitionProcessorResult> {
   const { config } = options;
   const workerId = options.workerId ?? createDefaultWorkerId();
+  const effectiveWorkspaceParentDir = options.workerWorkspaceDir ?? config.workspaceParentDir;
   const secretsToRedact = [
     extractRedisUrlPassword(config.redisUrl),
     config.internalWorkerAuthSecret,
@@ -333,9 +292,7 @@ export function createScanAcquisitionProcessor(
     loadScanExecutionTarget,
     claimQueuedScanForAcquisition,
     renewScanWorkerLease,
-    findScanByIdInOrganization,
-    transitionScanToInProgress,
-    completeScanWithLease,
+    completeAcquisitionPreparedWithLease,
     failScanWithLease,
     cancelScanWithLease,
     releaseScanLeaseForRetry,
@@ -417,14 +374,29 @@ export function createScanAcquisitionProcessor(
           leaseDurationMs: config.leaseDurationMs,
         });
         if (claimForFailure.status === 'CLAIMED') {
-          await lifecycle.failScanWithLease({
-            scanId,
-            organizationId: targetResult.organizationId,
-            projectId: targetResult.projectId,
-            leaseToken: claimForFailure.leaseToken,
-            failureCode: targetResult.failureCode,
-            failureMessage: targetResult.message,
-          });
+          const failResult = await lifecycle
+            .failScanWithLease({
+              scanId,
+              organizationId: targetResult.organizationId,
+              projectId: targetResult.projectId,
+              leaseToken: claimForFailure.leaseToken,
+              failureCode: targetResult.failureCode,
+              failureMessage: targetResult.message,
+            })
+            .catch(() => null);
+
+          if (failResult?.status === 'CANCEL_REQUESTED') {
+            await lifecycle
+              .cancelScanWithLease({
+                scanId,
+                organizationId: targetResult.organizationId,
+                projectId: targetResult.projectId,
+                leaseToken: claimForFailure.leaseToken,
+              })
+              .catch(() => undefined);
+            return { status: 'CANCELLED', scanId };
+          }
+
           throw new UnrecoverableError(targetResult.message);
         }
         if (claimForFailure.status === 'CANCELLED') {
@@ -484,6 +456,8 @@ export function createScanAcquisitionProcessor(
     let cancellationDetected = false;
     let leaseLost = false;
     let heartbeatFailed = false;
+    let archive: AcquiredRepositoryArchive | null = null;
+    let archiveExtractionCompleted = false;
     let workspaceHandle: ExtractedWorkspaceHandle | null = null;
 
     const clearHeartbeatTimer = (): void => {
@@ -565,7 +539,7 @@ export function createScanAcquisitionProcessor(
 
     try {
       const client = getAcquisitionClient();
-      const archive = await client.acquireRepositoryArchive({
+      archive = await client.acquireRepositoryArchive({
         scanId,
         leaseToken,
         signal: executionAbortController.signal,
@@ -574,16 +548,22 @@ export function createScanAcquisitionProcessor(
 
       workspaceHandle = await extractArchive({
         archive,
-        workspaceParentDir: config.workspaceParentDir,
+        workspaceParentDir: effectiveWorkspaceParentDir,
         signal: executionAbortController.signal,
         shutdownSignal: options.shutdownSignal,
         limits: options.extractionLimits,
         logger,
       });
+      archiveExtractionCompleted = true;
+
+      await stopHeartbeat();
+
+      if (leaseLost) {
+        return { status: 'LEASE_LOST', scanId };
+      }
 
       if (cancellationDetected || executionAbortController.signal.aborted) {
         if (cancellationDetected) {
-          await stopHeartbeat();
           await lifecycle.cancelScanWithLease({
             scanId,
             organizationId,
@@ -592,58 +572,22 @@ export function createScanAcquisitionProcessor(
           });
           return { status: 'CANCELLED', scanId };
         }
-        if (leaseLost) {
-          return { status: 'LEASE_LOST', scanId };
-        }
         throw new Error('Scan execution aborted before completion.');
       }
 
-      const refreshedScan = await lifecycle.findScanByIdInOrganization({
-        scanId,
-        organizationId,
-        projectId,
-      });
-      if (!refreshedScan) {
-        leaseLost = true;
-        return { status: 'LEASE_LOST', scanId };
-      }
-      if (refreshedScan.cancellation.requestedAt !== null) {
-        cancellationDetected = true;
-        await stopHeartbeat();
-        await lifecycle.cancelScanWithLease({
-          scanId,
-          organizationId,
-          projectId,
-          leaseToken,
-        });
-        return { status: 'CANCELLED', scanId };
-      }
-
-      const resolvedCommitSha = refreshedScan.resolvedCommitSha;
-      if (!resolvedCommitSha) {
-        throw new InternalAcquisitionError(
-          'INVALID_RESPONSE_HEADERS',
-          'Resolved commit SHA was not recorded on scan during acquisition.'
-        );
-      }
-
-      const inProgressResult = await lifecycle.transitionScanToInProgress({
+      const preparedResult = await lifecycle.completeAcquisitionPreparedWithLease({
         scanId,
         organizationId,
         projectId,
         leaseToken,
-        leaseDurationMs: config.leaseDurationMs,
         acquisition: {
-          resolvedCommitSha,
           compressedArchiveBytes: workspaceHandle.metadata.compressedBytes,
           extractedBytes: workspaceHandle.metadata.decompressedBytes,
           extractedFileCount: workspaceHandle.metadata.fileCount,
         },
       });
 
-      if (inProgressResult.status === 'CANCEL_REQUESTED') {
-        cancellationDetected = true;
-        await stopHeartbeat();
+      if (preparedResult.status === 'CANCEL_REQUESTED') {
         await lifecycle.cancelScanWithLease({
           scanId,
           organizationId,
@@ -653,39 +597,22 @@ export function createScanAcquisitionProcessor(
         return { status: 'CANCELLED', scanId };
       }
 
-      if (inProgressResult.status !== 'UPDATED') {
-        leaseLost = true;
-        return { status: 'LEASE_LOST', scanId };
+      if (preparedResult.status === 'MISSING_RESOLVED_COMMIT') {
+        throw new InternalAcquisitionError(
+          'INVALID_RESPONSE_HEADERS',
+          'Resolved commit SHA was not recorded on scan during acquisition.'
+        );
       }
 
-      await stopHeartbeat();
-
-      const completionResult = await lifecycle.completeScanWithLease({
-        scanId,
-        organizationId,
-        projectId,
-        leaseToken,
-      });
-
-      if (completionResult.status === 'CANCEL_REQUESTED') {
-        await lifecycle.cancelScanWithLease({
-          scanId,
-          organizationId,
-          projectId,
-          leaseToken,
-        });
-        return { status: 'CANCELLED', scanId };
-      }
-
-      if (completionResult.status !== 'UPDATED') {
+      if (preparedResult.status !== 'PREPARED') {
         leaseLost = true;
         return { status: 'LEASE_LOST', scanId };
       }
 
       return {
-        status: 'COMPLETED',
+        status: 'PREPARED',
         scanId,
-        resolvedCommitSha,
+        resolvedCommitSha: preparedResult.scan.resolvedCommitSha ?? '',
         metadata: workspaceHandle.metadata,
       };
     } catch (error) {
@@ -801,6 +728,13 @@ export function createScanAcquisitionProcessor(
 
       throw new UnrecoverableError(classified.safeMessage);
     } finally {
+      if (archive && !archiveExtractionCompleted) {
+        try {
+          archive.abort(options.shutdownSignal?.aborted ? 'shutdown' : 'cancelled');
+        } catch {
+          // Best-effort abort so unconsumed HTTP sockets/timers close immediately without masking errors.
+        }
+      }
       await stopHeartbeat();
       await cleanupWorkspace();
     }
