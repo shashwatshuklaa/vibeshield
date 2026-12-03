@@ -24,6 +24,7 @@ import {
   toInternalApiConfig,
   toQueueConfig,
   toScanDispatcherConfig,
+  toScanReconcilerConfig,
 } from './config/env.js';
 import { createInternalApp, type CreateInternalAppOptions } from './internal-app.js';
 import { createRedisScanCreationRateLimiter } from './middlewares/scan-rate-limit.js';
@@ -36,6 +37,12 @@ import {
   type ScanOutboxDispatcher,
   type ScanOutboxDispatcherDependencies,
 } from './modules/scans/scan-outbox-dispatcher.js';
+import {
+  createScanReconciler,
+  type ScanReconciler,
+  type ScanReconcilerDependencies,
+  type ScanReconcilerQueueLike,
+} from './modules/scans/scan-reconciler.js';
 
 export interface ServerLogger {
   info?: (message: string) => void;
@@ -59,6 +66,7 @@ export interface ServerDependencies {
   createScanOutboxDispatcherFn?: (
     dependencies: ScanOutboxDispatcherDependencies
   ) => ScanOutboxDispatcher;
+  createScanReconcilerFn?: (dependencies: ScanReconcilerDependencies) => ScanReconciler;
   logger?: ServerLogger;
   shutdownTimeoutMs?: number;
 }
@@ -81,6 +89,7 @@ const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
 let activeServer: Server | null = null;
 let activeInternalServer: Server | null = null;
 let activeScanDispatcher: ScanOutboxDispatcher | null = null;
+let activeScanReconciler: ScanReconciler | null = null;
 let activeDisconnectDb: () => Promise<void> = disconnectDatabase;
 let activeDisconnectQueue: () => Promise<void> = async () => undefined;
 let shutdownPromise: Promise<void> | null = null;
@@ -120,6 +129,7 @@ export async function startServer(dependencies: ServerDependencies = {}): Promis
     internalAcquisitionService,
     verifyScanAuthorization,
     createScanOutboxDispatcherFn,
+    createScanReconcilerFn,
     logger = DEFAULT_LOGGER,
     shutdownTimeoutMs = DEFAULT_SHUTDOWN_TIMEOUT_MS,
   } = dependencies;
@@ -344,6 +354,26 @@ export async function startServer(dependencies: ServerDependencies = {}): Promis
   }
   activeScanDispatcher = startedDispatcher;
 
+  // 8. Start bounded Scan Recovery Reconciler when queue is enabled and initialized
+  const reconcilerConfig = toScanReconcilerConfig(config);
+  let startedReconciler: ScanReconciler | null = null;
+  if (reconcilerConfig && (ownedScanQueue !== null || createScanReconcilerFn !== undefined)) {
+    const reconcilerFactory = createScanReconcilerFn ?? createScanReconciler;
+    startedReconciler = reconcilerFactory({
+      queue: (ownedScanQueue?.queue ?? {}) as ScanReconcilerQueueLike,
+      config: reconcilerConfig,
+      isDatabaseReady: isDatabaseConnected,
+      isQueueReady: () =>
+        ownedRedisManager ? ownedRedisManager.isConnected() : resolvedGetQueueStatus().isConnected,
+      logger,
+    });
+    startedReconciler.start();
+    logger.info?.(
+      `[VibeShield Reconciler] Scan recovery reconciler started (pollIntervalMs=${reconcilerConfig.pollIntervalMs}, batchSize=${reconcilerConfig.batchSize}).`
+    );
+  }
+  activeScanReconciler = startedReconciler;
+
   return startedPublicServer;
 }
 
@@ -394,6 +424,7 @@ export function shutdownServer(
   const serverToClose = activeServer;
   const internalServerToClose = activeInternalServer;
   const dispatcherToStop = activeScanDispatcher;
+  const reconcilerToStop = activeScanReconciler;
 
   shutdownPromise = (async () => {
     let shutdownError: Error | null = null;
@@ -440,6 +471,20 @@ export function shutdownServer(
       }
     }
 
+    if (reconcilerToStop) {
+      try {
+        await reconcilerToStop.stop();
+        logger.info?.('[VibeShield Reconciler] Scan recovery reconciler stopped.');
+      } catch (error) {
+        if (!shutdownError) {
+          shutdownError = error instanceof Error ? error : new Error(formatSafeError(error));
+        }
+        logger.error?.(
+          `[VibeShield Reconciler] Error while stopping scan recovery reconciler: ${formatSafeError(error)}`
+        );
+      }
+    }
+
     try {
       await disconnectQueue();
     } catch (error) {
@@ -465,6 +510,7 @@ export function shutdownServer(
       activeServer = null;
       activeInternalServer = null;
       activeScanDispatcher = null;
+      activeScanReconciler = null;
       activeDisconnectDb = disconnectDatabase;
       activeDisconnectQueue = async () => undefined;
       shutdownPromise = null;
@@ -526,6 +572,7 @@ export function resetServerStateForTests(): void {
   activeServer = null;
   activeInternalServer = null;
   activeScanDispatcher = null;
+  activeScanReconciler = null;
   activeDisconnectDb = disconnectDatabase;
   activeDisconnectQueue = async () => undefined;
   shutdownPromise = null;

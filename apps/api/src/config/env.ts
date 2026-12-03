@@ -49,11 +49,24 @@ export interface ScanDispatcherRuntimeConfig {
   backoffDelayMs: number;
 }
 
+export interface ScanReconcilerRuntimeConfig {
+  enabled: true;
+  pollIntervalMs: number;
+  batchSize: number;
+  missingJobMinAgeMs: number;
+  jitterMaxMs: number;
+}
+
 export const DEFAULT_SCAN_DISPATCHER_POLL_INTERVAL_MS = 1_000;
 export const DEFAULT_SCAN_DISPATCHER_BATCH_SIZE = 20;
 export const DEFAULT_SCAN_DISPATCHER_CLAIM_WINDOW_MS = 30_000;
 export const DEFAULT_SCAN_DISPATCHER_RETRY_BASE_DELAY_MS = 2_000;
 export const DEFAULT_SCAN_DISPATCHER_RETRY_MAX_DELAY_MS = 60_000;
+
+export const DEFAULT_SCAN_RECONCILER_POLL_INTERVAL_MS = 10_000;
+export const DEFAULT_SCAN_RECONCILER_BATCH_SIZE = 20;
+export const DEFAULT_SCAN_RECONCILER_MISSING_JOB_MIN_AGE_MS = 15_000;
+export const DEFAULT_SCAN_RECONCILER_JITTER_MAX_MS = 500;
 
 export const DEFAULT_INTERNAL_API_HOST = '127.0.0.1';
 export const DEFAULT_INTERNAL_API_PORT = 4001;
@@ -527,6 +540,69 @@ const baseApiEnvSchema = baseEnvSchema.extend({
     .optional(),
 
   /**
+   * Enables or disables the API-side periodic scan recovery & reconciliation sweeper when
+   * QUEUE_ENABLED=true. Defaults to enabled whenever QUEUE_ENABLED=true unless set to 'false'.
+   */
+  SCAN_RECONCILER_ENABLED: z
+    .enum(['true', 'false'])
+    .transform((value) => value === 'true')
+    .optional(),
+
+  /**
+   * Polling interval in milliseconds for the scan recovery reconciler (1000-300000; default 10000).
+   */
+  SCAN_RECONCILER_POLL_INTERVAL_MS: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'SCAN_RECONCILER_POLL_INTERVAL_MS must be an integer in milliseconds')
+    .transform(Number)
+    .refine((ms) => ms >= 1_000 && ms <= 300_000, {
+      message: 'SCAN_RECONCILER_POLL_INTERVAL_MS must be between 1000 and 300000 milliseconds',
+    })
+    .optional(),
+
+  /**
+   * Maximum records processed per recovery pass in each reconciler cycle (1-100; default 20).
+   */
+  SCAN_RECONCILER_BATCH_SIZE: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'SCAN_RECONCILER_BATCH_SIZE must be a positive integer')
+    .transform(Number)
+    .refine((size) => size >= 1 && size <= 100, {
+      message: 'SCAN_RECONCILER_BATCH_SIZE must be between 1 and 100',
+    })
+    .optional(),
+
+  /**
+   * Minimum age in milliseconds after `dispatchedAt` before missing/dead BullMQ jobs are re-armed
+   * (1000-600000; default 15000).
+   */
+  SCAN_RECONCILER_MISSING_JOB_MIN_AGE_MS: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'SCAN_RECONCILER_MISSING_JOB_MIN_AGE_MS must be an integer in milliseconds')
+    .transform(Number)
+    .refine((ms) => ms >= 1_000 && ms <= 600_000, {
+      message:
+        'SCAN_RECONCILER_MISSING_JOB_MIN_AGE_MS must be between 1000 and 600000 milliseconds',
+    })
+    .optional(),
+
+  /**
+   * Maximum positive jitter in milliseconds added to reconciler poll intervals (0-5000; default 500).
+   */
+  SCAN_RECONCILER_JITTER_MAX_MS: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'SCAN_RECONCILER_JITTER_MAX_MS must be an integer in milliseconds')
+    .transform(Number)
+    .refine((ms) => ms >= 0 && ms <= 5_000, {
+      message: 'SCAN_RECONCILER_JITTER_MAX_MS must be between 0 and 5000 milliseconds',
+    })
+    .optional(),
+
+  /**
    * Explicitly enables the separate loopback/private internal worker listener.
    * Disabled unless set to `'true'`.
    */
@@ -665,6 +741,14 @@ export const apiEnvSchema = baseApiEnvSchema.superRefine((env, ctx) => {
       code: z.ZodIssueCode.custom,
       path: ['QUEUE_ENABLED'],
       message: 'QUEUE_ENABLED must be true when SCAN_OUTBOX_DISPATCHER_ENABLED is true',
+    });
+  }
+
+  if (env.SCAN_RECONCILER_ENABLED && !env.QUEUE_ENABLED) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['QUEUE_ENABLED'],
+      message: 'QUEUE_ENABLED must be true when SCAN_RECONCILER_ENABLED is true',
     });
   }
 
@@ -868,6 +952,26 @@ export function toScanDispatcherConfig(env: ApiEnv): ScanDispatcherRuntimeConfig
     retryMaxDelayMs:
       env.SCAN_DISPATCHER_RETRY_MAX_DELAY_MS ?? DEFAULT_SCAN_DISPATCHER_RETRY_MAX_DELAY_MS,
     backoffDelayMs: env.QUEUE_BACKOFF_DELAY_MS ?? DEFAULT_QUEUE_POLICY.backoff.delay ?? 1000,
+  };
+}
+
+/**
+ * Extracts validated scan recovery reconciler configuration, or returns `null` when queue
+ * functionality is disabled or `SCAN_RECONCILER_ENABLED` is explicitly `'false'`.
+ */
+export function toScanReconcilerConfig(env: ApiEnv): ScanReconcilerRuntimeConfig | null {
+  if (!env.QUEUE_ENABLED || !env.REDIS_URL || env.SCAN_RECONCILER_ENABLED === false) {
+    return null;
+  }
+
+  return {
+    enabled: true,
+    pollIntervalMs:
+      env.SCAN_RECONCILER_POLL_INTERVAL_MS ?? DEFAULT_SCAN_RECONCILER_POLL_INTERVAL_MS,
+    batchSize: env.SCAN_RECONCILER_BATCH_SIZE ?? DEFAULT_SCAN_RECONCILER_BATCH_SIZE,
+    missingJobMinAgeMs:
+      env.SCAN_RECONCILER_MISSING_JOB_MIN_AGE_MS ?? DEFAULT_SCAN_RECONCILER_MISSING_JOB_MIN_AGE_MS,
+    jitterMaxMs: env.SCAN_RECONCILER_JITTER_MAX_MS ?? DEFAULT_SCAN_RECONCILER_JITTER_MAX_MS,
   };
 }
 

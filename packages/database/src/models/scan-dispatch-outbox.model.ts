@@ -217,6 +217,10 @@ scanDispatchOutboxSchema.index(
   { name: 'scan_outbox_state_next_attempt_idx' }
 );
 scanDispatchOutboxSchema.index(
+  { state: 1, dispatchedAt: 1 },
+  { name: 'scan_outbox_state_dispatched_at_idx' }
+);
+scanDispatchOutboxSchema.index(
   { organizationId: 1, projectId: 1, createdAt: -1 },
   { name: 'scan_outbox_org_project_created_idx' }
 );

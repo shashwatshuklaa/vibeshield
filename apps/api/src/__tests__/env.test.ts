@@ -8,6 +8,7 @@ import {
   toGitHubConfig,
   toQueueConfig,
   toScanDispatcherConfig,
+  toScanReconcilerConfig,
 } from '../config/env.js';
 
 const TEST_JWT_SECRET = 'test_jwt_access_secret_minimum_32_characters_long';
@@ -381,6 +382,49 @@ describe('API Environment Configuration', () => {
         REDIS_URL: 'redis://127.0.0.1:6379/0',
         SCAN_DISPATCHER_RETRY_BASE_DELAY_MS: '10000',
         SCAN_DISPATCHER_RETRY_MAX_DELAY_MS: '5000',
+      })
+    ).toThrow(EnvValidationError);
+  });
+
+  it('validates scan recovery reconciler configuration defaults and bounds', () => {
+    const defaultEnabled = getApiConfig({
+      MONGODB_URI: 'mongodb://localhost:27017/vibeshield_dev',
+      JWT_ACCESS_SECRET: TEST_JWT_SECRET,
+      QUEUE_ENABLED: 'true',
+      REDIS_URL: 'redis://127.0.0.1:6379/0',
+    });
+    expect(toScanReconcilerConfig(defaultEnabled)).toEqual({
+      enabled: true,
+      pollIntervalMs: 10_000,
+      batchSize: 20,
+      missingJobMinAgeMs: 15_000,
+      jitterMaxMs: 500,
+    });
+
+    const explicitlyDisabled = getApiConfig({
+      MONGODB_URI: 'mongodb://localhost:27017/vibeshield_dev',
+      JWT_ACCESS_SECRET: TEST_JWT_SECRET,
+      QUEUE_ENABLED: 'true',
+      REDIS_URL: 'redis://127.0.0.1:6379/0',
+      SCAN_RECONCILER_ENABLED: 'false',
+    });
+    expect(toScanReconcilerConfig(explicitlyDisabled)).toBeNull();
+
+    expect(() =>
+      getApiConfig({
+        MONGODB_URI: 'mongodb://localhost:27017/vibeshield_dev',
+        JWT_ACCESS_SECRET: TEST_JWT_SECRET,
+        SCAN_RECONCILER_ENABLED: 'true',
+      })
+    ).toThrow(EnvValidationError);
+
+    expect(() =>
+      getApiConfig({
+        MONGODB_URI: 'mongodb://localhost:27017/vibeshield_dev',
+        JWT_ACCESS_SECRET: TEST_JWT_SECRET,
+        QUEUE_ENABLED: 'true',
+        REDIS_URL: 'redis://127.0.0.1:6379/0',
+        SCAN_RECONCILER_POLL_INTERVAL_MS: '500',
       })
     ).toThrow(EnvValidationError);
   });

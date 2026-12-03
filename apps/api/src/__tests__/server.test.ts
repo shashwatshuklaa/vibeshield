@@ -399,4 +399,83 @@ describe('API Server Lifecycle Integration', () => {
       'db:disconnect',
     ]);
   });
+
+  it('starts the scan recovery reconciler when queue is enabled and stops it before disconnecting queue and database', async () => {
+    const events: string[] = [];
+    const logger = createMockLogger();
+    const port = await getFreePort();
+    const startReconciler = vi.fn(() => {
+      events.push('reconciler:start');
+    });
+    const stopReconciler = vi.fn(async () => {
+      events.push('reconciler:stop');
+    });
+
+    const server = await startServer({
+      envSource: {
+        NODE_ENV: 'test',
+        PORT: String(port),
+        HOST: '127.0.0.1',
+        MONGODB_URI: 'mongodb://localhost:27017/vibeshield_test',
+        JWT_ACCESS_SECRET: TEST_JWT_SECRET,
+        QUEUE_ENABLED: 'true',
+        REDIS_URL: 'redis://127.0.0.1:6379/0',
+        SCAN_OUTBOX_DISPATCHER_ENABLED: 'false',
+      },
+      connectDb: vi.fn(async () => {
+        events.push('db:connect');
+      }),
+      disconnectDb: vi.fn(async () => {
+        events.push('db:disconnect');
+      }),
+      connectQueue: vi.fn(async () => {
+        events.push('queue:connect');
+      }),
+      disconnectQueue: vi.fn(async () => {
+        events.push('queue:disconnect');
+      }),
+      getQueueStatus: () => ({
+        enabled: true,
+        state: 'connected',
+        isConnected: true,
+        required: false,
+      }),
+      createScanReconcilerFn: () => ({
+        start: startReconciler,
+        stop: stopReconciler,
+        reconcileOnce: vi.fn(),
+        getStatus: () => ({
+          state: 'running',
+          inFlightSweep: false,
+          stopRequested: false,
+          lastSweepAt: null,
+        }),
+      }),
+      logger,
+    });
+
+    expect(server.listening).toBe(true);
+    expect(startReconciler).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(['db:connect', 'queue:connect', 'reconciler:start']);
+
+    await shutdownServer('SIGTERM', {
+      disconnectDb: vi.fn(async () => {
+        events.push('db:disconnect');
+      }),
+      disconnectQueue: vi.fn(async () => {
+        events.push('queue:disconnect');
+      }),
+      logger,
+    });
+
+    expect(stopReconciler).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([
+      'db:connect',
+      'queue:connect',
+      'reconciler:start',
+      'reconciler:stop',
+      'queue:disconnect',
+      'db:disconnect',
+    ]);
+  });
 });
