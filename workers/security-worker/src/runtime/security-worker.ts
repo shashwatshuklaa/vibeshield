@@ -20,6 +20,7 @@ import {
   type WorkerLifecycleState,
 } from '@vibeshield/queue';
 import type { WorkerConfig } from '../config/env.js';
+import { cleanupOrphanedWorkspaces } from '../scans/scan-acquisition-processor.js';
 import { createWorkerLogger, formatSafeWorkerMessage, type WorkerLogger } from '../utils/logger.js';
 
 export type SecurityScanJobProcessor<TResult = void> = (
@@ -68,6 +69,10 @@ export interface SecurityWorkerStatus extends WorkerHealthSummary {
 export interface SecurityWorkerRuntimeOptions<TResult = unknown> {
   config: WorkerConfig;
   processor?: SecurityScanJobProcessor<TResult>;
+  processorFactory?: (context: {
+    shutdownSignal: AbortSignal;
+  }) => SecurityScanJobProcessor<TResult>;
+  cleanupOrphanedWorkspacesOnStart?: boolean;
   logger?: WorkerLogger;
   workerFactory?: ScanJobsWorkerFactory;
   databaseManager?: WorkerDatabaseManagerLike;
@@ -75,6 +80,7 @@ export interface SecurityWorkerRuntimeOptions<TResult = unknown> {
 
 export interface SecurityWorkerRuntime {
   readonly queueName: string;
+  readonly shutdownSignal: AbortSignal;
   start(): Promise<void>;
   stop(): Promise<{ timedOut: boolean }>;
   getStatus(): SecurityWorkerStatus;
@@ -189,10 +195,15 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
   let state: WorkerLifecycleState = 'not_initialized';
   let handle: ManagedWorkerHandle<ScanQueueJobPayload, unknown, 'scan'> | null = null;
   let stopPromise: Promise<{ timedOut: boolean }> | null = null;
+  let shutdownAbortController = new AbortController();
 
   const resolveProcessor = (): SecurityScanJobProcessor<TResult> => {
     const candidate =
-      options.processor ?? (registeredScanProcessor as SecurityScanJobProcessor<TResult> | null);
+      options.processor ??
+      (options.processorFactory
+        ? options.processorFactory({ shutdownSignal: shutdownAbortController.signal })
+        : null) ??
+      (registeredScanProcessor as SecurityScanJobProcessor<TResult> | null);
     if (typeof candidate !== 'function') {
       throw new SecurityWorkerError(
         'Refusing to start security worker without an explicitly registered scan job processor.',
@@ -205,6 +216,9 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
 
   return {
     queueName: QUEUE_NAMES.SCAN_JOBS,
+    get shutdownSignal(): AbortSignal {
+      return shutdownAbortController.signal;
+    },
 
     async start(): Promise<void> {
       if (state === 'starting' || state === 'ready' || handle !== null) {
@@ -221,6 +235,10 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
           'WORKER_STOPPING',
           secretValues
         );
+      }
+
+      if (shutdownAbortController.signal.aborted) {
+        shutdownAbortController = new AbortController();
       }
 
       const processor = resolveProcessor();
@@ -243,6 +261,10 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
 
         if (!databaseManager.isConnected()) {
           throw new Error('MongoDB connection did not reach connected readyState.');
+        }
+
+        if (options.cleanupOrphanedWorkspacesOnStart !== false) {
+          await cleanupOrphanedWorkspaces(config.workspaceParentDir, logger);
         }
 
         createdHandle = workerFactory(wrappedProcessor, {
@@ -354,6 +376,9 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
 
       const activeHandle = handle;
       state = 'stopping';
+      if (!shutdownAbortController.signal.aborted) {
+        shutdownAbortController.abort('worker_shutdown');
+      }
       logger.info('Shutting down security worker gracefully...', {
         graceMs: config.shutdownGraceMs,
       });

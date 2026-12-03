@@ -169,6 +169,7 @@ describe('@vibeshield/security-worker Unit Tests', () => {
         maxStalledCount: 2,
         maxStartedAttempts: 5,
         leaseDurationMs: 60_000,
+        heartbeatIntervalMs: 20_000,
         shutdownGraceMs: 10_000,
         queuePrefix: 'vibeshield',
       });

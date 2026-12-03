@@ -6,6 +6,7 @@ import {
   DEFAULT_WORKER_POLICY,
   isValidQueueName,
   isValidRedisUrl,
+  isWorkerLockAlignedWithScanLease,
   QUEUE_KEY_PREFIX,
 } from '@vibeshield/queue';
 
@@ -156,6 +157,7 @@ const workerEnvSchema = baseEnvSchema
       .max(20)
       .default(DEFAULT_WORKER_POLICY.maxStartedAttempts),
     WORKER_LEASE_DURATION_MS: z.coerce.number().int().min(5_000).max(600_000).default(60_000),
+    WORKER_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().min(500).max(180_000).optional(),
     WORKER_SHUTDOWN_GRACE_MS: z.coerce.number().int().min(500).max(120_000).default(10_000),
     QUEUE_PREFIX: z
       .string()
@@ -201,6 +203,32 @@ const workerEnvSchema = baseEnvSchema
     GITHUB_APP_PRIVATE_KEY: z.string().optional(),
   })
   .superRefine((env, ctx) => {
+    if (
+      !isWorkerLockAlignedWithScanLease({
+        lockDurationMs: env.WORKER_LOCK_DURATION,
+        scanLeaseDurationMs: env.WORKER_LEASE_DURATION_MS,
+      })
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['WORKER_LOCK_DURATION'],
+        message:
+          'WORKER_LOCK_DURATION must be strictly greater than WORKER_LEASE_DURATION_MS to prevent premature BullMQ stalled-job re-delivery.',
+      });
+    }
+
+    if (
+      env.WORKER_HEARTBEAT_INTERVAL_MS !== undefined &&
+      env.WORKER_HEARTBEAT_INTERVAL_MS >= env.WORKER_LEASE_DURATION_MS / 2
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['WORKER_HEARTBEAT_INTERVAL_MS'],
+        message:
+          'WORKER_HEARTBEAT_INTERVAL_MS must be strictly less than half of WORKER_LEASE_DURATION_MS.',
+      });
+    }
+
     const hasBaseUrl = env.INTERNAL_API_BASE_URL !== undefined;
     const hasAuthSecret = env.INTERNAL_WORKER_AUTH_SECRET !== undefined;
 
@@ -262,6 +290,7 @@ export interface WorkerConfig {
   maxStalledCount: number;
   maxStartedAttempts: number;
   leaseDurationMs: number;
+  heartbeatIntervalMs: number;
   shutdownGraceMs: number;
   queuePrefix: string;
   workspaceParentDir?: string;
@@ -292,6 +321,9 @@ export function loadWorkerConfig(
     maxStalledCount: parsed.WORKER_MAX_STALLED_COUNT,
     maxStartedAttempts: parsed.WORKER_MAX_STARTED_ATTEMPTS,
     leaseDurationMs: parsed.WORKER_LEASE_DURATION_MS,
+    heartbeatIntervalMs:
+      parsed.WORKER_HEARTBEAT_INTERVAL_MS ??
+      Math.max(1_000, Math.floor(parsed.WORKER_LEASE_DURATION_MS / 3)),
     shutdownGraceMs: parsed.WORKER_SHUTDOWN_GRACE_MS,
     queuePrefix: parsed.QUEUE_PREFIX,
     ...(parsed.WORKER_WORKSPACE_DIR !== undefined

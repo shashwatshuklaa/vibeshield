@@ -3,10 +3,12 @@ import { extractRedisUrlPassword } from '@vibeshield/queue';
 import { loadWorkerConfig, type WorkerConfig } from './config/env.js';
 import {
   createSecurityWorkerRuntime,
+  hasSecurityScanProcessor,
   type SecurityScanJobProcessor,
   type SecurityWorkerRuntime,
   type WorkerDatabaseManagerLike,
 } from './runtime/security-worker.js';
+import { createScanAcquisitionProcessor } from './scans/scan-acquisition-processor.js';
 import { createWorkerLogger, formatSafeWorkerMessage, type WorkerLogger } from './utils/logger.js';
 
 export interface StartWorkerHostOptions<TResult = unknown> {
@@ -36,9 +38,22 @@ export async function startSecurityWorkerHost<TResult = unknown>(
   ].filter((secret): secret is string => Boolean(secret));
   const logger = options.logger ?? createWorkerLogger(config.logLevel, secretValues);
 
+  const canUseDefaultAcquisitionProcessor =
+    config.internalApiBaseUrl !== undefined && config.internalWorkerAuthSecret !== undefined;
+
   const runtime = createSecurityWorkerRuntime({
     config,
     processor: options.processor,
+    ...(!options.processor && !hasSecurityScanProcessor() && canUseDefaultAcquisitionProcessor
+      ? {
+          processorFactory: ({ shutdownSignal }: { shutdownSignal: AbortSignal }) =>
+            createScanAcquisitionProcessor({
+              config,
+              logger,
+              shutdownSignal,
+            }) as unknown as SecurityScanJobProcessor<TResult>,
+        }
+      : {}),
     logger,
     databaseManager: options.databaseManager,
   });

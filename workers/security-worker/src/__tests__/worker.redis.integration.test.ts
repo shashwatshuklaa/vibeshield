@@ -10,12 +10,14 @@ import {
   type ScanQueueJobPayload,
 } from '@vibeshield/queue';
 import {
+  createScanAcquisitionProcessor,
   createSecurityWorkerRuntime,
   loadWorkerConfig,
   SecurityWorkerError,
   type SecurityWorkerRuntime,
   type WorkerDatabaseManagerLike,
 } from '../index.js';
+import { ScanLifecycleStatusValue } from '@vibeshield/types';
 
 const REDIS_URI = process.env.REDIS_INTEGRATION_URI;
 
@@ -122,6 +124,7 @@ describe.skipIf(!REDIS_URI)(
         REDIS_URL: REDIS_URI!,
         WORKER_CONCURRENCY: '2',
         WORKER_LOCK_DURATION: '10000',
+        WORKER_LEASE_DURATION_MS: '5000',
         WORKER_STALLED_INTERVAL: '10000',
         WORKER_MAX_STALLED_COUNT: '2',
         WORKER_SHUTDOWN_GRACE_MS: '5000',
@@ -313,6 +316,110 @@ describe.skipIf(!REDIS_URI)(
       expect((err as SecurityWorkerError).code).toBe('WORKER_STARTUP_FAILED');
       expect((err as Error).message).not.toContain('TopSecretRedisPass999!');
       expect(runtime.isReady()).toBe(false);
+    });
+
+    it('processes BullMQ job through createScanAcquisitionProcessor and aborts cleanly on runtime.stop()', async () => {
+      const { handle } = await setupProducer();
+      const scanId = '507f1f77bcf86cd799439041';
+
+      let markAcquired!: () => void;
+      const acquiredPromise = new Promise<void>((resolve) => {
+        markAcquired = resolve;
+      });
+
+      const config = loadWorkerConfig({
+        NODE_ENV: 'test',
+        LOG_LEVEL: 'silent',
+        MONGODB_URI: 'mongodb://127.0.0.1:27017/vibeshield_redis_test',
+        REDIS_URL: REDIS_URI!,
+        WORKER_SHUTDOWN_GRACE_MS: '5000',
+        INTERNAL_API_BASE_URL: 'http://127.0.0.1:4100',
+        INTERNAL_WORKER_AUTH_SECRET: 'RedisIntegrationSecret_AtLeast32Chars!!',
+      });
+
+      let releaseCallCount = 0;
+      const runtime = createSecurityWorkerRuntime({
+        config,
+        cleanupOrphanedWorkspacesOnStart: false,
+        databaseManager: createStubDbManager(),
+        processorFactory: ({ shutdownSignal }) =>
+          createScanAcquisitionProcessor({
+            config,
+            shutdownSignal,
+            acquisitionClient: {
+              acquireRepositoryArchive: async ({ shutdownSignal: sig }) => {
+                markAcquired();
+                return await new Promise((_resolve, reject) => {
+                  sig?.addEventListener('abort', () => {
+                    reject(new Error('Aborted on shutdown'));
+                  });
+                });
+              },
+            },
+            lifecycle: {
+              loadScanExecutionTarget: async () => ({
+                status: 'EXECUTABLE',
+                target: {
+                  scanId,
+                  organizationId: '507f1f77bcf86cd799439042',
+                  projectId: '507f1f77bcf86cd799439043',
+                  repositoryConnectionId: '507f1f77bcf86cd799439044',
+                  githubInstallationId: 101,
+                  githubRepositoryId: 202,
+                  repositoryOwner: 'acme',
+                  repositoryName: 'app',
+                  requestedRef: 'main',
+                  requestedCommitHash: null,
+                  resolvedCommitSha: null,
+                  status: ScanLifecycleStatusValue.QUEUED,
+                  isActive: true,
+                  triggerSource: 'manual',
+                  attemptCount: 0,
+                  maxAttempts: 3,
+                  cancellationRequestedAt: null,
+                  lease: null,
+                  queuedAt: new Date(),
+                  startedAt: null,
+                },
+              }),
+              claimQueuedScanForAcquisition: async () => ({
+                status: 'CLAIMED',
+                leaseToken: 'redis-test-lease-token-0123456789abcdef',
+                scan: {
+                  id: scanId,
+                  attemptCount: 1,
+                  maxAttempts: 3,
+                } as any,
+              }),
+              renewScanWorkerLease: async () => ({
+                status: 'UPDATED',
+                scan: {} as any,
+              }),
+              releaseScanLeaseForRetry: async () => {
+                releaseCallCount += 1;
+                return { status: 'RELEASED', scan: {} as any };
+              },
+            },
+          }),
+      });
+      runtimes.push(runtime);
+
+      await runtime.start();
+      const job = await handle.queue.add('scan', makePayload(scanId), {
+        jobId: buildScanJobId({ scanId, dispatchGeneration: 1 }),
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 1000 },
+      });
+
+      await acquiredPromise;
+      const stopResult = await runtime.stop();
+
+      expect(stopResult).toEqual({ timedOut: false });
+      expect(releaseCallCount).toBe(1);
+      const fetched = await handle.queue.getJob(job.id!);
+      // Interrupted job failed attempt 1 and is delayed/waiting for retry
+      const state = await fetched?.getState();
+      expect(['delayed', 'waiting', 'failed']).toContain(state);
     });
   }
 );

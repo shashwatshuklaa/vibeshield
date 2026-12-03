@@ -1,8 +1,52 @@
+import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { afterAll, describe, expect, it } from 'vitest';
-import { DatabaseConnectionManager } from '@vibeshield/database';
-import { QUEUE_NAMES, type ManagedWorkerHandle } from '@vibeshield/queue';
-import { createSecurityWorkerRuntime, loadWorkerConfig } from '../index.js';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import zlib from 'node:zlib';
+import { pack as createTarPack } from 'tar-stream';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  connectDatabase,
+  createQueuedScanWithOutbox,
+  DatabaseConnectionManager,
+  disconnectDatabase,
+  GitHubInstallationModel,
+  GitHubInstallationStatusValue,
+  InstallationAvailabilityValue,
+  OrganizationModel,
+  OutboxDispatchStateValue,
+  ProjectModel,
+  ProjectRepositoryConnectionModel,
+  reclaimExpiredScanLease,
+  RepositoryAccessStateValue,
+  requestScanCancellation,
+  ScanDispatchOutboxModel,
+  ScanModel,
+  setScanResolvedCommitWithLease,
+  UserModel,
+} from '@vibeshield/database';
+import {
+  QUEUE_NAMES,
+  UnrecoverableError,
+  type Job,
+  type ManagedWorkerHandle,
+  type ScanQueueJobPayload,
+} from '@vibeshield/queue';
+import {
+  ScanFailureCodeValue,
+  ScanLifecycleStatusValue,
+  ScanTriggerSourceValue,
+} from '@vibeshield/types';
+import {
+  createScanAcquisitionProcessor,
+  createSecurityWorkerRuntime,
+  InternalAcquisitionError,
+  loadWorkerConfig,
+  type AcquiredRepositoryArchive,
+  type WorkerConfig,
+} from '../index.js';
 
 const REPLICA_URI = process.env.MONGODB_INTEGRATION_URI;
 
@@ -116,6 +160,393 @@ describe.skipIf(!REPLICA_URI)(
       expect(dbManager.isConnected()).toBe(false);
       expect(failingWorker.closeCalls).toEqual([true]);
       expect(runtime.isReady()).toBe(false);
+    });
+  }
+);
+
+async function buildSampleTarGzBuffer(
+  files: Record<string, string> = { 'acme-app-sha/README.md': '# Hello VibeShield\n' }
+): Promise<Buffer> {
+  const pack = createTarPack();
+  for (const [name, content] of Object.entries(files)) {
+    pack.entry({ name, mode: 0o644 }, content);
+  }
+  pack.finalize();
+
+  const chunks: Buffer[] = [];
+  for await (const chunk of pack) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return zlib.gzipSync(Buffer.concat(chunks));
+}
+
+async function seedScanContext(maxAttempts = 3) {
+  const suffix = randomBytes(4).toString('hex');
+  const user = await UserModel.create({
+    email: `worker-int-${suffix}@vibeshield.test`,
+    passwordHash: 'argon2id$dummyhash$1234567890abcdef',
+    displayName: 'Worker Int User',
+    status: 'ACTIVE',
+  });
+  const org = await OrganizationModel.create({
+    name: `Worker Int Org ${suffix}`,
+    slug: `worker-int-org-${suffix}`,
+    createdBy: user._id,
+  });
+  const project = await ProjectModel.create({
+    organizationId: org._id,
+    name: `Worker Int Proj ${suffix}`,
+    slug: `worker-int-proj-${suffix}`,
+    createdBy: user._id,
+  });
+  const installation = await GitHubInstallationModel.create({
+    organizationId: org._id,
+    githubInstallationId: 5000 + Math.floor(Math.random() * 10_000),
+    githubAppId: 9001,
+    accountId: 7001,
+    accountLogin: 'acme-sec',
+    accountType: 'Organization',
+    repositorySelection: 'selected',
+    grantedPermissions: { contents: 'read' },
+    status: GitHubInstallationStatusValue.ACTIVE,
+    isActive: true,
+    connectedByUserId: user._id,
+    lastSyncedAt: new Date(),
+  });
+  const conn = await ProjectRepositoryConnectionModel.create({
+    organizationId: org._id,
+    projectId: project._id,
+    installationRecordId: installation._id,
+    githubInstallationId: installation.githubInstallationId,
+    githubRepositoryId: 8000 + Math.floor(Math.random() * 10_000),
+    ownerLogin: 'acme-sec',
+    repoName: 'web-app',
+    fullName: 'acme-sec/web-app',
+    defaultBranch: 'main',
+    isPrivate: true,
+    isArchivedOnGitHub: false,
+    repositoryAccessState: RepositoryAccessStateValue.CONNECTED,
+    installationAvailability: InstallationAvailabilityValue.ACTIVE,
+    connectedByUserId: user._id,
+    connectedAt: new Date(),
+    lastSyncedAt: new Date(),
+  });
+
+  const { scan } = await createQueuedScanWithOutbox({
+    organizationId: org._id.toString(),
+    projectId: project._id.toString(),
+    repositoryConnectionId: conn._id.toString(),
+    githubInstallationId: installation.githubInstallationId,
+    githubRepositoryId: conn.githubRepositoryId,
+    requestedRef: 'main',
+    triggerSource: ScanTriggerSourceValue.MANUAL,
+    createdByUserId: user._id.toString(),
+    maxAttempts,
+  });
+
+  return {
+    userId: user._id.toString(),
+    orgId: org._id.toString(),
+    projectId: project._id.toString(),
+    scanId: scan.id,
+  };
+}
+
+function makeFakeJob(scanId: string): Job<ScanQueueJobPayload, any, 'scan'> {
+  return {
+    id: `scan-${scanId}-1`,
+    name: 'scan',
+    data: { scanId },
+    attemptsMade: 0,
+  } as unknown as Job<ScanQueueJobPayload, any, 'scan'>;
+}
+
+describe.skipIf(!REPLICA_URI)(
+  '@vibeshield/security-worker Acquisition & Heartbeat MongoDB Replica-Set Integration Tests',
+  () => {
+    let workspaceRoot: string;
+
+    beforeAll(async () => {
+      await connectDatabase(REPLICA_URI!);
+      workspaceRoot = await mkdtemp(path.join(os.tmpdir(), 'vs-worker-int-'));
+    });
+
+    afterAll(async () => {
+      await disconnectDatabase();
+      if (workspaceRoot) {
+        await rm(workspaceRoot, { recursive: true, force: true }).catch(() => undefined);
+      }
+    });
+
+    beforeEach(async () => {
+      await Promise.all([
+        ScanDispatchOutboxModel.deleteMany({}),
+        ScanModel.deleteMany({}),
+        ProjectRepositoryConnectionModel.deleteMany({}),
+        GitHubInstallationModel.deleteMany({}),
+        ProjectModel.deleteMany({}),
+        OrganizationModel.deleteMany({}),
+        UserModel.deleteMany({}),
+      ]);
+    });
+
+    function buildConfig(overrides: Partial<WorkerConfig> = {}): WorkerConfig {
+      return {
+        ...loadWorkerConfig({
+          NODE_ENV: 'test',
+          LOG_LEVEL: 'silent',
+          MONGODB_URI: REPLICA_URI!,
+          REDIS_URL: 'redis://127.0.0.1:6379/0',
+          WORKER_WORKSPACE_DIR: workspaceRoot,
+          WORKER_LEASE_DURATION_MS: '5000',
+          WORKER_HEARTBEAT_INTERVAL_MS: '1000',
+          INTERNAL_API_BASE_URL: 'http://127.0.0.1:4100',
+          INTERNAL_WORKER_AUTH_SECRET: 'IntegrationTestWorkerAuthSecret_AtLeast32Chars!',
+        }),
+        ...overrides,
+      };
+    }
+
+    it('claims queued scan, acquires/extracts archive, transitions to COMPLETED, suppresses outbox, and cleans workspace', async () => {
+      const ctx = await seedScanContext();
+      const tarball = await buildSampleTarGzBuffer();
+      const commitSha = 'b'.repeat(40);
+
+      const processor = createScanAcquisitionProcessor({
+        config: buildConfig(),
+        workerId: 'worker-int-1',
+        acquisitionClient: {
+          acquireRepositoryArchive: async ({
+            scanId,
+            leaseToken,
+          }): Promise<AcquiredRepositoryArchive> => {
+            const persisted = await setScanResolvedCommitWithLease({
+              scanId,
+              organizationId: ctx.orgId,
+              projectId: ctx.projectId,
+              leaseToken,
+              resolvedCommitSha: commitSha,
+            });
+            expect(persisted.status).toBe('UPDATED');
+            return {
+              scanId,
+              contentType: 'application/gzip',
+              declaredContentLength: tarball.length,
+              maxArchiveBytes: 1024 * 1024,
+              stream: Readable.from([tarball]),
+              bytesReceived: () => tarball.length,
+              abort: () => undefined,
+            };
+          },
+        },
+      });
+
+      const outcome = await processor({ scanId: ctx.scanId }, makeFakeJob(ctx.scanId));
+      expect(outcome).toMatchObject({
+        status: 'COMPLETED',
+        scanId: ctx.scanId,
+        resolvedCommitSha: commitSha,
+      });
+
+      const scanDoc = await ScanModel.findById(ctx.scanId).lean();
+      expect(scanDoc?.status).toBe(ScanLifecycleStatusValue.COMPLETED);
+      expect(scanDoc?.isActive).toBe(false);
+      expect(scanDoc?.lease).toBeNull();
+      expect(scanDoc?.acquisition?.resolvedCommitSha).toBe(commitSha);
+      expect(scanDoc?.acquisition?.extractedFileCount).toBe(1);
+
+      const outbox = await ScanDispatchOutboxModel.findOne({ scanId: ctx.scanId }).lean();
+      expect(outbox?.state).toBe(OutboxDispatchStateValue.SUPPRESSED);
+
+      const remainingDirs = await readdir(workspaceRoot);
+      expect(remainingDirs).toEqual([]);
+    });
+
+    it('fences concurrent duplicate job executions so only one worker claims and executes', async () => {
+      const ctx = await seedScanContext();
+      const tarball = await buildSampleTarGzBuffer();
+      const commitSha = 'c'.repeat(40);
+      let acquireCount = 0;
+
+      const makeProc = (workerId: string) =>
+        createScanAcquisitionProcessor({
+          config: buildConfig(),
+          workerId,
+          acquisitionClient: {
+            acquireRepositoryArchive: async ({ scanId, leaseToken }) => {
+              acquireCount += 1;
+              await setScanResolvedCommitWithLease({
+                scanId,
+                organizationId: ctx.orgId,
+                projectId: ctx.projectId,
+                leaseToken,
+                resolvedCommitSha: commitSha,
+              });
+              await new Promise((resolve) => setTimeout(resolve, 40));
+              return {
+                scanId,
+                contentType: 'application/gzip',
+                declaredContentLength: tarball.length,
+                maxArchiveBytes: 1024 * 1024,
+                stream: Readable.from([tarball]),
+                bytesReceived: () => tarball.length,
+                abort: () => undefined,
+              };
+            },
+          },
+        });
+
+      const [res1, res2] = await Promise.all([
+        makeProc('worker-dup-1')({ scanId: ctx.scanId }, makeFakeJob(ctx.scanId)),
+        makeProc('worker-dup-2')({ scanId: ctx.scanId }, makeFakeJob(ctx.scanId)),
+      ]);
+
+      const statuses = [res1.status, res2.status].sort();
+      expect(statuses).toContain('COMPLETED');
+      expect(statuses.some((s) => s === 'SKIPPED_NOT_CLAIMABLE' || s === 'SKIPPED_TERMINAL')).toBe(
+        true
+      );
+      expect(acquireCount).toBe(1);
+    });
+
+    it('detects lease loss via heartbeat when another worker reclaims an expired lease and aborts without overwriting', async () => {
+      const ctx = await seedScanContext();
+      const commitSha = 'd'.repeat(40);
+
+      let releaseReclaim!: () => void;
+      const acquireStarted = new Promise<void>((resolve) => {
+        releaseReclaim = resolve;
+      });
+
+      const processor = createScanAcquisitionProcessor({
+        config: buildConfig({ leaseDurationMs: 5_000, heartbeatIntervalMs: 50 }),
+        workerId: 'worker-stale-1',
+        acquisitionClient: {
+          acquireRepositoryArchive: async ({ scanId, leaseToken, signal }) => {
+            await setScanResolvedCommitWithLease({
+              scanId,
+              organizationId: ctx.orgId,
+              projectId: ctx.projectId,
+              leaseToken,
+              resolvedCommitSha: commitSha,
+            });
+            releaseReclaim();
+            return await new Promise<AcquiredRepositoryArchive>((_resolve, reject) => {
+              signal?.addEventListener('abort', () => {
+                reject(new InternalAcquisitionError('ACQUISITION_CANCELLED', 'Lease lost'));
+              });
+            });
+          },
+        },
+      });
+
+      const runPromise = processor({ scanId: ctx.scanId }, makeFakeJob(ctx.scanId));
+      await acquireStarted;
+
+      // Force lease expiration in MongoDB and reclaim with a second worker.
+      await ScanModel.updateOne(
+        { _id: ctx.scanId },
+        { $set: { 'lease.expiresAt': new Date(Date.now() - 10_000) } }
+      );
+      const reclaimed = await reclaimExpiredScanLease({
+        scanId: ctx.scanId,
+        organizationId: ctx.orgId,
+        projectId: ctx.projectId,
+        workerId: 'worker-new-2',
+        leaseDurationMs: 60_000,
+      });
+      expect(reclaimed.status).toBe('RECLAIMED');
+
+      const result = await runPromise;
+      expect(result).toEqual({ status: 'LEASE_LOST', scanId: ctx.scanId });
+
+      const scanDoc = await ScanModel.findById(ctx.scanId).lean();
+      expect(scanDoc?.status).toBe(ScanLifecycleStatusValue.ACQUIRING);
+      expect(scanDoc?.lease?.workerId).toBe('worker-new-2');
+    });
+
+    it('detects cancellation via heartbeat during acquisition and converges to CANCELLED with suppressed outbox', async () => {
+      const ctx = await seedScanContext();
+      let markInAcquire!: () => void;
+      const inAcquire = new Promise<void>((resolve) => {
+        markInAcquire = resolve;
+      });
+
+      const processor = createScanAcquisitionProcessor({
+        config: buildConfig({ leaseDurationMs: 10_000, heartbeatIntervalMs: 40 }),
+        workerId: 'worker-cancel-1',
+        acquisitionClient: {
+          acquireRepositoryArchive: async ({ signal }) => {
+            markInAcquire();
+            return await new Promise<AcquiredRepositoryArchive>((_resolve, reject) => {
+              signal?.addEventListener('abort', () => {
+                reject(new InternalAcquisitionError('ACQUISITION_CANCELLED', 'Cancelled'));
+              });
+            });
+          },
+        },
+      });
+
+      const runPromise = processor({ scanId: ctx.scanId }, makeFakeJob(ctx.scanId));
+      await inAcquire;
+
+      await requestScanCancellation({
+        scanId: ctx.scanId,
+        organizationId: ctx.orgId,
+        projectId: ctx.projectId,
+        requestedByUserId: ctx.userId,
+        reason: 'User cancelled scan',
+      });
+
+      const result = await runPromise;
+      expect(result).toEqual({ status: 'CANCELLED', scanId: ctx.scanId });
+
+      const scanDoc = await ScanModel.findById(ctx.scanId).lean();
+      expect(scanDoc?.status).toBe(ScanLifecycleStatusValue.CANCELLED);
+      expect(scanDoc?.isActive).toBe(false);
+
+      const outbox = await ScanDispatchOutboxModel.findOne({ scanId: ctx.scanId }).lean();
+      expect(outbox?.state).toBe(OutboxDispatchStateValue.SUPPRESSED);
+    });
+
+    it('releases lease for retry on transient error and fails permanently when maxAttempts is exhausted', async () => {
+      const ctx = await seedScanContext(2);
+
+      const failingClient = {
+        acquireRepositoryArchive: async (): Promise<AcquiredRepositoryArchive> => {
+          throw new InternalAcquisitionError('ACQUISITION_TIMEOUT', 'Gateway timeout', {
+            timeoutPhase: 'headers',
+          });
+        },
+      };
+
+      const processor = createScanAcquisitionProcessor({
+        config: buildConfig(),
+        workerId: 'worker-retry-1',
+        acquisitionClient: failingClient,
+      });
+
+      // Attempt 1 (attemptCount: 1 < maxAttempts: 2) -> retryable Error, scan returns to QUEUED
+      const err1 = await processor({ scanId: ctx.scanId }, makeFakeJob(ctx.scanId)).catch((e) => e);
+      expect(err1).toBeInstanceOf(Error);
+      expect(err1).not.toBeInstanceOf(UnrecoverableError);
+
+      const afterAttempt1 = await ScanModel.findById(ctx.scanId).lean();
+      expect(afterAttempt1?.status).toBe(ScanLifecycleStatusValue.QUEUED);
+      expect(afterAttempt1?.attemptCount).toBe(1);
+      expect(afterAttempt1?.lease).toBeNull();
+
+      // Attempt 2 (attemptCount: 2 === maxAttempts: 2) -> UnrecoverableError, scan transitions to FAILED
+      const err2 = await processor({ scanId: ctx.scanId }, makeFakeJob(ctx.scanId)).catch((e) => e);
+      expect(err2).toBeInstanceOf(UnrecoverableError);
+
+      const afterAttempt2 = await ScanModel.findById(ctx.scanId).lean();
+      expect(afterAttempt2?.status).toBe(ScanLifecycleStatusValue.FAILED);
+      expect(afterAttempt2?.isActive).toBe(false);
+      expect(afterAttempt2?.failureCode).toBe(ScanFailureCodeValue.GITHUB_UNAVAILABLE);
+
+      const outbox = await ScanDispatchOutboxModel.findOne({ scanId: ctx.scanId }).lean();
+      expect(outbox?.state).toBe(OutboxDispatchStateValue.SUPPRESSED);
     });
   }
 );
