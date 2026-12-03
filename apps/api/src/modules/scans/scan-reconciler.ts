@@ -8,12 +8,16 @@ import {
   findExpiredClaimedScanDispatchOutboxCandidates,
   findExpiredMaxAttemptPendingOutboxCandidates,
   formatSafeError,
+  MAX_MISSING_JOB_RECOVERY_ATTEMPTS,
+  rearmOrExhaustMissingJobOutbox,
   rearmScanDispatchOutbox,
   reconcileActiveScanWithPendingOutbox,
   recoverExpiredPendingOutboxClaim,
   recoverExpiredScanLeaseAndOutbox,
   redactGitHubSecrets,
   suppressScanDispatchOutbox,
+  type ActiveLeasedScanCursor,
+  type DispatchedOutboxCursor,
 } from '@vibeshield/database';
 import { formatSafeRedisError } from '@vibeshield/queue';
 import {
@@ -31,6 +35,7 @@ export interface ScanReconcilerConfig {
   pollIntervalMs: number;
   batchSize: number;
   missingJobMinAgeMs: number;
+  maxMissingJobRecoveryAttempts?: number;
   jitterMaxMs?: number;
 }
 
@@ -52,6 +57,7 @@ export interface ScanReconcilerDependencies {
   findDispatchedCandidates?: typeof findDispatchedScanOutboxWithScanStatusCandidates;
   suppressOutbox?: typeof suppressScanDispatchOutbox;
   rearmOutbox?: typeof rearmScanDispatchOutbox;
+  rearmOrExhaustMissingJob?: typeof rearmOrExhaustMissingJobOutbox;
   now?: () => Date;
   random?: () => number;
   logger?: ScanReconcilerLogger;
@@ -68,6 +74,7 @@ export interface ScanReconcileSummary {
   expiredLeasesTerminated: number;
   activeOutboxesReconciled: number;
   missingJobsRearmed: number;
+  missingJobsExhaustedFailed: number;
   terminalOutboxesSuppressed: number;
   staleOrConflictCount: number;
   passErrorCount: number;
@@ -130,7 +137,8 @@ export function createScanReconciler(dependencies: ScanReconcilerDependencies): 
     reconcileActivePendingOutbox = reconcileActiveScanWithPendingOutbox,
     findDispatchedCandidates = findDispatchedScanOutboxWithScanStatusCandidates,
     suppressOutbox = suppressScanDispatchOutbox,
-    rearmOutbox = rearmScanDispatchOutbox,
+    rearmOutbox,
+    rearmOrExhaustMissingJob: rearmOrExhaustMissingJobOverride,
     now = () => new Date(),
     random = Math.random,
     logger = DEFAULT_LOGGER,
@@ -142,10 +150,28 @@ export function createScanReconciler(dependencies: ScanReconcilerDependencies): 
     Math.max(Math.trunc(config.missingJobMinAgeMs), 1_000),
     600_000
   );
+  const maxMissingJobRecoveryAttempts = Math.min(
+    Math.max(
+      Math.trunc(config.maxMissingJobRecoveryAttempts ?? MAX_MISSING_JOB_RECOVERY_ATTEMPTS),
+      1
+    ),
+    25
+  );
   const jitterMaxMs = Math.min(
     Math.max(Math.trunc(config.jitterMaxMs ?? DEFAULT_RECONCILER_JITTER_MS), 0),
     5_000
   );
+
+  const resolvedRearmOrExhaustMissingJob: typeof rearmOrExhaustMissingJobOutbox =
+    rearmOrExhaustMissingJobOverride ??
+    (rearmOutbox
+      ? async (input) =>
+          await rearmOutbox({
+            scanId: input.scanId,
+            expectedGeneration: input.expectedGeneration,
+            ...(input.now !== undefined ? { now: input.now } : {}),
+          })
+      : rearmOrExhaustMissingJobOutbox);
 
   let state: ScanReconcilerState = 'idle';
   let stopRequested = false;
@@ -155,6 +181,8 @@ export function createScanReconciler(dependencies: ScanReconcilerDependencies): 
   let lastSweepAt: Date | null = null;
   let lastSkippedDbLogged = false;
   let lastSkippedQueueLogged = false;
+  let activePendingCursor: ActiveLeasedScanCursor | null = null;
+  let missingJobsCursor: DispatchedOutboxCursor | null = null;
 
   function clearScheduledTimer(): void {
     if (pollTimer !== null) {
@@ -347,6 +375,10 @@ export function createScanReconciler(dependencies: ScanReconcilerDependencies): 
     const candidates = await findActivePendingOutboxCandidates({
       limit: batchSize,
       now: sweepTime,
+      ...(activePendingCursor ? { after: activePendingCursor } : {}),
+      onCursorAdvance: (nextCursor) => {
+        activePendingCursor = nextCursor;
+      },
     });
     for (const candidate of candidates) {
       if (stopRequested) {
@@ -398,11 +430,20 @@ export function createScanReconciler(dependencies: ScanReconcilerDependencies): 
     const candidates = await findDispatchedCandidates({
       limit: batchSize,
       dispatchedBefore,
+      ...(missingJobsCursor ? { after: missingJobsCursor } : {}),
     });
+
+    let lastProcessedCursor: DispatchedOutboxCursor | null = null;
+    let interrupted = false;
 
     for (const { outbox, scan } of candidates) {
       if (stopRequested) {
+        interrupted = true;
         break;
+      }
+
+      if (outbox.dispatchedAt instanceof Date) {
+        lastProcessedCursor = { dispatchedAt: outbox.dispatchedAt, id: outbox.id };
       }
 
       if (
@@ -439,15 +480,15 @@ export function createScanReconciler(dependencies: ScanReconcilerDependencies): 
         continue;
       }
 
-      let shouldRearm = false;
+      let missingOrDeadReason: string | null = null;
       try {
         const existingJob = await queue.getJob(outbox.jobId);
         if (!existingJob) {
-          shouldRearm = true;
+          missingOrDeadReason = `BullMQ job ${outbox.jobId} missing from Redis before worker lease acquisition`;
         } else {
           const jobState = await existingJob.getState();
           if (!LIVE_BULLMQ_JOB_STATES.has(jobState)) {
-            shouldRearm = true;
+            missingOrDeadReason = `BullMQ job ${outbox.jobId} entered ${jobState} state before worker lease acquisition`;
           }
         }
       } catch (queueError) {
@@ -458,32 +499,53 @@ export function createScanReconciler(dependencies: ScanReconcilerDependencies): 
         continue;
       }
 
-      if (!shouldRearm || stopRequested) {
+      if (!missingOrDeadReason) {
         continue;
+      }
+      if (stopRequested) {
+        interrupted = true;
+        break;
       }
 
       try {
-        const rearmed = await rearmOutbox({
+        const recovered = await resolvedRearmOrExhaustMissingJob({
           scanId: outbox.scanId,
           expectedGeneration: outbox.dispatchGeneration,
+          maxRecoveryAttempts: maxMissingJobRecoveryAttempts,
+          reason: missingOrDeadReason,
           now: now(),
         });
-        if (rearmed.status === 'REARMED') {
+        if (recovered.status === 'REARMED') {
           summary.missingJobsRearmed += 1;
           logger.warn?.(
-            `[VibeShield Reconciler] Re-armed missing/dead BullMQ job (scanId=${outbox.scanId}, organizationId=${outbox.organizationId}, projectId=${outbox.projectId}, previousJobId=${outbox.jobId}, newJobId=${rearmed.jobId})`
+            `[VibeShield Reconciler] Re-armed missing/dead BullMQ job (scanId=${outbox.scanId}, organizationId=${outbox.organizationId}, projectId=${outbox.projectId}, previousJobId=${outbox.jobId}, newJobId=${recovered.jobId}, recoveryAttempts=${recovered.outbox.recoveryAttempts ?? 1}/${maxMissingJobRecoveryAttempts})`
           );
-        } else if (rearmed.status === 'SUPPRESSED_TERMINAL') {
+        } else if (recovered.status === 'EXHAUSTED_FAILED') {
+          summary.missingJobsExhaustedFailed += 1;
+          logger.error?.(
+            `[VibeShield Reconciler] Failed scan after exhausting pre-lease missing/dead job recovery budget (scanId=${outbox.scanId}, organizationId=${outbox.organizationId}, projectId=${outbox.projectId}, generation=${outbox.dispatchGeneration}, maxRecoveryAttempts=${maxMissingJobRecoveryAttempts})`
+          );
+        } else if (recovered.status === 'SUPPRESSED_TERMINAL') {
           summary.terminalOutboxesSuppressed += 1;
-        } else if (rearmed.status === 'STALE_OR_CONFLICT') {
+        } else if (recovered.status === 'STALE_OR_CONFLICT') {
           summary.staleOrConflictCount += 1;
         }
       } catch (error) {
         summary.passErrorCount += 1;
         logger.error?.(
-          `[VibeShield Reconciler] Failed missing-job re-arm (scanId=${outbox.scanId}, generation=${outbox.dispatchGeneration}): ${sanitizeReconcilerError(error)}`
+          `[VibeShield Reconciler] Failed missing-job recovery (scanId=${outbox.scanId}, generation=${outbox.dispatchGeneration}): ${sanitizeReconcilerError(error)}`
         );
       }
+    }
+
+    if (interrupted) {
+      if (lastProcessedCursor) {
+        missingJobsCursor = lastProcessedCursor;
+      }
+    } else if (candidates.length < batchSize) {
+      missingJobsCursor = null;
+    } else {
+      missingJobsCursor = lastProcessedCursor;
     }
   }
 
@@ -497,6 +559,7 @@ export function createScanReconciler(dependencies: ScanReconcilerDependencies): 
       expiredLeasesTerminated: 0,
       activeOutboxesReconciled: 0,
       missingJobsRearmed: 0,
+      missingJobsExhaustedFailed: 0,
       terminalOutboxesSuppressed: 0,
       staleOrConflictCount: 0,
       passErrorCount: 0,

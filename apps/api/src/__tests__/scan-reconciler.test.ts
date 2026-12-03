@@ -305,6 +305,7 @@ describe('Scan Reconciler Unit Tests', () => {
       expiredLeasesTerminated: 0,
       activeOutboxesReconciled: 1,
       missingJobsRearmed: 0,
+      missingJobsExhaustedFailed: 0,
       terminalOutboxesSuppressed: 0,
       staleOrConflictCount: 0,
       passErrorCount: 0,
@@ -350,7 +351,7 @@ describe('Scan Reconciler Unit Tests', () => {
       }),
     };
 
-    const rearmOutbox = vi.fn(async ({ scanId }: { scanId: string }) => ({
+    const rearmOrExhaustMissingJob = vi.fn(async ({ scanId }: { scanId: string }) => ({
       status: 'REARMED' as const,
       outbox: makeOutboxRecord({ scanId, dispatchGeneration: 2 }),
       jobId: `scan-${scanId}-2`,
@@ -408,7 +409,7 @@ describe('Scan Reconciler Unit Tests', () => {
           },
         },
       ]),
-      rearmOutbox,
+      rearmOrExhaustMissingJob,
       suppressOutbox,
     });
 
@@ -417,8 +418,8 @@ describe('Scan Reconciler Unit Tests', () => {
 
     expect(summary.missingJobsRearmed).toBe(2);
     expect(summary.terminalOutboxesSuppressed).toBe(1);
-    expect(rearmOutbox).toHaveBeenCalledTimes(2);
-    expect(rearmOutbox).not.toHaveBeenCalledWith(
+    expect(rearmOrExhaustMissingJob).toHaveBeenCalledTimes(2);
+    expect(rearmOrExhaustMissingJob).not.toHaveBeenCalledWith(
       expect.objectContaining({ scanId: liveOutbox.scanId })
     );
     expect(suppressOutbox).toHaveBeenCalledTimes(1);
@@ -445,5 +446,187 @@ describe('Scan Reconciler Unit Tests', () => {
     expect(logged).not.toContain('supersecret');
     expect(logged).not.toContain('redispass');
     expect(logged).not.toContain('ghp_secretToken1234567890');
+  });
+
+  it('advances Pass E keyset cursor across sweeps so healthy records never starve newer missing-job records', async () => {
+    const t0 = new Date('2026-12-03T00:00:00.000Z');
+    const t1 = new Date('2026-12-03T00:01:00.000Z');
+    const healthy1 = makeOutboxRecord({
+      id: '65f400000000000000000001',
+      scanId: SCAN_ID_1,
+      state: 'DISPATCHED',
+      dispatchedAt: t0,
+    });
+    const healthy2 = makeOutboxRecord({
+      id: '65f400000000000000000002',
+      scanId: SCAN_ID_2,
+      state: 'DISPATCHED',
+      dispatchedAt: t0,
+    });
+    const missing3 = makeOutboxRecord({
+      id: '65f400000000000000000003',
+      scanId: '65f100000000000000000003',
+      state: 'DISPATCHED',
+      dispatchedAt: t1,
+    });
+
+    const findDispatchedCandidates = vi.fn(async (input?: { after?: { id: string } | null }) => {
+      if (!input?.after) {
+        return [
+          {
+            outbox: healthy1,
+            scan: {
+              status: 'IN_PROGRESS',
+              isActive: true,
+              cancellationRequestedAt: null,
+              hasLease: true,
+              attemptCount: 1,
+              maxAttempts: 3,
+            },
+          },
+          {
+            outbox: healthy2,
+            scan: {
+              status: 'IN_PROGRESS',
+              isActive: true,
+              cancellationRequestedAt: null,
+              hasLease: true,
+              attemptCount: 1,
+              maxAttempts: 3,
+            },
+          },
+        ];
+      }
+      return [
+        {
+          outbox: missing3,
+          scan: {
+            status: 'QUEUED',
+            isActive: true,
+            cancellationRequestedAt: null,
+            hasLease: false,
+            attemptCount: 0,
+            maxAttempts: 3,
+          },
+        },
+      ];
+    });
+
+    const rearmOrExhaustMissingJob = vi.fn(async () => ({
+      status: 'REARMED' as const,
+      outbox: { ...missing3, dispatchGeneration: 2, state: 'PENDING' as const },
+      jobId: `scan-${missing3.scanId}-2`,
+    }));
+
+    const reconciler = createScanReconciler(
+      makeBaseDeps({
+        config: {
+          pollIntervalMs: 5_000,
+          batchSize: 2,
+          missingJobMinAgeMs: 15_000,
+          jitterMaxMs: 0,
+        },
+        queue: { getJob: vi.fn(async () => null) },
+        findDispatchedCandidates,
+        rearmOrExhaustMissingJob,
+      })
+    );
+
+    const s1 = await reconciler.reconcileOnce();
+    expect(s1.missingJobsRearmed).toBe(0);
+
+    const s2 = await reconciler.reconcileOnce();
+    expect(s2.missingJobsRearmed).toBe(1);
+    expect(rearmOrExhaustMissingJob).toHaveBeenCalledWith(
+      expect.objectContaining({ scanId: missing3.scanId })
+    );
+
+    // Cursor wrapped back to null on sweep 2 (< batchSize), so sweep 3 starts from beginning
+    await reconciler.reconcileOnce();
+    expect(findDispatchedCandidates).toHaveBeenNthCalledWith(
+      3,
+      expect.not.objectContaining({ after: expect.anything() })
+    );
+  });
+
+  it('advances Pass D keyset cursor across sweeps and records EXHAUSTED_FAILED when pre-lease recovery budget is exhausted', async () => {
+    const logger = makeLogger();
+    const pendingOutbox = makeOutboxRecord({ scanId: SCAN_ID_2, dispatchGeneration: 1 });
+    let page = 0;
+
+    const findActivePendingOutboxCandidates = vi.fn(
+      async (input?: {
+        onCursorAdvance?: (next: { leaseExpiresAt: Date; scanId: string } | null) => void;
+      }) => {
+        page += 1;
+        if (page === 1) {
+          input?.onCursorAdvance?.({
+            leaseExpiresAt: new Date('2026-12-03T01:00:00.000Z'),
+            scanId: SCAN_ID_1,
+          });
+          return [];
+        }
+        input?.onCursorAdvance?.(null);
+        return [pendingOutbox];
+      }
+    );
+
+    const reconcileActivePendingOutbox = vi.fn(async () => ({
+      status: 'RECONCILED_DISPATCHED' as const,
+      scan: {} as never,
+      outbox: { ...pendingOutbox, state: 'DISPATCHED' as const },
+    }));
+
+    const exhaustedDispatched = makeOutboxRecord({
+      scanId: SCAN_ID_1,
+      dispatchGeneration: 6,
+      state: 'DISPATCHED',
+      dispatchedAt: new Date('2026-12-03T00:00:00.000Z'),
+    });
+
+    const rearmOrExhaustMissingJob = vi.fn(async () => ({
+      status: 'EXHAUSTED_FAILED' as const,
+      scan: {} as never,
+      outbox: { ...exhaustedDispatched, state: 'SUPPRESSED' as const },
+    }));
+
+    const reconciler = createScanReconciler(
+      makeBaseDeps({
+        logger,
+        config: {
+          pollIntervalMs: 5_000,
+          batchSize: 2,
+          missingJobMinAgeMs: 15_000,
+          maxMissingJobRecoveryAttempts: 5,
+          jitterMaxMs: 0,
+        },
+        findActivePendingOutboxCandidates,
+        reconcileActivePendingOutbox,
+        findDispatchedCandidates: vi.fn(async () => [
+          {
+            outbox: exhaustedDispatched,
+            scan: {
+              status: 'QUEUED',
+              isActive: true,
+              cancellationRequestedAt: null,
+              hasLease: false,
+              attemptCount: 0,
+              maxAttempts: 3,
+            },
+          },
+        ]),
+        rearmOrExhaustMissingJob,
+      })
+    );
+
+    const s1 = await reconciler.reconcileOnce();
+    expect(s1.activeOutboxesReconciled).toBe(0);
+    expect(s1.missingJobsExhaustedFailed).toBe(1);
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.stringContaining('exhausting pre-lease missing/dead job recovery budget')
+    );
+
+    const s2 = await reconciler.reconcileOnce();
+    expect(s2.activeOutboxesReconciled).toBe(1);
   });
 });

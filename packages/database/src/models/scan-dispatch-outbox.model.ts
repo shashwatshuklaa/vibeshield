@@ -4,6 +4,7 @@ import { getOrCreateModel } from '../utils/normalization.js';
 import { redactGitHubSecrets } from '../utils/redaction.js';
 
 export const MAX_OUTBOX_ATTEMPTS = 25;
+export const MAX_MISSING_JOB_RECOVERY_ATTEMPTS = 5;
 
 export const OUTBOX_DISPATCH_STATES = ['PENDING', 'DISPATCHED', 'SUPPRESSED', 'EXHAUSTED'] as const;
 export type OutboxDispatchState = (typeof OUTBOX_DISPATCH_STATES)[number];
@@ -53,6 +54,7 @@ export interface ScanDispatchOutboxAttributes {
   projectId: Types.ObjectId;
   state: OutboxDispatchState;
   attempts: number;
+  recoveryAttempts: number;
   dispatchGeneration: number;
   claimToken: string | null;
   nextAttemptAt: Date;
@@ -110,6 +112,17 @@ export const scanDispatchOutboxSchema = new Schema<ScanDispatchOutboxAttributes>
       validate: {
         validator: isNonNegativeInt,
         message: 'Dispatch attempts must be a non-negative integer',
+      },
+    },
+    recoveryAttempts: {
+      type: Number,
+      required: true,
+      default: 0,
+      min: [0, 'Recovery attempt count cannot be negative'],
+      max: [100, 'Recovery attempt count exceeds maximum allowed bound'],
+      validate: {
+        validator: isNonNegativeInt,
+        message: 'Recovery attempts must be a non-negative integer',
       },
     },
     dispatchGeneration: {
@@ -217,7 +230,7 @@ scanDispatchOutboxSchema.index(
   { name: 'scan_outbox_state_next_attempt_idx' }
 );
 scanDispatchOutboxSchema.index(
-  { state: 1, dispatchedAt: 1 },
+  { state: 1, dispatchedAt: 1, _id: 1 },
   { name: 'scan_outbox_state_dispatched_at_idx' }
 );
 scanDispatchOutboxSchema.index(

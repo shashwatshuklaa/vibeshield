@@ -11,7 +11,10 @@ import { isValidObjectId } from '../utils/normalization.js';
 import { redactGitHubSecrets } from '../utils/redaction.js';
 
 export const MAX_DISPATCH_GENERATION = 1_000_000;
-export { MAX_OUTBOX_ATTEMPTS } from '../models/scan-dispatch-outbox.model.js';
+export {
+  MAX_MISSING_JOB_RECOVERY_ATTEMPTS,
+  MAX_OUTBOX_ATTEMPTS,
+} from '../models/scan-dispatch-outbox.model.js';
 
 export class ScanLifecycleError extends Error {
   public readonly code: string;
@@ -30,6 +33,7 @@ export interface PublicScanDispatchOutboxRecord {
   projectId: string;
   state: OutboxDispatchState;
   attempts: number;
+  recoveryAttempts?: number;
   dispatchGeneration: number;
   jobId: string;
   nextAttemptAt: Date;
@@ -104,6 +108,7 @@ export function toPublicScanDispatchOutboxRecord(
     projectId: doc.projectId.toString(),
     state: doc.state,
     attempts: doc.attempts,
+    recoveryAttempts: doc.recoveryAttempts ?? 0,
     dispatchGeneration: doc.dispatchGeneration,
     jobId: formatScanDispatchJobId(scanId, doc.dispatchGeneration),
     nextAttemptAt: doc.nextAttemptAt,

@@ -11,6 +11,7 @@ import {
   OrganizationModel,
   OutboxDispatchStateValue,
   ProjectModel,
+  rearmOrExhaustMissingJobOutbox,
   renewScanWorkerLease,
   requestScanCancellation,
   ScanDispatchOutboxModel,
@@ -418,5 +419,284 @@ describe.skipIf(!REPLICA_URI)('Scan Reconciler MongoDB Replica-Set Integration T
     expect(dbOutbox?.state).toBe(OutboxDispatchStateValue.PENDING);
     expect(dbOutbox?.dispatchGeneration).toBe(2);
     expect(dbOutbox?.attempts).toBe(0);
+    expect(dbOutbox?.recoveryAttempts).toBe(1);
+  });
+
+  it('REC-001: avoids Pass E head-of-line starvation when > batchSize older healthy DISPATCHED scans exist', async () => {
+    const { userId, orgId, projectId, repoConnId } = await seedTenantContext();
+    const t0 = new Date('2026-12-03T10:00:00.000Z');
+
+    // Create 2 older healthy IN_PROGRESS scans (DISPATCHED at t0)
+    for (let i = 0; i < 2; i += 1) {
+      const { scan } = await createTestScan({
+        orgId,
+        projectId,
+        repoConnId,
+        userId,
+        now: t0,
+      });
+      const claim = await claimPendingScanDispatch({
+        scanId: scan.id,
+        dispatchGeneration: 1,
+        now: t0,
+      });
+      if (claim.status === 'CLAIMED') {
+        await markScanDispatchSucceeded({
+          scanId: scan.id,
+          dispatchGeneration: 1,
+          claimToken: claim.claimToken,
+          now: t0,
+        });
+      }
+      await claimQueuedScanForAcquisition({
+        scanId: scan.id,
+        organizationId: orgId,
+        projectId,
+        workerId: `healthy-worker-${i}`,
+        leaseDurationMs: 120_000,
+        now: t0,
+      });
+    }
+
+    // Create a 3rd newer QUEUED scan whose BullMQ job is missing (DISPATCHED at t0 + 1s)
+    const tNewer = new Date(t0.getTime() + 1_000);
+    const { scan: missingScan } = await createTestScan({
+      orgId,
+      projectId,
+      repoConnId,
+      userId,
+      now: tNewer,
+    });
+    const missingClaim = await claimPendingScanDispatch({
+      scanId: missingScan.id,
+      dispatchGeneration: 1,
+      now: tNewer,
+    });
+    if (missingClaim.status === 'CLAIMED') {
+      await markScanDispatchSucceeded({
+        scanId: missingScan.id,
+        dispatchGeneration: 1,
+        claimToken: missingClaim.claimToken,
+        now: tNewer,
+      });
+    }
+
+    const tSweep = new Date(t0.getTime() + 30_000);
+    const reconciler = createScanReconciler({
+      queue: { getJob: async () => null },
+      config: { pollIntervalMs: 5_000, batchSize: 2, missingJobMinAgeMs: 15_000, jitterMaxMs: 0 },
+      now: () => tSweep,
+    });
+
+    // Sweep 1 inspects the 2 older healthy IN_PROGRESS scans; Sweep 2 reaches the 3rd scan
+    const s1 = await reconciler.reconcileOnce();
+    expect(s1.missingJobsRearmed).toBe(0);
+
+    const s2 = await reconciler.reconcileOnce();
+    expect(s2.missingJobsRearmed).toBe(1);
+
+    const dbOutbox = await ScanDispatchOutboxModel.findOne({ scanId: missingScan.id });
+    expect(dbOutbox?.state).toBe(OutboxDispatchStateValue.PENDING);
+    expect(dbOutbox?.dispatchGeneration).toBe(2);
+  });
+
+  it('REC-002: avoids Pass D head-of-line starvation when > batchSize active leases precede a pending outbox', async () => {
+    const { userId, orgId, projectId, repoConnId } = await seedTenantContext();
+    const t0 = new Date('2026-12-03T10:00:00.000Z');
+
+    // Create 2 active scans with earlier lease expirations and already-DISPATCHED outboxes
+    for (let i = 0; i < 2; i += 1) {
+      const { scan } = await createTestScan({
+        orgId,
+        projectId,
+        repoConnId,
+        userId,
+        now: t0,
+      });
+      const claim = await claimPendingScanDispatch({
+        scanId: scan.id,
+        dispatchGeneration: 1,
+        now: t0,
+      });
+      if (claim.status === 'CLAIMED') {
+        await markScanDispatchSucceeded({
+          scanId: scan.id,
+          dispatchGeneration: 1,
+          claimToken: claim.claimToken,
+          now: t0,
+        });
+      }
+      await claimQueuedScanForAcquisition({
+        scanId: scan.id,
+        organizationId: orgId,
+        projectId,
+        workerId: `worker-early-${i}`,
+        leaseDurationMs: 30_000 + i * 1_000,
+        now: t0,
+      });
+    }
+
+    // Create 3rd active scan with later lease expiration and a stuck PENDING outbox
+    const { scan: stuckScan } = await createTestScan({
+      orgId,
+      projectId,
+      repoConnId,
+      userId,
+      now: t0,
+    });
+    await claimPendingScanDispatch({
+      scanId: stuckScan.id,
+      dispatchGeneration: 1,
+      claimWindowMs: 30_000,
+      now: t0,
+    });
+    await claimQueuedScanForAcquisition({
+      scanId: stuckScan.id,
+      organizationId: orgId,
+      projectId,
+      workerId: 'worker-later',
+      leaseDurationMs: 90_000,
+      now: t0,
+    });
+
+    const reconciler = createScanReconciler({
+      queue: { getJob: async () => ({ getState: async () => 'active' }) },
+      config: { pollIntervalMs: 5_000, batchSize: 2, missingJobMinAgeMs: 15_000, jitterMaxMs: 0 },
+      now: () => new Date(t0.getTime() + 5_000),
+    });
+
+    const s1 = await reconciler.reconcileOnce();
+    expect(s1.activeOutboxesReconciled).toBe(0);
+
+    const s2 = await reconciler.reconcileOnce();
+    expect(s2.activeOutboxesReconciled).toBe(1);
+
+    const dbOutbox = await ScanDispatchOutboxModel.findOne({ scanId: stuckScan.id });
+    expect(dbOutbox?.state).toBe(OutboxDispatchStateValue.DISPATCHED);
+  });
+
+  it('REC-003: bounds pre-lease missing-job re-arms, fails exhausted scan atomically, preserves cancellation, and fences stale generations', async () => {
+    const { userId, orgId, projectId, repoConnId } = await seedTenantContext();
+    let clock = new Date('2026-12-03T10:00:00.000Z');
+
+    const { scan } = await createTestScan({
+      orgId,
+      projectId,
+      repoConnId,
+      userId,
+      now: clock,
+    });
+
+    const reconciler = createScanReconciler({
+      queue: { getJob: async () => null },
+      config: {
+        pollIntervalMs: 5_000,
+        batchSize: 10,
+        missingJobMinAgeMs: 15_000,
+        maxMissingJobRecoveryAttempts: 2,
+        jitterMaxMs: 0,
+      },
+      now: () => clock,
+    });
+
+    // Generation 1 -> dispatch -> missing -> re-arm 1 (gen 2, recoveryAttempts 1)
+    // Generation 2 -> dispatch -> missing -> re-arm 2 (gen 3, recoveryAttempts 2)
+    for (let gen = 1; gen <= 2; gen += 1) {
+      const claim = await claimPendingScanDispatch({
+        scanId: scan.id,
+        dispatchGeneration: gen,
+        now: clock,
+      });
+      expect(claim.status).toBe('CLAIMED');
+      if (claim.status === 'CLAIMED') {
+        await markScanDispatchSucceeded({
+          scanId: scan.id,
+          dispatchGeneration: gen,
+          claimToken: claim.claimToken,
+          now: clock,
+        });
+      }
+      clock = new Date(clock.getTime() + 20_000);
+      const summary = await reconciler.reconcileOnce();
+      expect(summary.missingJobsRearmed).toBe(1);
+      expect(summary.missingJobsExhaustedFailed).toBe(0);
+    }
+
+    // Stale generation 1 cannot re-arm or overwrite newer generation 3
+    const staleRes = await rearmOrExhaustMissingJobOutbox({
+      scanId: scan.id,
+      expectedGeneration: 1,
+      maxRecoveryAttempts: 2,
+      now: clock,
+    });
+    expect(staleRes.status).toBe('STALE_OR_CONFLICT');
+
+    // Generation 3 -> dispatch -> missing -> budget exhausted -> FAILED + SUPPRESSED
+    const claim3 = await claimPendingScanDispatch({
+      scanId: scan.id,
+      dispatchGeneration: 3,
+      now: clock,
+    });
+    expect(claim3.status).toBe('CLAIMED');
+    if (claim3.status === 'CLAIMED') {
+      await markScanDispatchSucceeded({
+        scanId: scan.id,
+        dispatchGeneration: 3,
+        claimToken: claim3.claimToken,
+        now: clock,
+      });
+    }
+    clock = new Date(clock.getTime() + 20_000);
+    const exhaustedSummary = await reconciler.reconcileOnce();
+    expect(exhaustedSummary.missingJobsExhaustedFailed).toBe(1);
+
+    const dbScan = await ScanModel.findById(scan.id);
+    const dbOutbox = await ScanDispatchOutboxModel.findOne({ scanId: scan.id });
+    expect(dbScan?.status).toBe(ScanLifecycleStatusValue.FAILED);
+    expect(dbScan?.isActive).toBe(false);
+    expect(dbScan?.attemptCount).toBe(0);
+    expect(dbScan?.failureCode).toBe(ScanFailureCodeValue.BROKER_UNAVAILABLE);
+    expect(dbOutbox?.state).toBe(OutboxDispatchStateValue.SUPPRESSED);
+    expect(dbOutbox?.dispatchGeneration).toBe(3);
+
+    // Cancellation race during missing-job recovery suppresses cleanly instead of failing
+    const { scan: cancelScan } = await createTestScan({
+      orgId,
+      projectId,
+      repoConnId,
+      userId,
+      now: clock,
+    });
+    const cancelClaim = await claimPendingScanDispatch({
+      scanId: cancelScan.id,
+      dispatchGeneration: 1,
+      now: clock,
+    });
+    if (cancelClaim.status === 'CLAIMED') {
+      await markScanDispatchSucceeded({
+        scanId: cancelScan.id,
+        dispatchGeneration: 1,
+        claimToken: cancelClaim.claimToken,
+        now: clock,
+      });
+    }
+    clock = new Date(clock.getTime() + 20_000);
+    await Promise.all([
+      requestScanCancellation({
+        scanId: cancelScan.id,
+        organizationId: orgId,
+        projectId,
+        requestedByUserId: userId,
+        reason: 'User cancelled during missing-job recovery',
+        now: clock,
+      }),
+      reconciler.reconcileOnce(),
+    ]);
+
+    const dbCancelled = await ScanModel.findById(cancelScan.id);
+    const dbCancelOutbox = await ScanDispatchOutboxModel.findOne({ scanId: cancelScan.id });
+    expect(dbCancelled?.status).toBe(ScanLifecycleStatusValue.CANCELLED);
+    expect(dbCancelled?.isActive).toBe(false);
+    expect(dbCancelOutbox?.state).toBe(OutboxDispatchStateValue.SUPPRESSED);
   });
 });

@@ -27,6 +27,7 @@ import {
   formatScanDispatchJobId,
   generateOutboxClaimToken,
   MAX_DISPATCH_GENERATION,
+  MAX_MISSING_JOB_RECOVERY_ATTEMPTS,
   MAX_OUTBOX_ATTEMPTS,
   ScanLifecycleError,
   suppressScanDispatchOutboxInSession,
@@ -38,6 +39,7 @@ import {
 export {
   formatScanDispatchJobId,
   MAX_DISPATCH_GENERATION,
+  MAX_MISSING_JOB_RECOVERY_ATTEMPTS,
   MAX_OUTBOX_ATTEMPTS,
   toPublicScanDispatchOutboxRecord,
   type PublicScanDispatchOutboxRecord,
@@ -155,6 +157,7 @@ export async function createQueuedScanWithOutbox(
           projectId: scan.projectId,
           state: OutboxDispatchStateValue.PENDING,
           attempts: 0,
+          recoveryAttempts: 0,
           dispatchGeneration: 1,
           claimToken: null,
           nextAttemptAt: now,
@@ -764,6 +767,7 @@ export async function rearmScanDispatchOutbox(
     scanId: string;
     expectedGeneration?: number;
     nextAttemptAt?: Date;
+    resetRecoveryAttempts?: boolean;
     now?: Date;
   },
   externalSession?: ClientSession
@@ -867,6 +871,7 @@ export async function rearmScanDispatchOutbox(
         $set: {
           state: OutboxDispatchStateValue.PENDING,
           attempts: 0,
+          ...(input.resetRecoveryAttempts ? { recoveryAttempts: 0 } : {}),
           nextAttemptAt,
           dispatchedAt: null,
           suppressedAt: null,
@@ -1615,6 +1620,7 @@ export async function recoverExpiredScanLeaseAndOutbox(
         scanId: input.scanId,
         expectedGeneration: expectedGeneration ?? existingOutbox.dispatchGeneration,
         nextAttemptAt,
+        resetRecoveryAttempts: true,
         now,
       },
       session
@@ -1871,28 +1877,64 @@ export async function recoverExpiredPendingOutboxClaim(
   }
 }
 
+export interface ActiveLeasedScanCursor {
+  leaseExpiresAt: Date;
+  scanId: string;
+}
+
 /**
- * Queries a bounded batch of active, unexpired leased scans (`ACQUIRING` / `IN_PROGRESS`) whose
- * outbox record is still `PENDING`, using indexed lookups without collection scans.
+ * Queries a bounded page of active, unexpired leased scans (`ACQUIRING` / `IN_PROGRESS`) whose
+ * outbox record is still `PENDING`, using keyset pagination on `('lease.expiresAt', _id)` so
+ * earlier healthy active scans cannot permanently starve later inconsistent outbox records.
  */
 export async function findActiveLeasedScansWithPendingOutboxCandidates(
   input: {
     limit?: number;
     now?: Date;
+    after?: ActiveLeasedScanCursor | null;
+    onCursorAdvance?: (nextCursor: ActiveLeasedScanCursor | null) => void;
   } = {}
 ): Promise<PublicScanDispatchOutboxRecord[]> {
   const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), 100);
   const now = input.now ?? new Date();
+  if (input.after && !isValidObjectId(input.after.scanId)) {
+    throw new ScanLifecycleError(
+      'Invalid cursor scan ObjectId identifier',
+      'INVALID_SCAN_IDENTIFIER'
+    );
+  }
 
-  const activeScans = await ScanModel.find({
+  const scanFilter: Record<string, unknown> = {
     isActive: true,
     status: { $in: [ScanLifecycleStatusValue.ACQUIRING, ScanLifecycleStatusValue.IN_PROGRESS] },
     'lease.expiresAt': { $gt: now },
-  })
-    .select('_id')
-    .sort({ 'lease.expiresAt': 1 })
+  };
+  if (input.after) {
+    scanFilter.$or = [
+      { 'lease.expiresAt': { $gt: input.after.leaseExpiresAt } },
+      { 'lease.expiresAt': input.after.leaseExpiresAt, _id: { $gt: input.after.scanId } },
+    ];
+  }
+
+  const activeScans = await ScanModel.find(scanFilter)
+    .select('_id lease.expiresAt')
+    .sort({ 'lease.expiresAt': 1, _id: 1 })
     .limit(limit)
     .lean();
+
+  if (input.onCursorAdvance) {
+    if (activeScans.length < limit) {
+      input.onCursorAdvance(null);
+    } else {
+      const last = activeScans[activeScans.length - 1]!;
+      const lastExpiresAt = last.lease?.expiresAt;
+      input.onCursorAdvance(
+        lastExpiresAt instanceof Date
+          ? { leaseExpiresAt: lastExpiresAt, scanId: last._id.toString() }
+          : null
+      );
+    }
+  }
 
   if (activeScans.length === 0) {
     return [];
@@ -1905,6 +1947,11 @@ export async function findActiveLeasedScansWithPendingOutboxCandidates(
   }).limit(limit);
 
   return pendingOutboxes.map(toPublicScanDispatchOutboxRecord);
+}
+
+export interface DispatchedOutboxCursor {
+  dispatchedAt: Date;
+  id: string;
 }
 
 export interface DispatchedOutboxScanCandidate {
@@ -1920,24 +1967,39 @@ export interface DispatchedOutboxScanCandidate {
 }
 
 /**
- * Queries a bounded batch of `DISPATCHED` outbox records dispatched on or before `dispatchedBefore`,
- * paired with minimal authoritative `Scan` state (never selecting `lease.token` or `claimToken`)
- * so a reconciler can detect terminal scans or missing/dead BullMQ jobs.
+ * Queries a bounded page of `DISPATCHED` outbox records dispatched on or before `dispatchedBefore`
+ * using keyset pagination on `(dispatchedAt, _id)` so healthy active/queued scans cannot permanently
+ * starve newer scans, paired with minimal authoritative `Scan` state.
  */
 export async function findDispatchedScanOutboxWithScanStatusCandidates(
   input: {
     limit?: number;
     dispatchedBefore?: Date;
+    after?: DispatchedOutboxCursor | null;
   } = {}
 ): Promise<DispatchedOutboxScanCandidate[]> {
   const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), 100);
   const dispatchedBefore = input.dispatchedBefore ?? new Date();
+  if (input.after && !isValidObjectId(input.after.id)) {
+    throw new ScanLifecycleError(
+      'Invalid cursor outbox ObjectId identifier',
+      'INVALID_SCAN_IDENTIFIER'
+    );
+  }
 
-  const outboxDocs = await ScanDispatchOutboxModel.find({
+  const outboxFilter: Record<string, unknown> = {
     state: OutboxDispatchStateValue.DISPATCHED,
     dispatchedAt: { $lte: dispatchedBefore },
-  })
-    .sort({ dispatchedAt: 1 })
+  };
+  if (input.after) {
+    outboxFilter.$or = [
+      { dispatchedAt: { $gt: input.after.dispatchedAt } },
+      { dispatchedAt: input.after.dispatchedAt, _id: { $gt: input.after.id } },
+    ];
+  }
+
+  const outboxDocs = await ScanDispatchOutboxModel.find(outboxFilter)
+    .sort({ dispatchedAt: 1, _id: 1 })
     .limit(limit);
 
   if (outboxDocs.length === 0) {
@@ -1975,4 +2037,287 @@ export async function findDispatchedScanOutboxWithScanStatusCandidates(
       },
     };
   });
+}
+
+export type RearmOrExhaustMissingJobOutboxResult =
+  | { status: 'REARMED'; outbox: PublicScanDispatchOutboxRecord; jobId: string }
+  | {
+      status: 'EXHAUSTED_FAILED';
+      scan: PublicScanRecord;
+      outbox: PublicScanDispatchOutboxRecord;
+    }
+  | { status: 'SUPPRESSED_TERMINAL'; outbox: PublicScanDispatchOutboxRecord | null }
+  | { status: 'STALE_OR_CONFLICT' }
+  | { status: 'NOT_FOUND' };
+
+/**
+ * Atomically recovers a `DISPATCHED` outbox record whose BullMQ job is missing or dead within a
+ * bounded pre-lease recovery budget (`recoveryAttempts < maxRecoveryAttempts`):
+ * - Within budget: write-fences `Scan`, increments `recoveryAttempts` and `dispatchGeneration`,
+ *   and resets outbox to `PENDING` (`attempts: 0`) for re-dispatch.
+ * - Budget exhausted: atomically fails the unleased `QUEUED` scan (`BROKER_UNAVAILABLE`) and
+ *   suppresses the outbox (`SUPPRESSED`) so poisoned pre-lease jobs cannot loop forever.
+ * - Preserves cancellations, active leases, terminal states, and generation fencing.
+ */
+export async function rearmOrExhaustMissingJobOutbox(
+  input: {
+    scanId: string;
+    expectedGeneration: number;
+    maxRecoveryAttempts?: number;
+    reason?: string;
+    now?: Date;
+  },
+  externalSession?: ClientSession
+): Promise<RearmOrExhaustMissingJobOutboxResult> {
+  if (!isValidObjectId(input.scanId)) {
+    throw new ScanLifecycleError('Invalid scan ObjectId identifier', 'INVALID_SCAN_IDENTIFIER');
+  }
+  const expectedGeneration = assertValidGeneration(input.expectedGeneration);
+  const maxRecoveryAttempts = Math.min(
+    Math.max(Math.trunc(input.maxRecoveryAttempts ?? MAX_MISSING_JOB_RECOVERY_ATTEMPTS), 1),
+    25
+  );
+  const now = input.now ?? new Date();
+  const safeReason = sanitizeErrorSummary(
+    input.reason && input.reason.trim().length > 0
+      ? input.reason
+      : 'BullMQ job missing or dead before worker lease acquisition'
+  );
+
+  const execute = async (session: ClientSession): Promise<RearmOrExhaustMissingJobOutboxResult> => {
+    const existingOutbox = await applyOptionalSession(
+      ScanDispatchOutboxModel.findOne({ scanId: input.scanId }),
+      session
+    );
+    if (!existingOutbox) {
+      return { status: 'NOT_FOUND' };
+    }
+
+    if (
+      existingOutbox.state !== OutboxDispatchStateValue.DISPATCHED ||
+      existingOutbox.dispatchGeneration !== expectedGeneration
+    ) {
+      return { status: 'STALE_OR_CONFLICT' };
+    }
+
+    const existingScan = await applyOptionalSession(
+      ScanModel.findOne({
+        _id: input.scanId,
+        organizationId: existingOutbox.organizationId,
+        projectId: existingOutbox.projectId,
+      }),
+      session
+    );
+    if (!existingScan) {
+      return { status: 'NOT_FOUND' };
+    }
+
+    if (isTerminalScanLifecycleStatus(existingScan.status) || !existingScan.isActive) {
+      const sup = await suppressScanDispatchOutboxInSession(
+        { scanId: input.scanId, dispatchGeneration: expectedGeneration, now },
+        session
+      );
+      return {
+        status: 'SUPPRESSED_TERMINAL',
+        outbox:
+          sup.status === 'SUPPRESSED'
+            ? sup.outbox
+            : toPublicScanDispatchOutboxRecord(existingOutbox),
+      };
+    }
+
+    if (
+      existingScan.cancellation?.requestedAt !== null &&
+      existingScan.cancellation?.requestedAt !== undefined
+    ) {
+      if (existingScan.status === ScanLifecycleStatusValue.QUEUED && existingScan.lease === null) {
+        await ScanModel.findOneAndUpdate(
+          {
+            _id: input.scanId,
+            organizationId: existingOutbox.organizationId,
+            projectId: existingOutbox.projectId,
+            status: ScanLifecycleStatusValue.QUEUED,
+            isActive: true,
+            lease: null,
+            'cancellation.requestedAt': { $ne: null },
+          },
+          {
+            $set: {
+              status: ScanLifecycleStatusValue.CANCELLED,
+              isActive: false,
+              cancelledAt: now,
+              lease: null,
+            },
+          },
+          { returnDocument: 'after', runValidators: true, session }
+        );
+      }
+      const sup = await suppressScanDispatchOutboxInSession(
+        { scanId: input.scanId, dispatchGeneration: expectedGeneration, now },
+        session
+      );
+      return {
+        status: 'SUPPRESSED_TERMINAL',
+        outbox:
+          sup.status === 'SUPPRESSED'
+            ? sup.outbox
+            : toPublicScanDispatchOutboxRecord(existingOutbox),
+      };
+    }
+
+    if (
+      existingScan.status !== ScanLifecycleStatusValue.QUEUED ||
+      existingScan.lease !== null ||
+      existingScan.attemptCount >= existingScan.maxAttempts
+    ) {
+      return { status: 'STALE_OR_CONFLICT' };
+    }
+
+    const currentRecoveryAttempts = existingOutbox.recoveryAttempts ?? 0;
+
+    if (currentRecoveryAttempts < maxRecoveryAttempts) {
+      if (expectedGeneration >= MAX_DISPATCH_GENERATION) {
+        throw new ScanLifecycleError(
+          `dispatchGeneration cannot exceed ${MAX_DISPATCH_GENERATION}`,
+          'INVALID_DISPATCH_GENERATION'
+        );
+      }
+
+      const fencedScan = await ScanModel.findOneAndUpdate(
+        {
+          _id: input.scanId,
+          organizationId: existingOutbox.organizationId,
+          projectId: existingOutbox.projectId,
+          status: ScanLifecycleStatusValue.QUEUED,
+          isActive: true,
+          lease: null,
+          'cancellation.requestedAt': null,
+          $expr: { $lt: ['$attemptCount', '$maxAttempts'] },
+        },
+        {
+          $inc: { dispatchRevision: 1 },
+        },
+        { returnDocument: 'after', session }
+      );
+
+      if (!fencedScan) {
+        return { status: 'STALE_OR_CONFLICT' };
+      }
+
+      const rearmed = await ScanDispatchOutboxModel.findOneAndUpdate(
+        {
+          scanId: input.scanId,
+          state: OutboxDispatchStateValue.DISPATCHED,
+          dispatchGeneration: expectedGeneration,
+          recoveryAttempts: { $lt: maxRecoveryAttempts },
+        },
+        {
+          $set: {
+            state: OutboxDispatchStateValue.PENDING,
+            attempts: 0,
+            nextAttemptAt: now,
+            dispatchedAt: null,
+            suppressedAt: null,
+            exhaustedAt: null,
+            lastError: safeReason,
+            claimToken: null,
+          },
+          $inc: {
+            dispatchGeneration: 1,
+            recoveryAttempts: 1,
+          },
+        },
+        { returnDocument: 'after', runValidators: true, session }
+      );
+
+      if (!rearmed) {
+        throw new TransactionConflictRollback(
+          'Concurrent outbox update aborted bounded missing-job re-arm'
+        );
+      }
+
+      const outbox = toPublicScanDispatchOutboxRecord(rearmed);
+      return {
+        status: 'REARMED',
+        outbox,
+        jobId: outbox.jobId,
+      };
+    }
+
+    const failedScan = await ScanModel.findOneAndUpdate(
+      {
+        _id: input.scanId,
+        organizationId: existingOutbox.organizationId,
+        projectId: existingOutbox.projectId,
+        status: ScanLifecycleStatusValue.QUEUED,
+        isActive: true,
+        lease: null,
+        'cancellation.requestedAt': null,
+      },
+      {
+        $set: {
+          status: ScanLifecycleStatusValue.FAILED,
+          isActive: false,
+          failedAt: now,
+          failureCode: ScanFailureCodeValue.BROKER_UNAVAILABLE,
+          failureMessage: sanitizeErrorSummary(
+            `Scan dispatch recovery exhausted after ${currentRecoveryAttempts} pre-lease missing/dead queue job recoveries: ${safeReason}`
+          ),
+          lease: null,
+        },
+      },
+      { returnDocument: 'after', runValidators: true, session }
+    );
+
+    if (!failedScan) {
+      return { status: 'STALE_OR_CONFLICT' };
+    }
+
+    const suppressedOutbox = await ScanDispatchOutboxModel.findOneAndUpdate(
+      {
+        scanId: input.scanId,
+        organizationId: existingOutbox.organizationId,
+        projectId: existingOutbox.projectId,
+        state: OutboxDispatchStateValue.DISPATCHED,
+        dispatchGeneration: expectedGeneration,
+        recoveryAttempts: { $gte: maxRecoveryAttempts },
+      },
+      {
+        $set: {
+          state: OutboxDispatchStateValue.SUPPRESSED,
+          suppressedAt: now,
+          dispatchedAt: null,
+          exhaustedAt: null,
+          lastError: safeReason,
+          claimToken: null,
+        },
+      },
+      { returnDocument: 'after', runValidators: true, session }
+    );
+
+    if (!suppressedOutbox) {
+      throw new TransactionConflictRollback(
+        'Concurrent outbox update aborted missing-job recovery exhaustion'
+      );
+    }
+
+    return {
+      status: 'EXHAUSTED_FAILED',
+      scan: toPublicScanRecord(failedScan),
+      outbox: toPublicScanDispatchOutboxRecord(suppressedOutbox),
+    };
+  };
+
+  if (externalSession) {
+    return await execute(externalSession);
+  }
+
+  try {
+    return await runInTransaction(execute);
+  } catch (error) {
+    if (error instanceof TransactionConflictRollback) {
+      return { status: 'STALE_OR_CONFLICT' };
+    }
+    throw error;
+  }
 }

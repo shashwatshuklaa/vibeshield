@@ -510,7 +510,7 @@ scanSchema.index(
 );
 scanSchema.index({ organizationId: 1, status: 1, createdAt: 1 }, { name: 'scans_org_status_idx' });
 scanSchema.index(
-  { isActive: 1, status: 1, 'lease.expiresAt': 1 },
+  { isActive: 1, status: 1, 'lease.expiresAt': 1, _id: 1 },
   { name: 'scans_active_lease_expires_idx' }
 );
 scanSchema.index(
