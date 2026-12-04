@@ -588,6 +588,7 @@ export async function reclaimExpiredScanLease(input: {
           isActive: false,
           cancelledAt: now,
           lease: null,
+          findingSummary: null,
         },
       },
       {
@@ -689,6 +690,7 @@ export async function reclaimExpiredScanLease(input: {
           failureCode: ScanFailureCodeValue.LEASE_EXPIRED,
           failureMessage: 'Worker lease expired after maximum allowed scan attempts',
           lease: null,
+          findingSummary: null,
         },
       },
       {
@@ -729,6 +731,7 @@ export async function reclaimExpiredScanLease(input: {
           isActive: false,
           cancelledAt: now,
           lease: null,
+          findingSummary: null,
         },
       },
       {
@@ -1093,6 +1096,7 @@ export async function failScanWithLease(
           failureCode: input.failureCode,
           failureMessage: safeMessage,
           lease: null,
+          findingSummary: null,
         },
       },
       {
@@ -1104,6 +1108,10 @@ export async function failScanWithLease(
 
     if (updated) {
       await suppressScanDispatchOutboxInSession({ scanId: input.scanId, now }, session);
+      await ScanFindingOccurrenceModel.deleteMany(
+        { organizationId: input.organizationId, scanId: input.scanId },
+        { session }
+      );
       return { status: 'UPDATED', scan: toPublicScanRecord(updated) };
     }
 
@@ -1166,6 +1174,7 @@ export async function cancelScanWithLease(
           isActive: false,
           cancelledAt: now,
           lease: null,
+          findingSummary: null,
         },
       },
       {
@@ -1177,6 +1186,10 @@ export async function cancelScanWithLease(
 
     if (updated) {
       await suppressScanDispatchOutboxInSession({ scanId: input.scanId, now }, session);
+      await ScanFindingOccurrenceModel.deleteMany(
+        { organizationId: input.organizationId, scanId: input.scanId },
+        { session }
+      );
       return { status: 'UPDATED', scan: toPublicScanRecord(updated) };
     }
 
@@ -2385,6 +2398,7 @@ export async function recoverExpiredScanLeaseCandidate(
           isActive: false,
           cancelledAt: now,
           lease: null,
+          findingSummary: null,
         },
       },
       {
@@ -2422,6 +2436,7 @@ export async function recoverExpiredScanLeaseCandidate(
           failureCode: ScanFailureCodeValue.LEASE_EXPIRED,
           failureMessage: 'Worker lease expired after maximum allowed scan attempts',
           lease: null,
+          findingSummary: null,
         },
       },
       {
@@ -2500,6 +2515,7 @@ export async function recoverExpiredScanLeaseCandidate(
           isActive: false,
           cancelledAt: now,
           lease: null,
+          findingSummary: null,
         },
       },
       {

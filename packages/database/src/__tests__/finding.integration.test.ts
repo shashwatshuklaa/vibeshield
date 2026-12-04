@@ -4,18 +4,21 @@ import {
   FindingCategoryValue,
   FindingConfidenceValue,
   FindingStatusValue,
+  ScanFailureCodeValue,
   ScanLifecycleStatusValue,
   ScannerStageStatusValue,
   ScanTriggerSourceValue,
   Severity,
 } from '@vibeshield/types';
 import {
+  cancelScanWithLease,
   claimQueuedScanForAcquisition,
   completeAcquisitionPreparedWithLease,
   completeScanWithLease,
   connectDatabase,
   createQueuedScan,
   disconnectDatabase,
+  failScanWithLease,
   OrganizationModel,
   persistScanFindingsWithLease,
   reclaimExpiredScanLease,
@@ -893,6 +896,266 @@ describe.skipIf(!REPLICA_URI)(
       // Verify DB state remained completely intact
       const reloaded = await ScanFindingOccurrenceModel.findById(doc._id).lean();
       expect(reloaded?.title).toBe('Original Immutable Title');
+    });
+
+    it('REAUDIT-PERSIST-001: failScanWithLease and cancelScanWithLease atomically delete partial occurrences, reset findingSummary, preserve other scans/tenants, and roll back on tx failure', async () => {
+      const t0 = new Date('2026-12-04T09:00:00.000Z');
+      const { scan: completedScan, leaseToken: completedToken } = await createInProgressScan(t0);
+      const completedFinding = makeFindingInput({
+        fingerprint: '8'.repeat(64),
+        title: 'Completed scan finding',
+      });
+      expect(
+        (
+          await persistScanFindingsWithLease({
+            scanId: completedScan.id,
+            organizationId: orgA,
+            projectId: projectA1,
+            leaseToken: completedToken,
+            findings: [completedFinding] as never,
+            now: t0,
+          })
+        ).status
+      ).toBe('PERSISTED');
+      expect(
+        (
+          await completeScanWithLease({
+            scanId: completedScan.id,
+            organizationId: orgA,
+            projectId: projectA1,
+            leaseToken: completedToken,
+            now: new Date(t0.getTime() + 1000),
+          })
+        ).status
+      ).toBe('UPDATED');
+
+      // Other tenant scan with its own occurrence to verify tenant + scan isolation
+      const projBOther = new mongoose.Types.ObjectId().toString();
+      const connBOther = new mongoose.Types.ObjectId().toString();
+      const otherTenantScan = await createQueuedScan({
+        organizationId: orgB,
+        projectId: projBOther,
+        repositoryConnectionId: connBOther,
+        githubInstallationId: 9001,
+        githubRepositoryId: 9002,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        idempotencyKey: 'other-tenant-scan-1',
+        maxAttempts: 3,
+        now: t0,
+      });
+      const otherClaim = await claimQueuedScanForAcquisition({
+        organizationId: orgB,
+        projectId: projBOther,
+        scanId: otherTenantScan.id,
+        workerId: 'worker-b',
+        leaseDurationMs: 60_000,
+        now: t0,
+      });
+      expect(otherClaim.status).toBe('CLAIMED');
+      if (otherClaim.status !== 'CLAIMED') {
+        throw new Error(`Expected CLAIMED, got ${otherClaim.status}`);
+      }
+      await setScanResolvedCommitWithLease({
+        scanId: otherTenantScan.id,
+        organizationId: orgB,
+        projectId: projBOther,
+        leaseToken: otherClaim.leaseToken,
+        resolvedCommitSha: 'b'.repeat(40),
+        now: t0,
+      });
+      await transitionScanToInProgress({
+        scanId: otherTenantScan.id,
+        organizationId: orgB,
+        projectId: projBOther,
+        leaseToken: otherClaim.leaseToken,
+        acquisition: {
+          resolvedCommitSha: 'b'.repeat(40),
+          compressedArchiveBytes: 512,
+          extractedBytes: 1024,
+          extractedFileCount: 5,
+        },
+        now: t0,
+      });
+      await persistScanFindingsWithLease({
+        scanId: otherTenantScan.id,
+        organizationId: orgB,
+        projectId: projBOther,
+        leaseToken: otherClaim.leaseToken,
+        findings: [makeFindingInput({ fingerprint: '9'.repeat(64) })] as never,
+        now: t0,
+      });
+
+      // 1) Incremental persist -> failScanWithLease
+      const { scan: failScan, leaseToken: failToken } = await createInProgressScan(
+        new Date(t0.getTime() + 5_000)
+      );
+      expect(
+        (
+          await persistScanFindingsWithLease({
+            scanId: failScan.id,
+            organizationId: orgA,
+            projectId: projectA1,
+            leaseToken: failToken,
+            findings: [
+              makeFindingInput({ fingerprint: 'a'.repeat(64) }),
+              makeFindingInput({ fingerprint: 'b'.repeat(64) }),
+            ] as never,
+            now: new Date(t0.getTime() + 6_000),
+          })
+        ).status
+      ).toBe('PERSISTED');
+      await ScanModel.updateOne(
+        { _id: failScan.id },
+        {
+          $set: {
+            findingSummary: {
+              totalFindings: 2,
+              criticalCount: 0,
+              highCount: 2,
+              mediumCount: 0,
+              lowCount: 0,
+              infoCount: 0,
+            },
+          },
+        }
+      );
+
+      // Stale worker cannot clean up or fail active scan
+      const staleFail = await failScanWithLease({
+        scanId: failScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: 'stale_wrong_token_1234567890',
+        failureCode: ScanFailureCodeValue.SCANNER_EXECUTION_FAILED,
+        failureMessage: 'Stale failure',
+        now: new Date(t0.getTime() + 7_000),
+      });
+      expect(staleFail.status).toBe('STALE_OR_CONFLICT');
+      expect(await ScanFindingOccurrenceModel.countDocuments({ scanId: failScan.id })).toBe(2);
+
+      // Transaction failure rolls back BOTH cleanup and FAILED transition
+      const deleteSpy = vi
+        .spyOn(ScanFindingOccurrenceModel, 'deleteMany')
+        .mockRejectedValueOnce(new Error('Simulated transient transaction abort'));
+      await expect(
+        failScanWithLease({
+          scanId: failScan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: failToken,
+          failureCode: ScanFailureCodeValue.SCANNER_EXECUTION_FAILED,
+          failureMessage: 'Transient tx abort',
+          now: new Date(t0.getTime() + 7_500),
+        })
+      ).rejects.toThrow('Simulated transient transaction abort');
+      deleteSpy.mockRestore();
+
+      const scanAfterTxRollback = await ScanModel.findById(failScan.id).lean();
+      expect(scanAfterTxRollback?.status).toBe(ScanLifecycleStatusValue.IN_PROGRESS);
+      expect(scanAfterTxRollback?.isActive).toBe(true);
+      expect(await ScanFindingOccurrenceModel.countDocuments({ scanId: failScan.id })).toBe(2);
+
+      // Legitimate failScanWithLease cleans partial occurrences and resets findingSummary
+      const failResult = await failScanWithLease({
+        scanId: failScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: failToken,
+        failureCode: ScanFailureCodeValue.SCANNER_EXECUTION_FAILED,
+        failureMessage: 'Required scanner failed',
+        now: new Date(t0.getTime() + 8_000),
+      });
+      expect(failResult.status).toBe('UPDATED');
+      if (failResult.status === 'UPDATED') {
+        expect(failResult.scan.status).toBe(ScanLifecycleStatusValue.FAILED);
+        expect(failResult.scan.findingSummary).toBeNull();
+      }
+      expect(await ScanFindingOccurrenceModel.countDocuments({ scanId: failScan.id })).toBe(0);
+
+      // Stale worker cannot reintroduce occurrences after FAILED
+      const postFailPersist = await persistScanFindingsWithLease({
+        scanId: failScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: failToken,
+        findings: [makeFindingInput({ fingerprint: 'c'.repeat(64) })] as never,
+        now: new Date(t0.getTime() + 9_000),
+      });
+      expect(postFailPersist.status).toBe('INVALID_SCAN_STATE');
+      expect(await ScanFindingOccurrenceModel.countDocuments({ scanId: failScan.id })).toBe(0);
+
+      // 2) Incremental persist -> cancelScanWithLease
+      const { scan: cancelScan, leaseToken: cancelToken } = await createInProgressScan(
+        new Date(t0.getTime() + 10_000)
+      );
+      await persistScanFindingsWithLease({
+        scanId: cancelScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: cancelToken,
+        findings: [makeFindingInput({ fingerprint: 'd'.repeat(64) })] as never,
+        now: new Date(t0.getTime() + 11_000),
+      });
+      await ScanModel.updateOne(
+        { _id: cancelScan.id },
+        {
+          $set: {
+            findingSummary: {
+              totalFindings: 1,
+              criticalCount: 0,
+              highCount: 1,
+              mediumCount: 0,
+              lowCount: 0,
+              infoCount: 0,
+            },
+          },
+        }
+      );
+
+      await requestScanCancellation({
+        scanId: cancelScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        requestedByUserId: null,
+        reason: 'User cancelled',
+        now: new Date(t0.getTime() + 12_000),
+      });
+
+      const cancelResult = await cancelScanWithLease({
+        scanId: cancelScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: cancelToken,
+        now: new Date(t0.getTime() + 13_000),
+      });
+      expect(cancelResult.status).toBe('UPDATED');
+      if (cancelResult.status === 'UPDATED') {
+        expect(cancelResult.scan.status).toBe(ScanLifecycleStatusValue.CANCELLED);
+        expect(cancelResult.scan.findingSummary).toBeNull();
+      }
+      expect(await ScanFindingOccurrenceModel.countDocuments({ scanId: cancelScan.id })).toBe(0);
+
+      // Stale worker cannot reintroduce occurrences after CANCELLED
+      const postCancelPersist = await persistScanFindingsWithLease({
+        scanId: cancelScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: cancelToken,
+        findings: [makeFindingInput({ fingerprint: 'e'.repeat(64) })] as never,
+        now: new Date(t0.getTime() + 14_000),
+      });
+      expect(postCancelPersist.status).toBe('INVALID_SCAN_STATE');
+      expect(await ScanFindingOccurrenceModel.countDocuments({ scanId: cancelScan.id })).toBe(0);
+
+      // Completed scan and other tenant's scan occurrences remain completely intact
+      expect(await ScanFindingOccurrenceModel.countDocuments({ scanId: completedScan.id })).toBe(1);
+      expect(
+        await ScanFindingOccurrenceModel.countDocuments({
+          organizationId: orgB,
+          scanId: otherTenantScan.id,
+        })
+      ).toBe(1);
     });
   }
 );

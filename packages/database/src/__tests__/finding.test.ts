@@ -6,15 +6,19 @@ import {
   FindingStatusValue,
   MAX_EVIDENCE_EXCERPT_LENGTH,
   MAX_FINDINGS_PER_SCAN,
+  ScanFailureCodeValue,
   ScanLifecycleStatusValue,
   ScannerStageStatusValue,
   ScanTriggerSourceValue,
   Severity,
 } from '@vibeshield/types';
 import {
+  cancelScanWithLease,
+  failScanWithLease,
   isValidScanLifecycleTransition,
   persistScanFindingsWithLease,
   releaseScanLeaseForRetry,
+  ScanDispatchOutboxModel,
   ScanFindingOccurrenceModel,
   ScanLifecycleError,
   ScanModel,
@@ -488,5 +492,140 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
         ],
       })
     ).rejects.toThrow(/invalid failureCode/i);
+  });
+
+  it('REAUDIT-PERSIST-001: failScanWithLease and cancelScanWithLease delete partial occurrences and reset findingSummary in transaction', async () => {
+    const orgId = new mongoose.Types.ObjectId().toString();
+    const projectId = new mongoose.Types.ObjectId().toString();
+    const scanId = new mongoose.Types.ObjectId().toString();
+    const leaseToken = 'valid_lease_token_1234567890';
+    const now = new Date();
+
+    const session = {
+      withTransaction: async (fn: () => Promise<unknown>) => await fn(),
+      endSession: async () => undefined,
+    };
+    vi.spyOn(mongoose, 'startSession').mockResolvedValue(session as never);
+    vi.spyOn(ScanDispatchOutboxModel, 'findOneAndUpdate').mockResolvedValue(null as never);
+    vi.spyOn(ScanDispatchOutboxModel, 'findOne').mockReturnValue({
+      session: vi.fn(async () => null),
+    } as never);
+    const deleteSpy = vi
+      .spyOn(ScanFindingOccurrenceModel, 'deleteMany')
+      .mockResolvedValue({ deletedCount: 2 } as never);
+
+    const failedDoc = new ScanModel({
+      _id: scanId,
+      organizationId: orgId,
+      projectId,
+      repositoryConnectionId: new mongoose.Types.ObjectId(),
+      githubInstallationId: 1001,
+      githubRepositoryId: 2002,
+      requestedRef: 'main',
+      triggerSource: ScanTriggerSourceValue.MANUAL,
+      status: ScanLifecycleStatusValue.FAILED,
+      isActive: false,
+      failedAt: now,
+      failureCode: ScanFailureCodeValue.SCANNER_EXECUTION_FAILED,
+      failureMessage: 'Scanner crashed',
+      attemptCount: 1,
+      maxAttempts: 3,
+      findingSummary: null,
+    });
+    const updateSpy = vi
+      .spyOn(ScanModel, 'findOneAndUpdate')
+      .mockResolvedValueOnce(failedDoc as never);
+
+    const failRes = await failScanWithLease({
+      scanId,
+      organizationId: orgId,
+      projectId,
+      leaseToken,
+      failureCode: ScanFailureCodeValue.SCANNER_EXECUTION_FAILED,
+      failureMessage: 'Scanner crashed',
+      now,
+    });
+    expect(failRes.status).toBe('UPDATED');
+    expect(updateSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        $set: expect.objectContaining({
+          status: ScanLifecycleStatusValue.FAILED,
+          findingSummary: null,
+        }),
+      }),
+      expect.objectContaining({ session })
+    );
+    expect(deleteSpy).toHaveBeenCalledWith({ organizationId: orgId, scanId }, { session });
+
+    deleteSpy.mockClear();
+    const cancelledDoc = new ScanModel({
+      _id: scanId,
+      organizationId: orgId,
+      projectId,
+      repositoryConnectionId: new mongoose.Types.ObjectId(),
+      githubInstallationId: 1001,
+      githubRepositoryId: 2002,
+      requestedRef: 'main',
+      triggerSource: ScanTriggerSourceValue.MANUAL,
+      status: ScanLifecycleStatusValue.CANCELLED,
+      isActive: false,
+      cancelledAt: now,
+      attemptCount: 1,
+      maxAttempts: 3,
+      findingSummary: null,
+    });
+    updateSpy.mockResolvedValueOnce(cancelledDoc as never);
+
+    const cancelRes = await cancelScanWithLease({
+      scanId,
+      organizationId: orgId,
+      projectId,
+      leaseToken,
+      now,
+    });
+    expect(cancelRes.status).toBe('UPDATED');
+    expect(updateSpy).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        $set: expect.objectContaining({
+          status: ScanLifecycleStatusValue.CANCELLED,
+          findingSummary: null,
+        }),
+      }),
+      expect.objectContaining({ session })
+    );
+    expect(deleteSpy).toHaveBeenCalledWith({ organizationId: orgId, scanId }, { session });
+
+    // Stale lease miss must not delete occurrences
+    deleteSpy.mockClear();
+    updateSpy.mockResolvedValueOnce(null as never);
+    vi.spyOn(ScanModel, 'findOne').mockReturnValueOnce({
+      session: vi.fn(async () => null),
+    } as never);
+    const staleRes = await cancelScanWithLease({
+      scanId,
+      organizationId: orgId,
+      projectId,
+      leaseToken: 'stale_lease_token_0000000000',
+      now,
+    });
+    expect(staleRes.status).toBe('STALE_OR_CONFLICT');
+    expect(deleteSpy).not.toHaveBeenCalled();
+
+    // Transaction error during deleteMany propagates for rollback
+    updateSpy.mockResolvedValueOnce(failedDoc as never);
+    deleteSpy.mockRejectedValueOnce(new Error('Simulated deleteMany failure'));
+    await expect(
+      failScanWithLease({
+        scanId,
+        organizationId: orgId,
+        projectId,
+        leaseToken,
+        failureCode: ScanFailureCodeValue.SCANNER_EXECUTION_FAILED,
+        failureMessage: 'Scanner crashed',
+        now,
+      })
+    ).rejects.toThrow('Simulated deleteMany failure');
   });
 });
