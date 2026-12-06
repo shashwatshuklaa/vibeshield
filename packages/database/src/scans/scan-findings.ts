@@ -1,5 +1,6 @@
 import type { ClientSession, Types } from 'mongoose';
 import {
+  FindingConfidenceValue,
   FindingStatusValue,
   isSafeRepositoryRelativePath,
   isSafeScannerIdentifier,
@@ -20,6 +21,7 @@ import {
   MAX_SCANNER_STAGES_PER_SCAN,
   ScanLifecycleStatusValue,
   Severity,
+  type FindingConfidence,
   type NormalizedFindingPersistenceInput,
   type PublicScanRecord,
   type ScanFindingSummary,
@@ -38,7 +40,7 @@ import {
 import { ScanFindingOccurrenceModel } from '../models/scan-finding-occurrence.model.js';
 import { ScanModel, type ScanScannerStageAttributes } from '../models/scan.model.js';
 import { VulnerabilityFindingModel } from '../models/vulnerability-finding.model.js';
-import { isValidObjectId } from '../utils/normalization.js';
+import { isValidObjectId, normalizeBranchKey } from '../utils/normalization.js';
 import { toPublicScanRecord } from './scan-lifecycle.js';
 import { constantTimeTokenMatch, ScanLifecycleError } from './scan-shared.js';
 
@@ -78,6 +80,114 @@ interface NormalizedValidatedFinding {
   references: string[];
   location: FindingLocationAttributes;
   evidence: FindingEvidenceAttributes;
+}
+
+const SEVERITY_RANK: Record<Severity, number> = {
+  [Severity.CRITICAL]: 5,
+  [Severity.HIGH]: 4,
+  [Severity.MEDIUM]: 3,
+  [Severity.LOW]: 2,
+  [Severity.INFO]: 1,
+};
+
+const CONFIDENCE_RANK: Record<FindingConfidence, number> = {
+  [FindingConfidenceValue.HIGH]: 3,
+  [FindingConfidenceValue.MEDIUM]: 2,
+  [FindingConfidenceValue.LOW]: 1,
+};
+
+function compareStringsLexical(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function mergeSortedBoundedStrings(
+  first: readonly string[],
+  second: readonly string[],
+  maxLength: number
+): string[] {
+  return Array.from(new Set([...first, ...second]))
+    .sort(compareStringsLexical)
+    .slice(0, maxLength);
+}
+
+function getLocationSpecificityScore(location: FindingLocationAttributes): number {
+  return (
+    (location.startLine !== null ? 1 : 0) +
+    (location.endLine !== null ? 1 : 0) +
+    (location.startColumn !== null ? 1 : 0) +
+    (location.endColumn !== null ? 1 : 0)
+  );
+}
+
+function getEvidenceCompletenessScore(evidence: FindingEvidenceAttributes): number {
+  return (evidence.redactedExcerpt !== null ? 2 : 0) + (evidence.digestSha256 !== null ? 1 : 0);
+}
+
+/**
+ * Total-order comparator for duplicate normalized findings sharing a fingerprint.
+ * Returns `< 0` when `a` should be preferred over `b`:
+ * 1. Highest severity (`CRITICAL > HIGH > MEDIUM > LOW > INFO`)
+ * 2. Highest non-null confidence (`HIGH > MEDIUM > LOW > null`)
+ * 3. Highest location specificity (count of populated line/column coordinates)
+ * 4. Highest evidence completeness (redactedExcerpt + digestSha256)
+ * 5. Deterministic lexical tie-breakers
+ */
+function compareNormalizedFindings(
+  a: NormalizedValidatedFinding,
+  b: NormalizedValidatedFinding
+): number {
+  const severityDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
+  if (severityDiff !== 0) return severityDiff;
+
+  const confA = a.confidence !== null ? CONFIDENCE_RANK[a.confidence] : 0;
+  const confB = b.confidence !== null ? CONFIDENCE_RANK[b.confidence] : 0;
+  if (confB !== confA) return confB - confA;
+
+  const locDiff = getLocationSpecificityScore(b.location) - getLocationSpecificityScore(a.location);
+  if (locDiff !== 0) return locDiff;
+
+  const evDiff =
+    getEvidenceCompletenessScore(b.evidence) - getEvidenceCompletenessScore(a.evidence);
+  if (evDiff !== 0) return evDiff;
+
+  return (
+    compareStringsLexical(a.scanner.scannerName, b.scanner.scannerName) ||
+    compareStringsLexical(a.scanner.scannerVersion ?? '', b.scanner.scannerVersion ?? '') ||
+    compareStringsLexical(a.ruleId, b.ruleId) ||
+    compareStringsLexical(a.category, b.category) ||
+    compareStringsLexical(a.location.filePath, b.location.filePath) ||
+    (a.location.startLine ?? 0) - (b.location.startLine ?? 0) ||
+    (a.location.endLine ?? 0) - (b.location.endLine ?? 0) ||
+    (a.location.startColumn ?? 0) - (b.location.startColumn ?? 0) ||
+    (a.location.endColumn ?? 0) - (b.location.endColumn ?? 0) ||
+    compareStringsLexical(a.title, b.title) ||
+    compareStringsLexical(a.description, b.description) ||
+    compareStringsLexical(a.evidence.digestSha256 ?? '', b.evidence.digestSha256 ?? '') ||
+    compareStringsLexical(a.evidence.redactedExcerpt ?? '', b.evidence.redactedExcerpt ?? '')
+  );
+}
+
+/**
+ * Deterministically merges two validated findings with the same fingerprint.
+ * Keeps primary attributes (scanner, ruleId, severity, confidence, title, description,
+ * location, and evidence) coupled from the winning record while unioning and sorting
+ * compatible metadata arrays (`cweIds`, `cveIds`, `references`).
+ */
+function mergeDuplicateFindings(
+  existing: NormalizedValidatedFinding,
+  incoming: NormalizedValidatedFinding
+): NormalizedValidatedFinding {
+  const winner = compareNormalizedFindings(incoming, existing) < 0 ? incoming : existing;
+  return {
+    ...winner,
+    cweIds: mergeSortedBoundedStrings(existing.cweIds, incoming.cweIds, MAX_FINDING_CWE_IDS),
+    cveIds: mergeSortedBoundedStrings(existing.cveIds, incoming.cveIds, MAX_FINDING_CVE_IDS),
+    references: mergeSortedBoundedStrings(
+      existing.references,
+      incoming.references,
+      MAX_FINDING_REFERENCES
+    ),
+  };
 }
 
 function isValidHttpsUrl(value: unknown): value is string {
@@ -301,9 +411,9 @@ function validateAndNormalizeFinding(
     confidence,
     title,
     description,
-    cweIds: Array.from(new Set(rawCweIds)),
-    cveIds: Array.from(new Set(rawCveIds)),
-    references: Array.from(new Set(rawReferences)),
+    cweIds: Array.from(new Set(rawCweIds)).sort(compareStringsLexical),
+    cveIds: Array.from(new Set(rawCveIds)).sort(compareStringsLexical),
+    references: Array.from(new Set(rawReferences)).sort(compareStringsLexical),
     location: {
       filePath,
       startLine,
@@ -429,11 +539,15 @@ export async function persistScanFindingsWithLease(
   const dedupedByFingerprint = new Map<string, NormalizedValidatedFinding>();
   for (let i = 0; i < input.findings.length; i += 1) {
     const validated = validateAndNormalizeFinding(input.findings[i]!, i);
-    if (!dedupedByFingerprint.has(validated.fingerprint)) {
-      dedupedByFingerprint.set(validated.fingerprint, validated);
-    }
+    const existing = dedupedByFingerprint.get(validated.fingerprint);
+    dedupedByFingerprint.set(
+      validated.fingerprint,
+      existing ? mergeDuplicateFindings(existing, validated) : validated
+    );
   }
-  const dedupedFindings = Array.from(dedupedByFingerprint.values());
+  const dedupedFindings = Array.from(dedupedByFingerprint.values()).sort((a, b) =>
+    compareStringsLexical(a.fingerprint, b.fingerprint)
+  );
   const now = input.now ?? new Date();
 
   const execute = async (session: ClientSession): Promise<PersistScanFindingsResult> => {
@@ -488,8 +602,23 @@ export async function persistScanFindingsWithLease(
       return { status: 'MISSING_RESOLVED_COMMIT', scan: publicScan };
     }
 
-    const branchKey = scanDoc.requestedRef;
+    let branchKey: string;
+    try {
+      branchKey = normalizeBranchKey(scanDoc.requestedRef);
+    } catch (error) {
+      throw new ScanLifecycleError(
+        error instanceof Error ? error.message : 'Invalid scan branch reference',
+        'INVALID_BRANCH_KEY'
+      );
+    }
     const resolvedCommitSha = scanDoc.resolvedCommitSha;
+    // Anchor branch-level snapshot ordering to when the repository snapshot was acquired,
+    // not worker persistence wall-clock time (which can invert under out-of-order completion).
+    const observationAt =
+      scanDoc.acquisition?.acquisitionCompletedAt ??
+      scanDoc.inProgressAt ??
+      scanDoc.startedAt ??
+      now;
     const fingerprints = dedupedFindings.map((item) => item.fingerprint);
 
     // Belt-and-suspenders cleanup of any occurrences belonging to abandoned attempts for this scan.
@@ -503,9 +632,54 @@ export async function persistScanFindingsWithLease(
       { session }
     );
 
+    let findingsToPersist = dedupedFindings;
     if (dedupedFindings.length > 0) {
+      // Preserve cross-call immutability & branch-finding consistency within the same scan attempt:
+      // if an immutable ScanFindingOccurrence already exists for (scanId, attemptCount, fingerprint),
+      // it is authoritative for this scan; skip re-writing VulnerabilityFinding so project-level
+      // findings never disagree with the immutable occurrence record.
+      const existingAttemptOccurrences = await ScanFindingOccurrenceModel.find({
+        organizationId: scanDoc.organizationId,
+        scanId: scanDoc._id,
+        attemptCount: scanDoc.attemptCount,
+        fingerprint: { $in: fingerprints },
+      })
+        .select('fingerprint')
+        .session(session)
+        .lean<{ fingerprint: string }[]>();
+
+      if (existingAttemptOccurrences.length > 0) {
+        const existingFingerprintSet = new Set(
+          existingAttemptOccurrences.map((row) => row.fingerprint)
+        );
+        findingsToPersist = dedupedFindings.filter(
+          (finding) => !existingFingerprintSet.has(finding.fingerprint)
+        );
+      }
+    }
+
+    if (findingsToPersist.length > 0) {
+      const targetFingerprints = findingsToPersist.map((item) => item.fingerprint);
+      const isInsertExpr = { $eq: [{ $type: '$firstSeenAt' }, 'missing'] };
+      const existingSnapshotExpr = { $ifNull: ['$latestSnapshotAt', '$lastSeenAt'] };
+      const isNewerOrEqualSnapshotExpr = {
+        $or: [isInsertExpr, { $gte: [observationAt, existingSnapshotExpr] }],
+      };
+      const shouldReopenResolvedExpr = {
+        $and: [
+          { $eq: ['$status', FindingStatusValue.RESOLVED] },
+          isNewerOrEqualSnapshotExpr,
+          {
+            $or: [
+              { $eq: [{ $ifNull: ['$resolvedAt', null] }, null] },
+              { $gt: [observationAt, '$resolvedAt'] },
+            ],
+          },
+        ],
+      };
+
       await VulnerabilityFindingModel.bulkWrite(
-        dedupedFindings.map((finding) => ({
+        findingsToPersist.map((finding) => ({
           updateOne: {
             filter: {
               organizationId: scanDoc.organizationId,
@@ -513,62 +687,156 @@ export async function persistScanFindingsWithLease(
               branchKey,
               fingerprint: finding.fingerprint,
             },
-            update: {
-              $setOnInsert: {
-                organizationId: scanDoc.organizationId,
-                projectId: scanDoc.projectId,
-                branchKey,
-                fingerprint: finding.fingerprint,
-                firstDetectedScanId: scanDoc._id,
-                firstSeenAt: now,
-                status: FindingStatusValue.OPEN,
-                resolvedAt: null,
+            update: [
+              {
+                $set: {
+                  organizationId: scanDoc.organizationId,
+                  projectId: scanDoc.projectId,
+                  branchKey: { $literal: branchKey },
+                  fingerprint: finding.fingerprint,
+                  firstDetectedScanId: { $ifNull: ['$firstDetectedScanId', scanDoc._id] },
+                  firstSeenAt: { $ifNull: ['$firstSeenAt', now] },
+                  lastSeenAt: { $max: ['$lastSeenAt', now] },
+                  latestScanId: {
+                    $cond: {
+                      if: isNewerOrEqualSnapshotExpr,
+                      then: scanDoc._id,
+                      else: '$latestScanId',
+                    },
+                  },
+                  latestSnapshotAt: {
+                    $cond: {
+                      if: isNewerOrEqualSnapshotExpr,
+                      then: observationAt,
+                      else: existingSnapshotExpr,
+                    },
+                  },
+                  scanner: {
+                    $cond: {
+                      if: isNewerOrEqualSnapshotExpr,
+                      then: { $literal: finding.scanner },
+                      else: '$scanner',
+                    },
+                  },
+                  ruleId: {
+                    $cond: {
+                      if: isNewerOrEqualSnapshotExpr,
+                      then: { $literal: finding.ruleId },
+                      else: '$ruleId',
+                    },
+                  },
+                  category: {
+                    $cond: {
+                      if: isNewerOrEqualSnapshotExpr,
+                      then: finding.category,
+                      else: '$category',
+                    },
+                  },
+                  severity: {
+                    $cond: {
+                      if: isNewerOrEqualSnapshotExpr,
+                      then: finding.severity,
+                      else: '$severity',
+                    },
+                  },
+                  confidence: {
+                    $cond: {
+                      if: isNewerOrEqualSnapshotExpr,
+                      then: finding.confidence,
+                      else: '$confidence',
+                    },
+                  },
+                  title: {
+                    $cond: {
+                      if: isNewerOrEqualSnapshotExpr,
+                      then: { $literal: finding.title },
+                      else: '$title',
+                    },
+                  },
+                  description: {
+                    $cond: {
+                      if: isNewerOrEqualSnapshotExpr,
+                      then: { $literal: finding.description },
+                      else: '$description',
+                    },
+                  },
+                  cweIds: {
+                    $cond: {
+                      if: isNewerOrEqualSnapshotExpr,
+                      then: { $literal: finding.cweIds },
+                      else: '$cweIds',
+                    },
+                  },
+                  cveIds: {
+                    $cond: {
+                      if: isNewerOrEqualSnapshotExpr,
+                      then: { $literal: finding.cveIds },
+                      else: '$cveIds',
+                    },
+                  },
+                  references: {
+                    $cond: {
+                      if: isNewerOrEqualSnapshotExpr,
+                      then: { $literal: finding.references },
+                      else: '$references',
+                    },
+                  },
+                  location: {
+                    $cond: {
+                      if: isNewerOrEqualSnapshotExpr,
+                      then: { $literal: finding.location },
+                      else: '$location',
+                    },
+                  },
+                  evidence: {
+                    $cond: {
+                      if: isNewerOrEqualSnapshotExpr,
+                      then: { $literal: finding.evidence },
+                      else: '$evidence',
+                    },
+                  },
+                  status: {
+                    $cond: {
+                      if: isInsertExpr,
+                      then: FindingStatusValue.OPEN,
+                      else: {
+                        $cond: {
+                          if: shouldReopenResolvedExpr,
+                          then: FindingStatusValue.OPEN,
+                          else: '$status',
+                        },
+                      },
+                    },
+                  },
+                  resolvedAt: {
+                    $cond: {
+                      if: isInsertExpr,
+                      then: null,
+                      else: {
+                        $cond: {
+                          if: shouldReopenResolvedExpr,
+                          then: null,
+                          else: '$resolvedAt',
+                        },
+                      },
+                    },
+                  },
+                  createdAt: { $ifNull: ['$createdAt', now] },
+                  updatedAt: now,
+                },
               },
-              $set: {
-                scanner: finding.scanner,
-                ruleId: finding.ruleId,
-                category: finding.category,
-                severity: finding.severity,
-                confidence: finding.confidence,
-                title: finding.title,
-                description: finding.description,
-                cweIds: finding.cweIds,
-                cveIds: finding.cveIds,
-                references: finding.references,
-                location: finding.location,
-                evidence: finding.evidence,
-                latestScanId: scanDoc._id,
-                lastSeenAt: now,
-              },
-            },
+            ],
             upsert: true,
           },
         })),
         { ordered: false, session }
       );
 
-      await VulnerabilityFindingModel.updateMany(
-        {
-          organizationId: scanDoc.organizationId,
-          projectId: scanDoc.projectId,
-          branchKey,
-          fingerprint: { $in: fingerprints },
-          status: FindingStatusValue.RESOLVED,
-        },
-        {
-          $set: {
-            status: FindingStatusValue.OPEN,
-            resolvedAt: null,
-          },
-        },
-        { session }
-      );
-
       const persistedFindings = await VulnerabilityFindingModel.find({
         organizationId: scanDoc.organizationId,
         projectId: scanDoc.projectId,
         branchKey,
-        fingerprint: { $in: fingerprints },
+        fingerprint: { $in: targetFingerprints },
       })
         .select('_id fingerprint')
         .session(session)
@@ -580,7 +848,7 @@ export async function persistScanFindingsWithLease(
       }
 
       await ScanFindingOccurrenceModel.bulkWrite(
-        dedupedFindings.map((finding) => ({
+        findingsToPersist.map((finding) => ({
           updateOne: {
             filter: {
               organizationId: scanDoc.organizationId,
@@ -697,7 +965,7 @@ export async function persistScanFindingsWithLease(
     return {
       status: 'PERSISTED',
       scan: toPublicScanRecord(fencedUpdated),
-      persistedCount: dedupedFindings.length,
+      persistedCount: findingsToPersist.length,
       findingSummary,
     };
   };

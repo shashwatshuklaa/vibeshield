@@ -4,6 +4,7 @@ import {
   FindingCategoryValue,
   FindingConfidenceValue,
   FindingStatusValue,
+  MAX_FINDINGS_PER_SCAN,
   ScanFailureCodeValue,
   ScanLifecycleStatusValue,
   ScannerStageStatusValue,
@@ -112,8 +113,14 @@ describe.skipIf(!REPLICA_URI)(
 
     async function createInProgressScan(
       t0: Date,
-      options: { branch?: string; maxAttempts?: number; idempotencyKey?: string } = {}
+      options: {
+        branch?: string;
+        maxAttempts?: number;
+        idempotencyKey?: string;
+        leaseDurationMs?: number;
+      } = {}
     ) {
+      const leaseDurationMs = options.leaseDurationMs ?? 60_000;
       const scan = await createQueuedScan({
         organizationId: orgA,
         projectId: projectA1,
@@ -132,7 +139,7 @@ describe.skipIf(!REPLICA_URI)(
         organizationId: orgA,
         projectId: projectA1,
         workerId: 'security-worker-1',
-        leaseDurationMs: 60_000,
+        leaseDurationMs,
         now: t0,
       });
       if (claimed.status !== 'CLAIMED') {
@@ -1707,6 +1714,569 @@ describe.skipIf(!REPLICA_URI)(
       expect(attempt2Occs.map((occ) => occ.fingerprint).sort()).toEqual([
         '2'.repeat(64),
         '3'.repeat(64),
+      ]);
+    });
+
+    it('enforces BRANCH-CONSIST-001: out-of-order older scan cannot overwrite newer snapshot, regress lastSeenAt, or reopen post-observation resolved findings', async () => {
+      const tOlder = new Date('2026-04-10T10:00:00.000Z');
+      const tNewer = new Date('2026-04-10T10:01:00.000Z');
+      const tNewerPersist = new Date('2026-04-10T10:02:00.000Z');
+      const tResolved = new Date('2026-04-10T10:02:30.000Z');
+      const tOlderPersist = new Date('2026-04-10T10:03:00.000Z');
+      const tFutureScan = new Date('2026-04-10T10:05:00.000Z');
+      const fp = '7'.repeat(64);
+      const fpDismissed = '8'.repeat(64);
+      const fpFalsePositive = '9'.repeat(64);
+
+      const { scan: olderScan, leaseToken: olderToken } = await createInProgressScan(tOlder, {
+        leaseDurationMs: 600_000,
+      });
+      const { scan: newerScan, leaseToken: newerToken } = await createInProgressScan(tNewer, {
+        leaseDurationMs: 600_000,
+      });
+
+      // Newer scan persists first
+      const newerRes = await persistScanFindingsWithLease({
+        scanId: newerScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: newerToken,
+        expectedAttemptCount: 1,
+        findings: [
+          makeFindingInput({
+            fingerprint: fp,
+            severity: Severity.CRITICAL,
+            title: 'Newer commit SQLi',
+            location: { filePath: 'src/new.ts', startLine: 42, endLine: 45 },
+            evidence: { redactedExcerpt: 'newer-excerpt', digestSha256: 'b'.repeat(64) },
+          }),
+          makeFindingInput({ fingerprint: fpDismissed, severity: Severity.MEDIUM }),
+          makeFindingInput({ fingerprint: fpFalsePositive, severity: Severity.LOW }),
+        ] as never,
+        now: tNewerPersist,
+      });
+      expect(newerRes.status).toBe('PERSISTED');
+
+      // Mark fp RESOLVED at tResolved (after tOlder and tNewer), and triage the others
+      await VulnerabilityFindingModel.updateOne(
+        { organizationId: orgA, projectId: projectA1, branchKey: 'main', fingerprint: fp },
+        { $set: { status: FindingStatusValue.RESOLVED, resolvedAt: tResolved } }
+      );
+      await VulnerabilityFindingModel.updateOne(
+        {
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: fpDismissed,
+        },
+        { $set: { status: FindingStatusValue.DISMISSED, resolvedAt: null } }
+      );
+      await VulnerabilityFindingModel.updateOne(
+        {
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: fpFalsePositive,
+        },
+        { $set: { status: FindingStatusValue.FALSE_POSITIVE, resolvedAt: null } }
+      );
+
+      // Older scan persists AFTER newer scan (and after resolution)
+      const olderRes = await persistScanFindingsWithLease({
+        scanId: olderScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: olderToken,
+        expectedAttemptCount: 1,
+        findings: [
+          makeFindingInput({
+            fingerprint: fp,
+            severity: Severity.LOW,
+            title: 'Older commit SQLi',
+            location: { filePath: 'src/old.ts', startLine: 10, endLine: 10 },
+            evidence: { redactedExcerpt: 'older-excerpt', digestSha256: 'c'.repeat(64) },
+          }),
+          makeFindingInput({ fingerprint: fpDismissed, severity: Severity.HIGH }),
+          makeFindingInput({ fingerprint: fpFalsePositive, severity: Severity.HIGH }),
+        ] as never,
+        now: tOlderPersist,
+      });
+      expect(olderRes.status).toBe('PERSISTED');
+
+      const vf = await VulnerabilityFindingModel.findOne({
+        organizationId: orgA,
+        projectId: projectA1,
+        branchKey: 'main',
+        fingerprint: fp,
+      }).lean();
+      expect(vf?.latestScanId?.toString()).toBe(newerScan.id);
+      expect(vf?.latestSnapshotAt?.toISOString()).toBe(tNewer.toISOString());
+      expect(vf?.severity).toBe(Severity.CRITICAL);
+      expect(vf?.title).toBe('Newer commit SQLi');
+      expect(vf?.location.filePath).toBe('src/new.ts');
+      expect(vf?.location.startLine).toBe(42);
+      expect(vf?.evidence?.redactedExcerpt).toBe('newer-excerpt');
+      expect(vf?.lastSeenAt.toISOString()).toBe(tOlderPersist.toISOString());
+      expect(vf?.status).toBe(FindingStatusValue.RESOLVED);
+      expect(vf?.resolvedAt?.toISOString()).toBe(tResolved.toISOString());
+
+      // Even if an older scan passes a smaller `now`, lastSeenAt never regresses
+      const { scan: evenOlderScan, leaseToken: evenOlderToken } = await createInProgressScan(
+        new Date('2026-04-10T09:59:00.000Z')
+      );
+      await persistScanFindingsWithLease({
+        scanId: evenOlderScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: evenOlderToken,
+        findings: [makeFindingInput({ fingerprint: fp, severity: Severity.INFO })] as never,
+        now: new Date('2026-04-10T09:59:30.000Z'),
+      });
+      const vfAfterPastNow = await VulnerabilityFindingModel.findOne({
+        organizationId: orgA,
+        projectId: projectA1,
+        branchKey: 'main',
+        fingerprint: fp,
+      }).lean();
+      expect(vfAfterPastNow?.lastSeenAt.toISOString()).toBe(tOlderPersist.toISOString());
+
+      // DISMISSED and FALSE_POSITIVE remain preserved
+      const vfDismissed = await VulnerabilityFindingModel.findOne({
+        organizationId: orgA,
+        projectId: projectA1,
+        branchKey: 'main',
+        fingerprint: fpDismissed,
+      }).lean();
+      const vfFalsePos = await VulnerabilityFindingModel.findOne({
+        organizationId: orgA,
+        projectId: projectA1,
+        branchKey: 'main',
+        fingerprint: fpFalsePositive,
+      }).lean();
+      expect(vfDismissed?.status).toBe(FindingStatusValue.DISMISSED);
+      expect(vfFalsePos?.status).toBe(FindingStatusValue.FALSE_POSITIVE);
+
+      // A genuinely newer scan observed AFTER tResolved reopens RESOLVED -> OPEN,
+      // while still preserving DISMISSED and FALSE_POSITIVE
+      const { scan: futureScan, leaseToken: futureToken } = await createInProgressScan(tFutureScan);
+      await persistScanFindingsWithLease({
+        scanId: futureScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: futureToken,
+        findings: [
+          makeFindingInput({ fingerprint: fp, severity: Severity.HIGH }),
+          makeFindingInput({ fingerprint: fpDismissed, severity: Severity.CRITICAL }),
+          makeFindingInput({ fingerprint: fpFalsePositive, severity: Severity.CRITICAL }),
+        ] as never,
+        now: new Date(tFutureScan.getTime() + 1_000),
+      });
+
+      const vfReopened = await VulnerabilityFindingModel.findOne({
+        organizationId: orgA,
+        projectId: projectA1,
+        branchKey: 'main',
+        fingerprint: fp,
+      }).lean();
+      expect(vfReopened?.status).toBe(FindingStatusValue.OPEN);
+      expect(vfReopened?.resolvedAt).toBeNull();
+      expect(vfReopened?.latestScanId?.toString()).toBe(futureScan.id);
+
+      const vfDismissedAfterFuture = await VulnerabilityFindingModel.findOne({
+        organizationId: orgA,
+        projectId: projectA1,
+        branchKey: 'main',
+        fingerprint: fpDismissed,
+      }).lean();
+      const vfFalsePosAfterFuture = await VulnerabilityFindingModel.findOne({
+        organizationId: orgA,
+        projectId: projectA1,
+        branchKey: 'main',
+        fingerprint: fpFalsePositive,
+      }).lean();
+      expect(vfDismissedAfterFuture?.status).toBe(FindingStatusValue.DISMISSED);
+      expect(vfFalsePosAfterFuture?.status).toBe(FindingStatusValue.FALSE_POSITIVE);
+    });
+
+    it('enforces BRANCH-CONSIST-001 under concurrent Promise.all persistence on the same branch', async () => {
+      const tOlder = new Date('2026-04-10T11:00:00.000Z');
+      const tNewer = new Date('2026-04-10T11:05:00.000Z');
+      const fp = 'a'.repeat(64);
+
+      const { scan: olderScan, leaseToken: olderToken } = await createInProgressScan(tOlder, {
+        leaseDurationMs: 600_000,
+      });
+      const { scan: newerScan, leaseToken: newerToken } = await createInProgressScan(tNewer, {
+        leaseDurationMs: 600_000,
+      });
+
+      const [resA, resB] = await Promise.all([
+        persistScanFindingsWithLease({
+          scanId: olderScan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: olderToken,
+          findings: [
+            makeFindingInput({
+              fingerprint: fp,
+              severity: Severity.LOW,
+              location: { filePath: 'src/concurrent-old.ts', startLine: 5, endLine: 5 },
+            }),
+          ] as never,
+          now: new Date(tNewer.getTime() + 5_000),
+        }),
+        persistScanFindingsWithLease({
+          scanId: newerScan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: newerToken,
+          findings: [
+            makeFindingInput({
+              fingerprint: fp,
+              severity: Severity.CRITICAL,
+              location: { filePath: 'src/concurrent-new.ts', startLine: 99, endLine: 100 },
+            }),
+          ] as never,
+          now: new Date(tNewer.getTime() + 1_000),
+        }),
+      ]);
+
+      expect(resA.status).toBe('PERSISTED');
+      expect(resB.status).toBe('PERSISTED');
+
+      const vf = await VulnerabilityFindingModel.findOne({
+        organizationId: orgA,
+        projectId: projectA1,
+        branchKey: 'main',
+        fingerprint: fp,
+      }).lean();
+      expect(vf?.latestScanId?.toString()).toBe(newerScan.id);
+      expect(vf?.severity).toBe(Severity.CRITICAL);
+      expect(vf?.location.filePath).toBe('src/concurrent-new.ts');
+      expect(vf?.lastSeenAt.toISOString()).toBe(new Date(tNewer.getTime() + 5_000).toISOString());
+    });
+
+    it('enforces BRANCH-CONSIST-002: deterministic duplicate fingerprint merging invariant to input order and incremental calls', async () => {
+      const t0 = new Date('2026-04-10T12:00:00.000Z');
+      const fp1 = 'b'.repeat(64);
+      const fp2 = 'c'.repeat(64);
+      const fp3 = 'd'.repeat(64);
+
+      const lowEntry = makeFindingInput({
+        fingerprint: fp1,
+        scannerName: 'semgrep',
+        ruleId: 'rule-low',
+        severity: Severity.LOW,
+        confidence: FindingConfidenceValue.HIGH,
+        title: 'Low variant',
+        cweIds: ['CWE-200'],
+        cveIds: ['CVE-2024-0002'],
+        references: ['https://example.com/b'],
+        location: { filePath: 'src/low.ts', startLine: 1, endLine: 1 },
+        evidence: { redactedExcerpt: 'low-excerpt', digestSha256: '1'.repeat(64) },
+      });
+
+      const criticalEntry = makeFindingInput({
+        fingerprint: fp1,
+        scannerName: 'trivy',
+        ruleId: 'rule-crit',
+        severity: Severity.CRITICAL,
+        confidence: FindingConfidenceValue.LOW,
+        title: 'Critical variant',
+        cweIds: ['CWE-89'],
+        cveIds: ['CVE-2024-0001'],
+        references: ['https://example.com/a'],
+        location: { filePath: 'src/crit.ts', startLine: 50, endLine: null },
+        evidence: { redactedExcerpt: 'crit-excerpt', digestSha256: '2'.repeat(64) },
+      });
+
+      // Equal severity & confidence tie-breaking: location specificity wins
+      const sparseTie = makeFindingInput({
+        fingerprint: fp2,
+        severity: Severity.MEDIUM,
+        confidence: FindingConfidenceValue.MEDIUM,
+        location: { filePath: 'src/tie-a.ts', startLine: null, endLine: null },
+        evidence: { redactedExcerpt: 'sparse-excerpt', digestSha256: '3'.repeat(64) },
+      });
+      const specificTie = makeFindingInput({
+        fingerprint: fp2,
+        severity: Severity.MEDIUM,
+        confidence: FindingConfidenceValue.MEDIUM,
+        location: {
+          filePath: 'src/tie-b.ts',
+          startLine: 10,
+          endLine: 12,
+          startColumn: 2,
+          endColumn: 20,
+        },
+        evidence: { redactedExcerpt: 'specific-excerpt', digestSha256: '4'.repeat(64) },
+      });
+
+      // Run 1: [lowEntry, criticalEntry, sparseTie, specificTie]
+      const { scan: scan1, leaseToken: token1 } = await createInProgressScan(t0);
+      const res1 = await persistScanFindingsWithLease({
+        scanId: scan1.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: token1,
+        findings: [lowEntry, criticalEntry, sparseTie, specificTie] as never,
+        now: t0,
+      });
+      expect(res1.status).toBe('PERSISTED');
+
+      // Run 2 on separate branch with reversed order: [specificTie, sparseTie, criticalEntry, lowEntry]
+      const { scan: scan2, leaseToken: token2 } = await createInProgressScan(t0, {
+        branch: 'feature/reversed',
+      });
+      const res2 = await persistScanFindingsWithLease({
+        scanId: scan2.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: token2,
+        findings: [specificTie, sparseTie, criticalEntry, lowEntry] as never,
+        now: t0,
+      });
+      expect(res2.status).toBe('PERSISTED');
+
+      if (res1.status === 'PERSISTED' && res2.status === 'PERSISTED') {
+        expect(res1.findingSummary).toEqual({
+          totalFindings: 2,
+          criticalCount: 1,
+          highCount: 0,
+          mediumCount: 1,
+          lowCount: 0,
+          infoCount: 0,
+        });
+        expect(res2.findingSummary).toEqual(res1.findingSummary);
+      }
+
+      const [vf1, vf2] = await Promise.all([
+        VulnerabilityFindingModel.findOne({
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: fp1,
+        }).lean(),
+        VulnerabilityFindingModel.findOne({
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'feature/reversed',
+          fingerprint: fp1,
+        }).lean(),
+      ]);
+
+      expect(vf1?.severity).toBe(Severity.CRITICAL);
+      expect(vf1?.location.filePath).toBe('src/crit.ts');
+      expect(vf1?.evidence?.redactedExcerpt).toBe('crit-excerpt');
+      expect(vf1?.cweIds).toEqual(['CWE-200', 'CWE-89']);
+      expect(vf1?.cveIds).toEqual(['CVE-2024-0001', 'CVE-2024-0002']);
+      expect(vf1?.references).toEqual(['https://example.com/a', 'https://example.com/b']);
+
+      expect(vf2?.severity).toBe(vf1?.severity);
+      expect(vf2?.location).toEqual(vf1?.location);
+      expect(vf2?.evidence).toEqual(vf1?.evidence);
+      expect(vf2?.cweIds).toEqual(vf1?.cweIds);
+      expect(vf2?.cveIds).toEqual(vf1?.cveIds);
+      expect(vf2?.references).toEqual(vf1?.references);
+
+      const vfTie1 = await VulnerabilityFindingModel.findOne({
+        organizationId: orgA,
+        projectId: projectA1,
+        branchKey: 'main',
+        fingerprint: fp2,
+      }).lean();
+      expect(vfTie1?.location.filePath).toBe('src/tie-b.ts');
+      expect(vfTie1?.evidence?.redactedExcerpt).toBe('specific-excerpt');
+
+      // Incremental call on scan1 with colliding fp1 (different severity/location) and new fp3:
+      // fp1 must NOT diverge between ScanFindingOccurrence and VulnerabilityFinding, while fp3 is added.
+      const incrementalRes = await persistScanFindingsWithLease({
+        scanId: scan1.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: token1,
+        findings: [
+          makeFindingInput({
+            fingerprint: fp1,
+            severity: Severity.INFO,
+            location: { filePath: 'src/should-not-overwrite.ts', startLine: 1, endLine: 1 },
+          }),
+          makeFindingInput({ fingerprint: fp3, severity: Severity.HIGH }),
+        ] as never,
+        now: new Date(t0.getTime() + 1_000),
+      });
+      expect(incrementalRes.status).toBe('PERSISTED');
+      if (incrementalRes.status === 'PERSISTED') {
+        expect(incrementalRes.persistedCount).toBe(1);
+        expect(incrementalRes.findingSummary).toEqual({
+          totalFindings: 3,
+          criticalCount: 1,
+          highCount: 1,
+          mediumCount: 1,
+          lowCount: 0,
+          infoCount: 0,
+        });
+      }
+
+      const vf1AfterInc = await VulnerabilityFindingModel.findOne({
+        organizationId: orgA,
+        projectId: projectA1,
+        branchKey: 'main',
+        fingerprint: fp1,
+      }).lean();
+      const occ1AfterInc = await ScanFindingOccurrenceModel.findOne({
+        organizationId: orgA,
+        scanId: scan1.id,
+        fingerprint: fp1,
+      }).lean();
+      expect(vf1AfterInc?.severity).toBe(Severity.CRITICAL);
+      expect(vf1AfterInc?.location.filePath).toBe('src/crit.ts');
+      expect(occ1AfterInc?.severity).toBe(Severity.CRITICAL);
+      expect(occ1AfterInc?.location.filePath).toBe('src/crit.ts');
+    });
+
+    it('enforces MAX_FINDINGS_PER_SCAN (5,000) across incremental persistence calls', async () => {
+      const t0 = new Date('2026-04-10T12:30:00.000Z');
+      const { scan, leaseToken } = await createInProgressScan(t0);
+
+      // Seed 5,000 existing occurrences for this scan attempt directly
+      const docs = Array.from({ length: MAX_FINDINGS_PER_SCAN }, (_, i) => ({
+        organizationId: new mongoose.Types.ObjectId(orgA),
+        projectId: new mongoose.Types.ObjectId(projectA1),
+        scanId: new mongoose.Types.ObjectId(scan.id),
+        findingId: new mongoose.Types.ObjectId(),
+        attemptCount: 1,
+        commitSha: 'a'.repeat(40),
+        fingerprint: i.toString(16).padStart(64, '0'),
+        scanner: { scannerName: 'semgrep', scannerVersion: null },
+        ruleId: 'bulk-rule',
+        category: FindingCategoryValue.SAST,
+        severity: Severity.LOW,
+        confidence: null,
+        title: `Bulk finding ${i}`,
+        location: { filePath: 'src/bulk.ts', startLine: 1, endLine: 1 },
+        evidence: { redactedExcerpt: null, digestSha256: null },
+        cweIds: [],
+        cveIds: [],
+        detectedAt: t0,
+      }));
+      await ScanFindingOccurrenceModel.insertMany(docs);
+
+      await expect(
+        persistScanFindingsWithLease({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken,
+          findings: [makeFindingInput({ fingerprint: 'f'.repeat(64) })] as never,
+          now: t0,
+        })
+      ).rejects.toThrow(/exceed maximum of 5000/i);
+    });
+
+    it('enforces BRANCH-CONSIST-003: normalizes refs/heads/* consistently while isolating tags, pull refs, case, and distinct branches', async () => {
+      const t0 = new Date('2026-04-10T13:00:00.000Z');
+      const fp = 'e'.repeat(64);
+
+      const { scan: mainScan, leaseToken: mainToken } = await createInProgressScan(t0, {
+        branch: 'main',
+      });
+      await persistScanFindingsWithLease({
+        scanId: mainScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: mainToken,
+        findings: [makeFindingInput({ fingerprint: fp, severity: Severity.MEDIUM })] as never,
+        now: t0,
+      });
+
+      // Dismiss on 'main'
+      await VulnerabilityFindingModel.updateOne(
+        { organizationId: orgA, projectId: projectA1, branchKey: 'main', fingerprint: fp },
+        { $set: { status: FindingStatusValue.DISMISSED } }
+      );
+
+      // Scan with 'refs/heads/main' maps to the SAME VulnerabilityFinding ('main') and preserves DISMISSED
+      const t1 = new Date(t0.getTime() + 1_000);
+      const { scan: refsMainScan, leaseToken: refsMainToken } = await createInProgressScan(t1, {
+        branch: 'refs/heads/main',
+      });
+      await persistScanFindingsWithLease({
+        scanId: refsMainScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: refsMainToken,
+        findings: [makeFindingInput({ fingerprint: fp, severity: Severity.HIGH })] as never,
+        now: t1,
+      });
+
+      const mainFindings = await VulnerabilityFindingModel.find({
+        organizationId: orgA,
+        projectId: projectA1,
+        fingerprint: fp,
+      }).lean();
+      expect(mainFindings).toHaveLength(1);
+      expect(mainFindings[0]?.branchKey).toBe('main');
+      expect(mainFindings[0]?.status).toBe(FindingStatusValue.DISMISSED);
+      expect(mainFindings[0]?.severity).toBe(Severity.HIGH);
+
+      // feature/example and refs/heads/feature/example share one branchKey
+      const { scan: featScan, leaseToken: featToken } = await createInProgressScan(t0, {
+        branch: 'feature/example',
+      });
+      await persistScanFindingsWithLease({
+        scanId: featScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: featToken,
+        findings: [makeFindingInput({ fingerprint: fp })] as never,
+        now: t0,
+      });
+      const { scan: refsFeatScan, leaseToken: refsFeatToken } = await createInProgressScan(t1, {
+        branch: 'refs/heads/feature/example',
+      });
+      await persistScanFindingsWithLease({
+        scanId: refsFeatScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: refsFeatToken,
+        findings: [makeFindingInput({ fingerprint: fp })] as never,
+        now: t1,
+      });
+
+      // Distinct refs: refs/tags/v1.0, refs/pull/123/head, Main (case-sensitive)
+      for (const distinctRef of ['refs/tags/v1.0', 'refs/pull/123/head', 'Main']) {
+        const { scan: s, leaseToken: tok } = await createInProgressScan(t0, {
+          branch: distinctRef,
+        });
+        await persistScanFindingsWithLease({
+          scanId: s.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken: tok,
+          findings: [makeFindingInput({ fingerprint: fp })] as never,
+          now: t0,
+        });
+      }
+
+      const allBranchKeys = (
+        await VulnerabilityFindingModel.find({
+          organizationId: orgA,
+          projectId: projectA1,
+          fingerprint: fp,
+        })
+          .select('branchKey')
+          .lean<{ branchKey: string }[]>()
+      )
+        .map((r) => r.branchKey)
+        .sort();
+
+      expect(allBranchKeys).toEqual([
+        'Main',
+        'feature/example',
+        'main',
+        'refs/pull/123/head',
+        'refs/tags/v1.0',
       ]);
     });
   }

@@ -15,7 +15,9 @@ import {
 import {
   cancelScanWithLease,
   failScanWithLease,
+  isValidBranchKey,
   isValidScanLifecycleTransition,
+  normalizeBranchKey,
   persistScanFindingsWithLease,
   releaseScanLeaseForRetry,
   ScanDispatchOutboxModel,
@@ -627,5 +629,50 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
         now,
       })
     ).rejects.toThrow('Simulated deleteMany failure');
+  });
+
+  describe('normalizeBranchKey and branchKey schema normalization', () => {
+    it('normalizes refs/heads/ branches to canonical branch keys while preserving distinct ref types and case', () => {
+      expect(normalizeBranchKey('main')).toBe('main');
+      expect(normalizeBranchKey('refs/heads/main')).toBe('main');
+      expect(normalizeBranchKey('  refs/heads/main  ')).toBe('main');
+      expect(normalizeBranchKey('feature/example')).toBe('feature/example');
+      expect(normalizeBranchKey('refs/heads/feature/example')).toBe('feature/example');
+
+      // Case-sensitive preservation
+      expect(normalizeBranchKey('Main')).toBe('Main');
+      expect(normalizeBranchKey('REFS/HEADS/main')).toBe('REFS/HEADS/main');
+
+      // Tags, pull refs, and commit SHAs must remain distinct
+      expect(normalizeBranchKey('refs/tags/v1.0')).toBe('refs/tags/v1.0');
+      expect(normalizeBranchKey('refs/pull/123/head')).toBe('refs/pull/123/head');
+      const sha = 'a'.repeat(40);
+      expect(normalizeBranchKey(sha)).toBe(sha);
+    });
+
+    it('rejects empty, whitespace-only, missing, or unsafe branch references', () => {
+      expect(() => normalizeBranchKey('')).toThrow();
+      expect(() => normalizeBranchKey('   ')).toThrow();
+      expect(() => normalizeBranchKey('refs/heads/')).toThrow();
+      expect(() => normalizeBranchKey('refs/heads/   ')).toThrow();
+      expect(() => normalizeBranchKey('refs/heads/../evil')).toThrow();
+      expect(() => normalizeBranchKey('refs/heads/main branch')).toThrow();
+      expect(() => normalizeBranchKey(null as unknown as string)).toThrow();
+      expect(isValidBranchKey('')).toBe(false);
+      expect(isValidBranchKey('main')).toBe(true);
+    });
+
+    it('normalizes refs/heads/ on VulnerabilityFindingModel and rejects empty refs/heads/', () => {
+      const vf = new VulnerabilityFindingModel(
+        makeValidFindingDoc({ branchKey: 'refs/heads/main' })
+      );
+      expect(vf.branchKey).toBe('main');
+      expect(vf.validateSync()).toBeUndefined();
+
+      const badVf = new VulnerabilityFindingModel(
+        makeValidFindingDoc({ branchKey: 'refs/heads/' })
+      );
+      expect(badVf.validateSync()?.errors.branchKey).toBeDefined();
+    });
   });
 });

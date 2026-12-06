@@ -1,4 +1,9 @@
 import mongoose, { Types, type Model, type Schema } from 'mongoose';
+import { MAX_FINDING_BRANCH_KEY_LENGTH } from '@vibeshield/types';
+import { containsPlaintextSecretPattern, hasControlCharacter } from '../models/finding-shared.js';
+
+const REFS_HEADS_PREFIX = 'refs/heads/';
+const UNSAFE_BRANCH_KEY_REGEX = /[\s~^:?*[\\]|\.\.|^\/|\/$|\.lock$/;
 
 /**
  * Pragmatic email format pattern rejecting whitespace and requiring a domain with TLD.
@@ -43,6 +48,43 @@ export function normalizeSlug(value: unknown): unknown {
     return value;
   }
   return value.trim().toLowerCase();
+}
+
+/**
+ * Validates whether a canonical branch key is non-empty, bounded, and free of unsafe Git ref
+ * characters, control characters, or embedded plaintext secrets.
+ */
+export function isValidBranchKey(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length >= 1 &&
+    value.length <= MAX_FINDING_BRANCH_KEY_LENGTH &&
+    !hasControlCharacter(value) &&
+    !UNSAFE_BRANCH_KEY_REGEX.test(value) &&
+    !containsPlaintextSecretPattern(value)
+  );
+}
+
+/**
+ * Normalizes a Git reference into its canonical branch-level finding grouping key.
+ * Strips ONLY a single leading `refs/heads/` prefix (after outer whitespace trimming),
+ * preserving case sensitivity, `refs/tags/*`, `refs/pull/*`, and commit SHAs.
+ * Throws if the resulting branch key is empty or invalid.
+ */
+export function normalizeBranchKey(ref: string): string {
+  if (typeof ref !== 'string') {
+    throw new Error('Branch reference must be a non-empty string');
+  }
+  const trimmed = ref.trim();
+  const normalized = trimmed.startsWith(REFS_HEADS_PREFIX)
+    ? trimmed.slice(REFS_HEADS_PREFIX.length)
+    : trimmed;
+
+  if (!isValidBranchKey(normalized)) {
+    throw new Error('Branch reference is empty or contains unsafe characters');
+  }
+
+  return normalized;
 }
 
 /**
