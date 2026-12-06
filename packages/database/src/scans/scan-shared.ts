@@ -20,11 +20,8 @@ export class ScanLifecycleError extends Error {
   public readonly code: string;
 
   constructor(message: string, code = 'SCAN_LIFECYCLE_ERROR') {
-    super(
-      stripAnsiAndUnsafeControls(redactGitHubSecrets(redactMongoUri(message)), {
-        allowNewlinesAndTabs: false,
-      })
-    );
+    const singleLine = stripAnsiAndUnsafeControls(message, { allowNewlinesAndTabs: false });
+    super(redactGitHubSecrets(redactMongoUri(singleLine)));
     this.name = 'ScanLifecycleError';
     this.code = code;
   }

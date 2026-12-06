@@ -27,7 +27,7 @@ import {
 import { ScanModel, type ScanAttributes } from '../models/scan.model.js';
 import { ScanFindingOccurrenceModel } from '../models/scan-finding-occurrence.model.js';
 import { isValidObjectId } from '../utils/normalization.js';
-import { redactAndBoundText } from '../utils/redaction.js';
+import { redactAndBoundText, stripAnsiAndUnsafeControls } from '../utils/redaction.js';
 import {
   applyOptionalSession,
   constantTimeTokenMatch,
@@ -1072,7 +1072,12 @@ export async function failScanWithLease(
   assertValidIds(input.organizationId, input.projectId, input.scanId);
   const leaseToken = assertValidLeaseToken(input.leaseToken);
   const now = input.now ?? new Date();
-  const safeMessage = redactAndBoundText(redactMongoUri(input.failureMessage), 500);
+  const safeMessage = redactAndBoundText(
+    redactMongoUri(
+      stripAnsiAndUnsafeControls(input.failureMessage, { allowNewlinesAndTabs: false })
+    ),
+    500
+  );
 
   const execute = async (session: ClientSession): Promise<FencedScanMutationResult> => {
     const updated = await ScanModel.findOneAndUpdate(
@@ -1235,7 +1240,12 @@ export async function requestScanCancellation(
   const now = input.now ?? new Date();
   const safeReason =
     typeof input.reason === 'string' && input.reason.trim().length > 0
-      ? redactAndBoundText(redactMongoUri(input.reason.trim()), 300)
+      ? redactAndBoundText(
+          redactMongoUri(
+            stripAnsiAndUnsafeControls(input.reason.trim(), { allowNewlinesAndTabs: false })
+          ),
+          300
+        )
       : null;
 
   const execute = async (session: ClientSession): Promise<RequestCancellationResult> => {

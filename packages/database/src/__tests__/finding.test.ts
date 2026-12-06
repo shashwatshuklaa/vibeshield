@@ -17,6 +17,7 @@ import {
   cancelScanWithLease,
   containsSensitiveSecretPattern,
   failScanWithLease,
+  formatSafeError,
   isValidBranchKey,
   isValidScanLifecycleTransition,
   normalizeBranchKey,
@@ -34,6 +35,7 @@ import {
   toPublicScanRecord,
   updateScanScannerStagesWithLease,
   VulnerabilityFindingModel,
+  WebhookDeliveryModel,
 } from '../index.js';
 
 function makeValidFindingDoc(overrides: Record<string, unknown> = {}) {
@@ -964,6 +966,156 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
       expect(occSerialized).toContain(expectedSanitized.replace(/"/g, '\\"'));
       expect(vfSerialized).toContain(expectedDigest);
       expect(occSerialized).toContain(expectedDigest);
+    });
+
+    it('remediates FIND-REAUDIT-001..004: URL fragments/encodings, HTTPS/DB credentials, JSON/quoted secrets, and ANSI-split tokens in logs/errors', () => {
+      // FIND-REAUDIT-001: Fragment ?-delimited keys, SPA routes, percent-encoded names/tokens, nested/malformed encoding
+      expect(
+        normalizeSafeHttpsReferenceUrl('https://example.com/cb#?%74oken=synthFragSecret1')
+      ).toBeNull();
+      expect(
+        normalizeSafeHttpsReferenceUrl('https://example.com/cb#/a?%74oken=synthFragSecret2')
+      ).toBeNull();
+      expect(
+        normalizeSafeHttpsReferenceUrl('https://example.com/cb#?%54oken=synthMixedCase3')
+      ).toBeNull();
+      expect(
+        normalizeSafeHttpsReferenceUrl('https://example.com/ghp%5FsynthPathPat1234567890')
+      ).toBeNull();
+      expect(
+        normalizeSafeHttpsReferenceUrl('https://example.com/cb?foo=ghp%5FsynthQueryPat1234567890')
+      ).toBeNull();
+      expect(
+        normalizeSafeHttpsReferenceUrl('https://example.com/cb?%2574oken=synthDoubleEnc')
+      ).toBeNull();
+      expect(
+        normalizeSafeHttpsReferenceUrl('https://example.com/cb?%2525252574oken=synthDeepEnc')
+      ).toBeNull();
+      expect(normalizeSafeHttpsReferenceUrl('https://example.com/%ZZ')).toBeNull();
+      expect(normalizeSafeHttpsReferenceUrl('https://example.com/%E0%A4%A')).toBeNull();
+      expect(normalizeSafeHttpsReferenceUrl('https://example.com/docs/100%25#section-1')).toBe(
+        'https://example.com/docs/100%25#section-1'
+      );
+
+      // FIND-REAUDIT-002: Username-only HTTPS tokens, encoded authority, empty passwords, DB passwords with parens
+      const urlCredSamples = [
+        'https://synthUserOnlyToken123@github.com/org/repo.git',
+        'https://user%40evil.com@good.com/path',
+        'https://user:@registry.example.com/pkg',
+        'postgres://user:p(ss)@db.internal:5432/app',
+        '(postgres://user:p(ss)@db.internal:5432/app)',
+        'postgres://user:p@ss@db.internal:5432/app',
+        'mysql://svc:s(ec)ret!1@mysql.internal:3306/db',
+      ];
+      for (const sample of urlCredSamples) {
+        const redacted = redactGitHubSecrets(sample);
+        expect(redactGitHubSecrets(redacted)).toBe(redacted);
+        expect(containsSensitiveSecretPattern(sample)).toBe(true);
+        expect(containsSensitiveSecretPattern(redacted)).toBe(false);
+        expect(redacted).not.toContain('synthUserOnlyToken123');
+        expect(redacted).not.toContain('p(ss)');
+        expect(redacted).not.toContain('p@ss');
+        expect(redacted).not.toContain('s(ec)ret!1');
+      }
+      expect(redactGitHubSecrets('postgres://user:p(ss)@db.internal:5432/app')).toBe(
+        'postgres://[REDACTED_CREDENTIALS]@db.internal:5432/app'
+      );
+      expect(redactGitHubSecrets('https://example.com/@user/repo')).toBe(
+        'https://example.com/@user/repo'
+      );
+      expect(redactGitHubSecrets('https://example.com/search?q=a@b.com')).toBe(
+        'https://example.com/search?q=a@b.com'
+      );
+
+      // FIND-REAUDIT-003: JSON/YAML/quoted secrets, multi-word values, escaped quotes, case-insensitive keys
+      const structuredSamples = [
+        '{"Authorization": "Bearer synthJsonBearer123", "safe": "ok"}',
+        '{"Authorization": "synthJsonAuth123", "safe": "ok"}',
+        '{"Proxy-Authorization": "Token synthProxyToken123"}',
+        '{"password": "my pass word", "next": 1}',
+        '{"api_key": "synthetic multi word value", "keep": true}',
+        "'password': 'my single quoted secret'",
+        '{"secret": "val \\"with\\" escaped quotes", "tail": "preserved"}',
+        'Authorization: "synthQuotedHeader123"',
+        'yaml_password:\n  password: synthYamlSecretValue',
+      ];
+      for (const sample of structuredSamples) {
+        const once = redactGitHubSecrets(sample);
+        expect(redactGitHubSecrets(once)).toBe(once);
+        expect(containsSensitiveSecretPattern(sample)).toBe(true);
+        expect(containsSensitiveSecretPattern(once)).toBe(false);
+      }
+      expect(redactGitHubSecrets('{"password": "my pass word", "safe": "ok"}')).toBe(
+        '{"password": "[REDACTED_SECRET]", "safe": "ok"}'
+      );
+      expect(
+        redactGitHubSecrets('{"secret": "val \\"with\\" escaped quotes", "tail": "preserved"}')
+      ).toBe('{"secret": "[REDACTED_SECRET]", "tail": "preserved"}');
+
+      // FIND-REAUDIT-004: ANSI CSI & OSC sequences inside GitHub tokens across error & log sinks
+      const csiSplit = 'ghp_\x1b[31msynthAnsiCsiToken123456';
+      const oscSplit = 'ghp_\x1b]8;;https://evil.test\x07\x1b]8;;\x07synthAnsiOscToken123456';
+      expect(redactGitHubSecrets(csiSplit)).toBe('[REDACTED_GITHUB_TOKEN]');
+      expect(redactGitHubSecrets(oscSplit)).toBe('[REDACTED_GITHUB_TOKEN]');
+      expect(containsSensitiveSecretPattern(csiSplit)).toBe(true);
+      expect(containsSensitiveSecretPattern(oscSplit)).toBe(true);
+
+      const lifecycleErr = new ScanLifecycleError(`Failed\n${csiSplit} ${oscSplit}`);
+      expect(lifecycleErr.message).not.toContain('\n');
+      expect(lifecycleErr.message).not.toContain('\x1b');
+      expect(lifecycleErr.message).not.toContain('synthAnsiCsiToken123456');
+      expect(lifecycleErr.message).not.toContain('synthAnsiOscToken123456');
+
+      const safeErr = formatSafeError(new Error(`Boom\n${csiSplit} ${oscSplit}`));
+      expect(safeErr).not.toContain('\n');
+      expect(safeErr).not.toContain('\x1b');
+      expect(safeErr).not.toContain('synthAnsiCsiToken123456');
+      expect(safeErr).not.toContain('synthAnsiOscToken123456');
+
+      const webhookDoc = new WebhookDeliveryModel({
+        deliveryId: 'deliv-1',
+        event: 'push',
+        payloadSha256: 'a'.repeat(64),
+        outcome: 'FAILED',
+        errorMessage: `Err\n${csiSplit} mongodb://u:synthMongoPass@host/db`,
+        receivedAt: new Date(),
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      expect(webhookDoc.errorMessage).not.toContain('\n');
+      expect(webhookDoc.errorMessage).not.toContain('\x1b');
+      expect(webhookDoc.errorMessage).not.toContain('synthAnsiCsiToken123456');
+      expect(webhookDoc.errorMessage).not.toContain('synthMongoPass');
+
+      const outboxDoc = new ScanDispatchOutboxModel({
+        scanId: new mongoose.Types.ObjectId(),
+        organizationId: new mongoose.Types.ObjectId(),
+        projectId: new mongoose.Types.ObjectId(),
+        state: 'PENDING',
+        nextAttemptAt: new Date(),
+        lastError: `Err\n${oscSplit} postgres://u:p(ss)@db:5432/app`,
+      });
+      expect(outboxDoc.lastError).not.toContain('\n');
+      expect(outboxDoc.lastError).not.toContain('\x1b');
+      expect(outboxDoc.lastError).not.toContain('synthAnsiOscToken123456');
+      expect(outboxDoc.lastError).not.toContain('p(ss)');
+
+      const scanDocWithErr = new ScanModel({
+        organizationId: new mongoose.Types.ObjectId(),
+        projectId: new mongoose.Types.ObjectId(),
+        repositoryConnectionId: new mongoose.Types.ObjectId(),
+        githubInstallationId: 1,
+        githubRepositoryId: 2,
+        requestedRef: 'main',
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        status: ScanLifecycleStatusValue.FAILED,
+        isActive: false,
+        attemptCount: 1,
+        maxAttempts: 3,
+        failureMessage: `Err\n${csiSplit}`,
+      });
+      expect(scanDocWithErr.failureMessage).not.toContain('\n');
+      expect(scanDocWithErr.failureMessage).not.toContain('\x1b');
+      expect(scanDocWithErr.failureMessage).not.toContain('synthAnsiCsiToken123456');
     });
   });
 });

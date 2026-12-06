@@ -16,6 +16,7 @@ import {
   recoverExpiredPendingOutboxClaim,
   recoverExpiredScanLeaseAndOutbox,
   redactGitHubSecrets,
+  stripAnsiAndUnsafeControls,
   suppressScanDispatchOutbox,
   type ActiveLeasedScanCursor,
   type DispatchedOutboxCursor,
@@ -114,7 +115,12 @@ const DEFAULT_LOGGER: Required<ScanReconcilerLogger> = {
 };
 
 function sanitizeReconcilerError(error: unknown): string {
-  return redactGitHubSecrets(formatSafeRedisError(formatSafeError(error)));
+  const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  const cleanInput = raw ? stripAnsiAndUnsafeControls(raw, { allowNewlinesAndTabs: false }) : error;
+  return stripAnsiAndUnsafeControls(
+    redactGitHubSecrets(formatSafeRedisError(formatSafeError(cleanInput))),
+    { allowNewlinesAndTabs: false }
+  );
 }
 
 /**

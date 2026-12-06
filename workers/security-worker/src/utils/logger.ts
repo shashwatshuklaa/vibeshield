@@ -35,7 +35,13 @@ export function formatSafeWorkerMessage(
   input: unknown,
   extraSecrets: readonly string[] = []
 ): string {
-  const redisScrubbed = formatSafeRedisError(input, [...extraSecrets]);
+  const preCleaned =
+    input instanceof Error
+      ? stripAnsiAndUnsafeControls(input.message || input.name, { allowNewlinesAndTabs: false })
+      : typeof input === 'string'
+        ? stripAnsiAndUnsafeControls(input, { allowNewlinesAndTabs: false })
+        : input;
+  const redisScrubbed = formatSafeRedisError(preCleaned, [...extraSecrets]);
   const signatureScrubbed = redisScrubbed.replace(
     INTERNAL_SIGNATURE_PATTERN,
     'sha256=[REDACTED_SIGNATURE]'

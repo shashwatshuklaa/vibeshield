@@ -19,7 +19,7 @@ import {
 } from '@vibeshield/types';
 import { redactMongoUri } from '../connection.js';
 import { getOrCreateModel } from '../utils/normalization.js';
-import { redactAndBoundText } from '../utils/redaction.js';
+import { redactAndBoundText, stripAnsiAndUnsafeControls } from '../utils/redaction.js';
 import { containsPlaintextSecretPattern, hasControlCharacter } from './finding-shared.js';
 
 export const MIN_SCAN_MAX_ATTEMPTS = 1;
@@ -81,11 +81,11 @@ function sanitizeNullableText(value: unknown, maxLength: number): string | null 
   if (typeof value !== 'string') {
     return null;
   }
-  const trimmed = value.trim();
-  if (trimmed.length === 0) {
+  const clean = stripAnsiAndUnsafeControls(value.trim(), { allowNewlinesAndTabs: false });
+  if (clean.length === 0) {
     return null;
   }
-  return redactAndBoundText(redactMongoUri(trimmed), maxLength);
+  return redactAndBoundText(redactMongoUri(clean), maxLength);
 }
 
 export interface ScanWorkerLeaseAttributes {

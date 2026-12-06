@@ -1,4 +1,5 @@
 import mongoose, { type ClientSession, type ConnectOptions } from 'mongoose';
+import { stripInvisibleAndBidiChars } from '@vibeshield/types';
 import type {
   DatabaseConnectOptions,
   DatabaseConnectionState,
@@ -9,7 +10,11 @@ import type {
   TransactionClientLike,
   TransactionSessionLike,
 } from './types.js';
-import { redactGitHubSecrets } from './utils/redaction.js';
+import {
+  redactGitHubSecrets,
+  stripAnsiAndUnsafeControls,
+  stripAnsiSequences,
+} from './utils/redaction.js';
 
 /**
  * Sensible default connection timeouts and pooling limits for VibeShield services.
@@ -41,7 +46,8 @@ const CREDENTIAL_SEGMENT_PATTERN = /([^\s/:@]+):([^\s/@]+)@/g;
  * so secrets never leak into logs or thrown error messages.
  */
 export function redactMongoUri(input: string): string {
-  return input
+  const normalized = stripInvisibleAndBidiChars(stripAnsiSequences(input));
+  return normalized
     .replace(MONGO_URI_PATTERN, '[REDACTED_MONGODB_URI]')
     .replace(REDIS_URI_PATTERN, '[REDACTED_REDIS_URL]')
     .replace(CREDENTIAL_SEGMENT_PATTERN, '[REDACTED_CREDENTIALS]@');
@@ -52,10 +58,14 @@ export function redactMongoUri(input: string): string {
  */
 export function formatSafeError(error: unknown): string {
   if (error instanceof Error) {
-    return redactGitHubSecrets(redactMongoUri(error.message || error.name));
+    const clean = stripAnsiAndUnsafeControls(error.message || error.name, {
+      allowNewlinesAndTabs: false,
+    });
+    return redactGitHubSecrets(redactMongoUri(clean));
   }
   if (typeof error === 'string') {
-    return redactGitHubSecrets(redactMongoUri(error));
+    const clean = stripAnsiAndUnsafeControls(error, { allowNewlinesAndTabs: false });
+    return redactGitHubSecrets(redactMongoUri(clean));
   }
   return 'Unknown database error';
 }

@@ -1,7 +1,7 @@
 import { Schema, type HydratedDocument, type Model, type Types } from 'mongoose';
 import { redactMongoUri } from '../connection.js';
 import { getOrCreateModel } from '../utils/normalization.js';
-import { redactGitHubSecrets } from '../utils/redaction.js';
+import { redactAndBoundText, stripAnsiAndUnsafeControls } from '../utils/redaction.js';
 
 export const MAX_OUTBOX_ATTEMPTS = 25;
 export const MAX_MISSING_JOB_RECOVERY_ATTEMPTS = 5;
@@ -28,11 +28,11 @@ function sanitizeSafeOutboxError(value: unknown): string | null {
   if (value === null || value === undefined || typeof value !== 'string') {
     return null;
   }
-  const trimmed = value.trim();
-  if (trimmed.length === 0) {
+  const clean = stripAnsiAndUnsafeControls(value.trim(), { allowNewlinesAndTabs: false });
+  if (clean.length === 0) {
     return null;
   }
-  const urlSanitized = trimmed.replace(/https?:\/\/[^\s"'<>()]+/gi, (matchedUrl) => {
+  const urlSanitized = clean.replace(/https?:\/\/[^\s"'<>()]+/gi, (matchedUrl) => {
     try {
       const parsed = new URL(matchedUrl);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -44,8 +44,7 @@ function sanitizeSafeOutboxError(value: unknown): string | null {
       return '[REDACTED_URL]';
     }
   });
-  const redacted = redactGitHubSecrets(redactMongoUri(urlSanitized));
-  return redacted.length > 500 ? redacted.slice(0, 500) : redacted;
+  return redactAndBoundText(redactMongoUri(urlSanitized), 500);
 }
 
 export interface ScanDispatchOutboxAttributes {

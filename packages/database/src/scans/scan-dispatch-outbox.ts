@@ -12,7 +12,7 @@ import {
 } from '../models/scan-dispatch-outbox.model.js';
 import { MAX_SCAN_MAX_ATTEMPTS, MIN_SCAN_MAX_ATTEMPTS, ScanModel } from '../models/scan.model.js';
 import { isValidObjectId } from '../utils/normalization.js';
-import { redactGitHubSecrets } from '../utils/redaction.js';
+import { redactAndBoundText, stripAnsiAndUnsafeControls } from '../utils/redaction.js';
 import {
   createQueuedScan,
   findScanByIdInOrganization,
@@ -50,7 +50,8 @@ const MIN_OUTBOX_CLAIM_TOKEN_LENGTH = 16;
 const MAX_OUTBOX_CLAIM_TOKEN_LENGTH = 128;
 
 function sanitizeErrorSummary(message: string): string {
-  return redactGitHubSecrets(redactMongoUri(message.trim())).slice(0, 500);
+  const clean = stripAnsiAndUnsafeControls(message.trim(), { allowNewlinesAndTabs: false });
+  return redactAndBoundText(redactMongoUri(clean), 500);
 }
 
 function assertValidClaimToken(claimToken: string): string {

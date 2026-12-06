@@ -2387,6 +2387,85 @@ describe.skipIf(!REPLICA_URI)(
           now: t0,
         })
       ).rejects.toThrow(/filePath/i);
+
+      // Re-audit regression checks: fragment #?%74oken, encoded ghp%5F, JSON multi-word secrets,
+      // username-only HTTPS tokens, and DB URIs with parentheses in password
+      for (const unsafeRef of [
+        'https://example.com/cb#?%74oken=synthFragSecret',
+        'https://example.com/cb#/a?%74oken=synthSpaSecret',
+        'https://example.com/ghp%5FsynthEncodedPathToken1234',
+        'https://example.com/cb?foo=ghp%5FsynthEncodedQueryToken1234',
+        'https://synthUserOnly@github.com/org/repo.git',
+      ]) {
+        await expect(
+          persistScanFindingsWithLease({
+            scanId: scan.id,
+            organizationId: orgA,
+            projectId: projectA1,
+            leaseToken,
+            findings: [
+              makeFindingInput({
+                fingerprint: '1'.repeat(64),
+                references: [unsafeRef],
+              }),
+            ] as never,
+            now: t0,
+          })
+        ).rejects.toThrow(/HTTPS references/i);
+      }
+
+      const reauditFp = 'e'.repeat(64);
+      const reauditExcerpt =
+        '{"Authorization": "Bearer synthReauditBearer1", "password": "my multi word pass"} https://synthUserOnlyTok9@github.com/org/repo postgres://user:p(ss)@db.internal:5432/app';
+      const reauditRes = await persistScanFindingsWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken,
+        findings: [
+          makeFindingInput({
+            fingerprint: reauditFp,
+            references: ['https://example.com/docs/100%25#section-1'],
+            evidence: {
+              redactedExcerpt: reauditExcerpt,
+              digestSha256: 'a'.repeat(64),
+            },
+          }),
+        ] as never,
+        now: t0,
+      });
+      expect(reauditRes.status).toBe('PERSISTED');
+
+      const [vfReaudit, occReaudit] = await Promise.all([
+        VulnerabilityFindingModel.findOne({
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: reauditFp,
+        }).lean(),
+        ScanFindingOccurrenceModel.findOne({
+          organizationId: orgA,
+          scanId: scan.id,
+          fingerprint: reauditFp,
+        }).lean(),
+      ]);
+      expect(vfReaudit?.evidence?.redactedExcerpt).toBe(occReaudit?.evidence?.redactedExcerpt);
+      expect(vfReaudit?.evidence?.digestSha256).toBe(occReaudit?.evidence?.digestSha256);
+      const vfReauditJson = JSON.stringify(vfReaudit);
+      const occReauditJson = JSON.stringify(occReaudit);
+      for (const secretFragment of [
+        'synthReauditBearer1',
+        'my multi word pass',
+        'synthUserOnlyTok9',
+        'p(ss)',
+      ]) {
+        expect(vfReauditJson).not.toContain(secretFragment);
+        expect(occReauditJson).not.toContain(secretFragment);
+      }
+      expect(vfReaudit?.evidence?.redactedExcerpt).toContain(
+        'postgres://[REDACTED_CREDENTIALS]@db.internal:5432/app'
+      );
+      expect(vfReaudit?.references).toEqual(['https://example.com/docs/100%25#section-1']);
     });
   }
 );
