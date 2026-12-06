@@ -2466,6 +2466,111 @@ describe.skipIf(!REPLICA_URI)(
         'postgres://[REDACTED_CREDENTIALS]@db.internal:5432/app'
       );
       expect(vfReaudit?.references).toEqual(['https://example.com/docs/100%25#section-1']);
+
+      // FIND-REAUDIT3-001 & FIND-REAUDIT3-002 persistence-boundary check:
+      // quoted/Digest/1-char auth headers and appended/lowercase placeholder bypasses must be actively
+      // redacted consistently across VulnerabilityFinding and ScanFindingOccurrence, and fail closed in title/model validation.
+      const reaudit3Fp = 'd'.repeat(64);
+      const reaudit3Excerpt = [
+        'Authorization: Bearer "mysecret123"',
+        'Authorization: Digest username="Mufasa", realm="app", nonce="12345", response="6629fae"',
+        'Authorization: Basic a',
+        'X-Api-Key: [REDACTED]actualsecret99',
+        'api_key=[REDACTED_my_real_key_123]',
+      ].join('\n');
+      const reaudit3CallerDigest = createHash('sha256')
+        .update(reaudit3Excerpt, 'utf8')
+        .digest('hex');
+
+      const reaudit3Res = await persistScanFindingsWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken,
+        findings: [
+          makeFindingInput({
+            fingerprint: reaudit3Fp,
+            evidence: {
+              redactedExcerpt: reaudit3Excerpt,
+              digestSha256: reaudit3CallerDigest,
+            },
+          }),
+        ] as never,
+        now: t0,
+      });
+      expect(reaudit3Res.status).toBe('PERSISTED');
+
+      const [vf3, occ3] = await Promise.all([
+        VulnerabilityFindingModel.findOne({
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: reaudit3Fp,
+        }).lean(),
+        ScanFindingOccurrenceModel.findOne({
+          organizationId: orgA,
+          scanId: scan.id,
+          fingerprint: reaudit3Fp,
+        }).lean(),
+      ]);
+
+      expect(vf3).not.toBeNull();
+      expect(occ3).not.toBeNull();
+      expect(vf3?.evidence?.redactedExcerpt).toBe(occ3?.evidence?.redactedExcerpt);
+      expect(vf3?.evidence?.digestSha256).toBe(occ3?.evidence?.digestSha256);
+      expect(vf3?.evidence?.digestSha256).not.toBe(reaudit3CallerDigest);
+      expect(vf3?.evidence?.digestSha256).toBe(
+        createHash('sha256').update(vf3!.evidence!.redactedExcerpt!, 'utf8').digest('hex')
+      );
+
+      for (const secretFragment of [
+        'mysecret123',
+        'Mufasa',
+        '6629fae',
+        'actualsecret99',
+        'my_real_key_123',
+      ]) {
+        expect(vf3?.evidence?.redactedExcerpt).not.toContain(secretFragment);
+        expect(occ3?.evidence?.redactedExcerpt).not.toContain(secretFragment);
+      }
+      expect(vf3?.evidence?.redactedExcerpt).toContain('Authorization: Bearer [REDACTED]');
+      expect(vf3?.evidence?.redactedExcerpt).toContain('Authorization: Digest [REDACTED]');
+      expect(vf3?.evidence?.redactedExcerpt).toContain('Authorization: Basic [REDACTED]');
+      expect(vf3?.evidence?.redactedExcerpt).toContain('X-Api-Key: [REDACTED]');
+      expect(vf3?.evidence?.redactedExcerpt).toContain('api_key=[REDACTED_SECRET]');
+
+      // Fail-closed validation in non-excerpt text fields (title) for quoted/bypass secret patterns
+      await expect(
+        persistScanFindingsWithLease({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken,
+          findings: [
+            makeFindingInput({
+              fingerprint: '2'.repeat(64),
+              title: 'Exposed Authorization: Bearer "mysecret123"',
+            }),
+          ] as never,
+          now: t0,
+        })
+      ).rejects.toThrow();
+
+      await expect(
+        persistScanFindingsWithLease({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken,
+          findings: [
+            makeFindingInput({
+              fingerprint: '3'.repeat(64),
+              title: 'Bypass X-Api-Key: [REDACTED]actualsecret99',
+            }),
+          ] as never,
+          now: t0,
+        })
+      ).rejects.toThrow();
     });
   }
 );

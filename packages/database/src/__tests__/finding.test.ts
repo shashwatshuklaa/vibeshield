@@ -1189,5 +1189,187 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
         expect(containsSensitiveSecretPattern(redactedInput)).toBe(false);
       }
     });
+
+    it('remediates FIND-REAUDIT3-001 and FIND-REAUDIT3-002: quoted/Digest/1-char auth headers and placeholder boundary/case bypasses', () => {
+      // FIND-REAUDIT3-001: quoted creds (short/long), 1-char scheme creds, Digest params, adjacent/multiline headers
+      const reaudit3AuthCases: Array<{
+        raw: string;
+        expected: string;
+        leakedFragments: string[];
+      }> = [
+        {
+          raw: 'Authorization: Bearer "abcd"',
+          expected: 'Authorization: Bearer [REDACTED]',
+          leakedFragments: ['abcd'],
+        },
+        {
+          raw: 'Authorization: Bearer "mysecret123"',
+          expected: 'Authorization: Bearer [REDACTED]',
+          leakedFragments: ['mysecret123'],
+        },
+        {
+          raw: "Authorization: Bearer 'mysecret123'",
+          expected: 'Authorization: Bearer [REDACTED]',
+          leakedFragments: ['mysecret123'],
+        },
+        {
+          raw: 'Proxy-Authorization: Basic "dXNlcjpwYXNzd29yZA=="',
+          expected: 'Proxy-Authorization: Basic [REDACTED]',
+          leakedFragments: ['dXNlcjpwYXNzd29yZA=='],
+        },
+        {
+          raw: 'Authorization: Digest username="Mufasa", realm="app", nonce="12345", response="6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', '12345', '6629fae'],
+        },
+        {
+          raw: 'Authorization: Basic a',
+          expected: 'Authorization: Basic [REDACTED]',
+          leakedFragments: ['[REDACTED]c'],
+        },
+        {
+          raw: 'Authorization: Bearer a',
+          expected: 'Authorization: Bearer [REDACTED]',
+          leakedFragments: ['[REDACTED]r'],
+        },
+        {
+          raw: 'Authorization: Basic "a"',
+          expected: 'Authorization: Basic [REDACTED]',
+          leakedFragments: ['"a"'],
+        },
+        {
+          raw: 'Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abcdef123456',
+          expected: 'Authorization: AWS4-HMAC-SHA256 [REDACTED]',
+          leakedFragments: ['AKIAIOSFODNN7EXAMPLE', 'abcdef123456'],
+        },
+        {
+          raw: 'Authorization: Bearer abcd Proxy-Authorization: Digest 12345',
+          expected: 'Authorization: Bearer [REDACTED] Proxy-Authorization: Digest [REDACTED]',
+          leakedFragments: ['abcd', '12345'],
+        },
+        {
+          raw: 'Authorization: Digest username="Mufasa", realm="app", nonce="12345", response="6629fae"\nProxy-Authorization: Digest 12345',
+          expected: 'Authorization: Digest [REDACTED]\nProxy-Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', '12345', '6629fae'],
+        },
+        {
+          raw: '{"err": "Failed with Authorization: Bearer mysecret123", "ok": true}',
+          expected: '{"err": "Failed with Authorization: Bearer [REDACTED]", "ok": true}',
+          leakedFragments: ['mysecret123'],
+        },
+      ];
+
+      for (const { raw, expected, leakedFragments } of reaudit3AuthCases) {
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        let current = raw;
+        for (let pass = 0; pass < 5; pass += 1) {
+          current = redactGitHubSecrets(current);
+          expect(current).toBe(expected);
+          expect(containsSensitiveSecretPattern(current)).toBe(false);
+        }
+        for (const fragment of leakedFragments) {
+          expect(current).not.toContain(fragment);
+        }
+        expect(sanitizeEvidenceExcerpt(raw, MAX_EVIDENCE_EXCERPT_LENGTH)).toBe(expected);
+      }
+
+      // FIND-REAUDIT3-002: placeholder suffix bypasses and lowercase placeholder-like strings
+      const placeholderBypassCases: Array<{
+        raw: string;
+        expected: string;
+        secretFragments: string[];
+      }> = [
+        {
+          raw: 'Authorization: Bearer [REDACTED]actualsecret99',
+          expected: 'Authorization: Bearer [REDACTED]',
+          secretFragments: ['actualsecret99'],
+        },
+        {
+          raw: 'X-Api-Key: [REDACTED]actualsecret99',
+          expected: 'X-Api-Key: [REDACTED]',
+          secretFragments: ['actualsecret99'],
+        },
+        {
+          raw: 'https://example.com/cb?token=[REDACTED]actualsecret99',
+          expected: 'https://example.com/cb?token=[REDACTED]',
+          secretFragments: ['actualsecret99'],
+        },
+        {
+          raw: 'DefaultEndpointsProtocol=https;AccountName=dev;AccountKey=[REDACTED]actualsecret99;',
+          expected: 'DefaultEndpointsProtocol=https;AccountName=dev;AccountKey=[REDACTED_SECRET];',
+          secretFragments: ['actualsecret99'],
+        },
+        {
+          raw: 'curl -u [REDACTED]actualsecret99 https://api.example.com',
+          expected: 'curl -u [REDACTED_CREDENTIALS] https://api.example.com',
+          secretFragments: ['actualsecret99'],
+        },
+        {
+          raw: 'token=[REDACTED]actualsecret99',
+          expected: 'token=[REDACTED_SECRET]',
+          secretFragments: ['actualsecret99'],
+        },
+        {
+          raw: 'X-Api-Key: [redacted_my_real_secret_key]',
+          expected: 'X-Api-Key: [REDACTED]',
+          secretFragments: ['my_real_secret_key'],
+        },
+        {
+          raw: 'https://example.com/cb?token=[redacted_abc123]',
+          expected: 'https://example.com/cb?token=[REDACTED]',
+          secretFragments: ['abc123'],
+        },
+        {
+          raw: 'api_key=[REDACTED_my_real_key_123]',
+          expected: 'api_key=[REDACTED_SECRET]',
+          secretFragments: ['my_real_key_123'],
+        },
+        {
+          raw: 'Authorization: Bearer [redacted]',
+          expected: 'Authorization: Bearer [REDACTED]',
+          secretFragments: ['[redacted]'],
+        },
+      ];
+
+      for (const { raw, expected, secretFragments } of placeholderBypassCases) {
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        let current = raw;
+        for (let pass = 0; pass < 5; pass += 1) {
+          current = redactGitHubSecrets(current);
+          expect(current).toBe(expected);
+          expect(containsSensitiveSecretPattern(current)).toBe(false);
+        }
+        for (const fragment of secretFragments) {
+          expect(current).not.toContain(fragment);
+        }
+        expect(sanitizeEvidenceExcerpt(raw, MAX_EVIDENCE_EXCERPT_LENGTH)).toBe(expected);
+      }
+
+      // Preserve legitimate uppercase placeholders across delimiters and 5 passes without corrupting prose
+      const validDelimitedPlaceholdersAndProse = [
+        'Authorization: Bearer [REDACTED]',
+        'Authorization: Bearer [REDACTED_SECRET]',
+        'Proxy-Authorization: Digest [REDACTED_CREDENTIALS]',
+        'X-Api-Key: [REDACTED_GITHUB_TOKEN]',
+        'https://x-access-token:[REDACTED_SECRET]@github.com/org/repo.git',
+        '(https://example.com/cb?token=[REDACTED_SECRET])',
+        'token=[REDACTED]',
+        '[token=[REDACTED]]',
+        'See the API Authorization guide for details',
+        'Basic auth is disabled by policy',
+        'Bearer token is expired',
+        'Authorization: N/A',
+      ];
+
+      for (const safeSample of validDelimitedPlaceholdersAndProse) {
+        expect(containsSensitiveSecretPattern(safeSample)).toBe(false);
+        let current = safeSample;
+        for (let pass = 0; pass < 5; pass += 1) {
+          current = redactGitHubSecrets(current);
+          expect(current).toBe(safeSample);
+          expect(containsSensitiveSecretPattern(current)).toBe(false);
+        }
+      }
+    });
   });
 });

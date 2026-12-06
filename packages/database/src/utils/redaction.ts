@@ -11,42 +11,30 @@ const COMPLETE_PEM_PRIVATE_KEY_PATTERN =
 const TRUNCATED_PEM_PRIVATE_KEY_PATTERN =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?:\s+BLOCK)?-----[\s\S]*/gi;
 
-const REDACTED_PLACEHOLDER_BODY = '\\[REDACTED(?:_[A-Z0-9_]+)?\\]';
+const EXACT_UPPERCASE_REDACTED_PLACEHOLDER_REGEX = /^\[REDACTED(?:_[A-Z0-9_]+)?\]$/;
+const SCHEME_PREFIXED_PLACEHOLDER_REGEX =
+  /^(?:Bearer|Basic|Token|Digest|ApiKey)[ \t]+(\[[^\]]+\])$/i;
+const PREFIX_COLON_PLACEHOLDER_REGEX = /^(?:[a-z0-9-]{1,16}[:_])(\[[^\]]+\])$/i;
 
-const X_ACCESS_TOKEN_URL_PATTERN = new RegExp(
-  `(x-access-token:)(?!${REDACTED_PLACEHOLDER_BODY})[^\\s@'"\`<>]+`,
-  'gi'
-);
+const X_ACCESS_TOKEN_URL_PATTERN = /(x-access-token:)([^\s@'"`<>]+)/gi;
 
 // Matches HTTP/HTTPS authority credentials (both `user:pass@` and username-only `token@`)
-// without matching `@` inside path, query, or fragment segments.
-const HTTP_URL_USERINFO_PATTERN = new RegExp(
-  `(https?:\\/\\/)(?!x-access-token:${REDACTED_PLACEHOLDER_BODY}@)(?!${REDACTED_PLACEHOLDER_BODY}@(?![^/\\s'"\`<>?#]*@))([^/\\s'"\`<>?#]+@)`,
-  'gi'
-);
+// up to the final `@` in the authority without matching `@` inside path, query, or fragment segments.
+const HTTP_URL_USERINFO_PATTERN = /(https?:\/\/)([^/\s'"`<>?#]+)(@)/gi;
 
 const DATABASE_URI_CANDIDATE_PATTERN =
   /\b(mongodb(?:\+srv)?|rediss?|postgres(?:ql)?|mysql|mariadb|amqps?|mssql|sqlserver|cockroachdb|clickhouse|neo4j(?:\+s)?|oracle|s?ftps?):\/\/([^\s'"`<>]+)/gi;
 
-const SENSITIVE_URL_QUERY_PARAM_PATTERN = new RegExp(
-  `([?&#](?:access_token|refresh_token|id_token|api_?key|client_secret|password|passwd|pwd|webhook_secret|signing_secret|secret|token|auth(?:orization)?|sig(?:nature)?|x-amz-signature|x-amz-credential|x-amz-security-token|sas)=)(?!${REDACTED_PLACEHOLDER_BODY})([^&\\s'"\`<>#]+)`,
-  'gi'
-);
+const SENSITIVE_URL_QUERY_PARAM_PATTERN =
+  /([?&#](?:access_token|refresh_token|id_token|api_?key|client_secret|password|passwd|pwd|webhook_secret|signing_secret|secret|token|auth(?:orization)?|sig(?:nature)?|x-amz-signature|x-amz-credential|x-amz-security-token|sas)=)([^&\s'"`<>#]+)/gi;
 
-const BEARER_BASIC_HEADER_PATTERN = new RegExp(
-  `\\b(Bearer|Basic)[ \\t]+(?!${REDACTED_PLACEHOLDER_BODY})[A-Za-z0-9._~+/=-]{6,}`,
-  'gi'
-);
+const BEARER_BASIC_HEADER_PATTERN =
+  /\b(Bearer|Basic)[ \t]+(\[REDACTED[^\s\r\n'"`;]*|[A-Za-z0-9._~+/=-]{6,})/gi;
 
-const AUTH_HEADER_PATTERN = new RegExp(
-  `\\b((?:Proxy-)?Authorization[ \\t]*:[ \\t]*)(?!(?:[A-Za-z0-9_-]+[ \\t]+)?${REDACTED_PLACEHOLDER_BODY})(?:([A-Za-z0-9_-]+[ \\t]+)([^\\r\\n'"\`;]{2,})|([^\\s\\r\\n'"\`;]{4,})(?![ \\t]+[^\\s\\r\\n'"\`;]))`,
-  'gi'
-);
+const AUTH_HEADER_PREFIX_PATTERN = /\b((?:Proxy-)?Authorization[ \t]*:[ \t]*)/gi;
 
-const API_KEY_HEADER_PATTERN = new RegExp(
-  `\\b(X-Api-Key|X-Auth-Token|Private-Token)[ \\t]*:[ \\t]*(?!${REDACTED_PLACEHOLDER_BODY})([^\\s\\r\\n'"\`;]{4,})`,
-  'gi'
-);
+const API_KEY_HEADER_PATTERN =
+  /\b(X-Api-Key|X-Auth-Token|Private-Token)[ \t]*:[ \t]*([^\s\r\n'"`;]{4,})/gi;
 
 const GITHUB_TOKEN_PATTERN =
   /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_=-]{10,}(?:\.[A-Za-z0-9_=-]+)*|github_pat_[A-Za-z0-9_]{16,})(?![A-Za-z0-9])/g;
@@ -62,21 +50,17 @@ const AWS_ACCESS_KEY_PATTERN =
 const KNOWN_PROVIDER_SECRET_PATTERN =
   /(?<![A-Za-z0-9])(?:xox[baprs]-[A-Za-z0-9-]{10,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|ya29\.[0-9A-Za-z_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|hvs\.[A-Za-z0-9_-]{16,}|dop_v1_[a-f0-9]{32,})(?![A-Za-z0-9])/g;
 
-const AZURE_CONN_SECRET_PATTERN = new RegExp(
-  `\\b(AccountKey|SharedAccessKey|SharedAccessSignature)[ \\t]*=[ \\t]*(?!${REDACTED_PLACEHOLDER_BODY})([^;\\s'"]{8,})`,
-  'gi'
-);
+const AZURE_CONN_SECRET_PATTERN =
+  /\b(AccountKey|SharedAccessKey|SharedAccessSignature)[ \t]*=[ \t]*([^;\s'"]{8,})/gi;
 
-const CURL_USER_FLAG_PATTERN = new RegExp(
-  `(\\bcurl\\b[^\\r\\n]*?\\s(?:-u|--user)\\s+['"]?)(?!${REDACTED_PLACEHOLDER_BODY})([^:\\s'"]+:[^\\s'"]+)(['"]?)`,
-  'gi'
-);
+const CURL_USER_FLAG_PATTERN =
+  /(\bcurl\b[^\r\n]*?\s(?:-u|--user)\s+['"]?)(\[REDACTED[^\s'"]*|[^:\s'"]+:[^\s'"]+)(['"]?)/gi;
 
 const SENSITIVE_ASSIGNMENT_KEY_LIST =
   'aws_secret_access_key|aws_session_token|private_key(?:_id)?|client_secret|webhook_secret|signing_secret|api_?key|access_?token|refresh_?token|auth_?token|bearer_?token|secret_?key|proxy[-_]?authorization|authorization|x[-_]api[-_]key|x[-_]auth[-_]token|private[-_]token|password|passwd|pwd|secret|token|credential';
 
 const STRUCTURED_SECRET_ASSIGNMENT_PATTERN = new RegExp(
-  `((?:(["'])(?:${SENSITIVE_ASSIGNMENT_KEY_LIST})\\2|(?<![A-Za-z0-9])(?:${SENSITIVE_ASSIGNMENT_KEY_LIST}))[ \\t]*[:=][ \\t]*)(?:"((?:\\\\.|[^"\\\\\\r\\n])*)"|'((?:\\\\.|[^'\\\\\\r\\n])*)'|(\\[REDACTED[^\\]]*\\]|[^\\s'"\`,;}\\])\\r\\n]+))`,
+  `((?:(["'])(?:${SENSITIVE_ASSIGNMENT_KEY_LIST})\\2|(?<![A-Za-z0-9])(?:${SENSITIVE_ASSIGNMENT_KEY_LIST}))[ \\t]*[:=][ \\t]*)(?:"((?:\\\\.|[^"\\\\\\r\\n])*)"|'((?:\\\\.|[^'\\\\\\r\\n])*)'|(\\[[^\\s'"\`,;}\\]\\)\\r\\n]*\\][^\\s'"\`,;}\\]\\)\\r\\n]*|[^\\s'"\`,;}\\]\\)\\r\\n]+))`,
   'gi'
 );
 
@@ -233,16 +217,290 @@ function redactDatabaseCredentialUris(input: string): string {
   );
 }
 
+function isValidUppercaseRedactedPlaceholder(rawValue: string): boolean {
+  return EXACT_UPPERCASE_REDACTED_PLACEHOLDER_REGEX.test(rawValue);
+}
+
+function isSafeConfigOrLiteralPlaceholder(trimmed: string): boolean {
+  return (
+    /^(?:null|true|false|undefined)$/i.test(trimmed) ||
+    /^(?:process\.env\.|env\.|\$\{|<[A-Z0-9_]+>)/i.test(trimmed)
+  );
+}
+
 function isAlreadyRedactedOrSafePlaceholder(rawValue: string): boolean {
   const trimmed = rawValue.trim();
   if (trimmed.length < 4) {
     return true;
   }
-  return (
-    /^(?:[a-z0-9-]{1,16}[:_])?\[REDACTED(?:_[A-Z0-9_]+)?\]$/i.test(trimmed) ||
-    /^(?:Bearer|Basic|Token|Digest|ApiKey)[ \t]+\[REDACTED(?:_[A-Z0-9_]+)?\]$/i.test(trimmed) ||
-    /^(?:null|true|false|undefined)$/i.test(trimmed) ||
-    /^(?:process\.env\.|env\.|\$\{|<[A-Z0-9_]+>)/i.test(trimmed)
+  if (isValidUppercaseRedactedPlaceholder(trimmed) || isSafeConfigOrLiteralPlaceholder(trimmed)) {
+    return true;
+  }
+  const schemeMatch = SCHEME_PREFIXED_PLACEHOLDER_REGEX.exec(trimmed);
+  if (schemeMatch && isValidUppercaseRedactedPlaceholder(schemeMatch[1]!)) {
+    return true;
+  }
+  const prefixMatch = PREFIX_COLON_PLACEHOLDER_REGEX.exec(trimmed);
+  if (prefixMatch && isValidUppercaseRedactedPlaceholder(prefixMatch[1]!)) {
+    return true;
+  }
+  return false;
+}
+
+function redactXAccessTokenUrls(input: string): string {
+  return input.replace(X_ACCESS_TOKEN_URL_PATTERN, (fullMatch, prefix: string, value: string) =>
+    isValidUppercaseRedactedPlaceholder(value) ? fullMatch : `${prefix}[REDACTED]`
+  );
+}
+
+function redactHttpUrlUserinfo(input: string): string {
+  return input.replace(
+    HTTP_URL_USERINFO_PATTERN,
+    (fullMatch, scheme: string, userinfo: string, atSign: string) => {
+      if (isValidUppercaseRedactedPlaceholder(userinfo)) {
+        return fullMatch;
+      }
+      if (
+        /^x-access-token:/i.test(userinfo) &&
+        isValidUppercaseRedactedPlaceholder(userinfo.slice('x-access-token:'.length))
+      ) {
+        return fullMatch;
+      }
+      return `${scheme}[REDACTED_CREDENTIALS]${atSign}`;
+    }
+  );
+}
+
+function redactSensitiveUrlQueryParams(input: string): string {
+  return input.replace(
+    SENSITIVE_URL_QUERY_PARAM_PATTERN,
+    (fullMatch, prefix: string, rawValue: string) => {
+      const { core, trailing } = peelTrailingUnbalancedPunctuation(rawValue);
+      return isValidUppercaseRedactedPlaceholder(core)
+        ? fullMatch
+        : `${prefix}[REDACTED]${trailing}`;
+    }
+  );
+}
+
+function redactBearerBasicHeaders(input: string): string {
+  return input.replace(
+    BEARER_BASIC_HEADER_PATTERN,
+    (fullMatch, scheme: string, rawValue: string) => {
+      const { core, trailing } = peelTrailingUnbalancedPunctuation(rawValue);
+      return isValidUppercaseRedactedPlaceholder(core)
+        ? fullMatch
+        : `${scheme} [REDACTED]${trailing}`;
+    }
+  );
+}
+
+function scanQuotedSegmentEnd(line: string, startIndex: number): { end: number; closed: boolean } {
+  const quote = line[startIndex]!;
+  let i = startIndex + 1;
+  while (i < line.length) {
+    if (line[i] === '\\' && i + 1 < line.length) {
+      i += 2;
+      continue;
+    }
+    if (line[i] === quote) {
+      return { end: i + 1, closed: true };
+    }
+    i += 1;
+  }
+  return { end: line.length, closed: false };
+}
+
+function scanAuthMultiParamEnd(text: string): number {
+  let pos = 0;
+  let lastEnd = 0;
+
+  while (pos < text.length) {
+    const keyMatch = /^[A-Za-z0-9_.-]+=/.exec(text.slice(pos));
+    if (!keyMatch) {
+      break;
+    }
+    pos += keyMatch[0].length;
+    if (pos < text.length && (text[pos] === '"' || text[pos] === "'")) {
+      pos = scanQuotedSegmentEnd(text, pos).end;
+    } else {
+      const unquoted = /^[^\s\r\n,;"']*/.exec(text.slice(pos));
+      pos += unquoted ? unquoted[0].length : 0;
+    }
+    lastEnd = pos;
+
+    const sepMatch = /^[ \t]*,[ \t]*(?=[A-Za-z0-9_.-]+=)|^[ \t]+(?=[A-Za-z0-9_.-]+=)/.exec(
+      text.slice(pos)
+    );
+    if (!sepMatch) {
+      break;
+    }
+    pos += sepMatch[0].length;
+  }
+
+  return lastEnd;
+}
+
+/**
+ * Parses and redacts unquoted, quoted, single-character, and multi-parameter (e.g. HTTP Digest /
+ * AWS SigV4) `Authorization` and `Proxy-Authorization` header values without consuming adjacent
+ * headers or truncating auth scheme keywords.
+ */
+function redactAuthorizationHeaders(input: string): string {
+  AUTH_HEADER_PREFIX_PATTERN.lastIndex = 0;
+  let result = '';
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = AUTH_HEADER_PREFIX_PATTERN.exec(input)) !== null) {
+    const matchStart = match.index;
+    if (matchStart < cursor) {
+      continue;
+    }
+
+    const prefix = match[1]!;
+    const valStart = matchStart + prefix.length;
+    if (valStart >= input.length) {
+      continue;
+    }
+
+    // Values opening immediately with quotes (`Authorization: "..."`) are handled by
+    // `redactStructuredSecretAssignments` to preserve full quoted-string escaping semantics.
+    if (input[valStart] === '"' || input[valStart] === "'") {
+      continue;
+    }
+
+    let lineEnd = input.length;
+    for (let i = valStart; i < input.length; i += 1) {
+      if (input[i] === '\r' || input[i] === '\n') {
+        lineEnd = i;
+        break;
+      }
+    }
+    if (valStart >= lineEnd) {
+      continue;
+    }
+
+    const lineRest = input.slice(valStart, lineEnd);
+    const schemeMatch = /^([A-Za-z0-9_-]+)([ \t]+)(?=[^\s;])/.exec(lineRest);
+
+    if (schemeMatch) {
+      const schemePart = schemeMatch[0];
+      const afterStart = schemePart.length;
+      const afterScheme = lineRest.slice(afterStart);
+
+      if (afterScheme[0] === '"' || afterScheme[0] === "'") {
+        const quoted = scanQuotedSegmentEnd(afterScheme, 0);
+        const inner = quoted.closed ? afterScheme.slice(1, quoted.end - 1) : afterScheme.slice(1);
+        // If `"` immediately closes an enclosing JSON/JS string (e.g., `"Authorization: Bearer ",`),
+        // fall through to schemeless handling of `schemeMatch[1]`.
+        if (!(quoted.closed && (inner.length === 0 || /^[,;}\])]/.test(inner)))) {
+          const absCredStart = valStart + afterStart;
+          const absCredEnd = quoted.closed
+            ? absCredStart + quoted.end
+            : valStart +
+              (lineRest.indexOf(';', afterStart) !== -1
+                ? lineRest.indexOf(';', afterStart)
+                : lineRest.length);
+          const trimmedInner = inner.trim();
+          const alreadyRedacted =
+            quoted.closed && isValidUppercaseRedactedPlaceholder(trimmedInner);
+
+          if (!alreadyRedacted) {
+            result += input.slice(cursor, absCredStart) + '[REDACTED]';
+            cursor = absCredEnd;
+            AUTH_HEADER_PREFIX_PATTERN.lastIndex = cursor;
+          } else {
+            AUTH_HEADER_PREFIX_PATTERN.lastIndex = absCredEnd;
+          }
+          continue;
+        }
+      } else {
+        if (/^[A-Za-z0-9_.-]+=/.test(afterScheme)) {
+          const paramEnd = scanAuthMultiParamEnd(afterScheme);
+          if (paramEnd > 0) {
+            const absCredStart = valStart + afterStart;
+            const absCredEnd = absCredStart + paramEnd;
+            const rawParams = input.slice(absCredStart, absCredEnd);
+            if (!isValidUppercaseRedactedPlaceholder(rawParams)) {
+              result += input.slice(cursor, absCredStart) + '[REDACTED]';
+              cursor = absCredEnd;
+              AUTH_HEADER_PREFIX_PATTERN.lastIndex = cursor;
+            } else {
+              AUTH_HEADER_PREFIX_PATTERN.lastIndex = absCredEnd;
+            }
+            continue;
+          }
+        }
+
+        const singleTok = /^([^\s\r\n;"']+)/.exec(afterScheme);
+        if (singleTok) {
+          const { core } = peelTrailingUnbalancedPunctuation(singleTok[1]!);
+          if (core.length > 0) {
+            const absCredStart = valStart + afterStart;
+            const absCredEnd = absCredStart + core.length;
+            if (!isValidUppercaseRedactedPlaceholder(core)) {
+              result += input.slice(cursor, absCredStart) + '[REDACTED]';
+              cursor = absCredEnd;
+              AUTH_HEADER_PREFIX_PATTERN.lastIndex = cursor;
+            } else {
+              AUTH_HEADER_PREFIX_PATTERN.lastIndex = absCredEnd;
+            }
+            continue;
+          }
+        }
+      }
+    }
+
+    const bareTok = /^([^\s\r\n;"']+)/.exec(lineRest);
+    if (bareTok) {
+      const { core } = peelTrailingUnbalancedPunctuation(bareTok[1]!);
+      if (
+        core.length >= 4 &&
+        !isValidUppercaseRedactedPlaceholder(core) &&
+        !isSafeConfigOrLiteralPlaceholder(core)
+      ) {
+        const absCredStart = valStart;
+        const absCredEnd = absCredStart + core.length;
+        result += input.slice(cursor, absCredStart) + '[REDACTED]';
+        cursor = absCredEnd;
+        AUTH_HEADER_PREFIX_PATTERN.lastIndex = cursor;
+      }
+    }
+  }
+
+  result += input.slice(cursor);
+  return result;
+}
+
+function redactApiKeyHeaders(input: string): string {
+  return input.replace(
+    API_KEY_HEADER_PATTERN,
+    (fullMatch, headerName: string, rawValue: string) => {
+      const { core, trailing } = peelTrailingUnbalancedPunctuation(rawValue);
+      return isValidUppercaseRedactedPlaceholder(core) || isSafeConfigOrLiteralPlaceholder(core)
+        ? fullMatch
+        : `${headerName}: [REDACTED]${trailing}`;
+    }
+  );
+}
+
+function redactAzureConnectionSecrets(input: string): string {
+  return input.replace(AZURE_CONN_SECRET_PATTERN, (fullMatch, key: string, rawValue: string) => {
+    const { core, trailing } = peelTrailingUnbalancedPunctuation(rawValue);
+    return isValidUppercaseRedactedPlaceholder(core)
+      ? fullMatch
+      : `${key}=[REDACTED_SECRET]${trailing}`;
+  });
+}
+
+function redactCurlUserFlags(input: string): string {
+  return input.replace(
+    CURL_USER_FLAG_PATTERN,
+    (fullMatch, prefix: string, credentials: string, closingQuote: string) =>
+      isValidUppercaseRedactedPlaceholder(credentials)
+        ? fullMatch
+        : `${prefix}[REDACTED_CREDENTIALS]${closingQuote}`
   );
 }
 
@@ -271,8 +529,24 @@ function redactStructuredSecretAssignments(input: string): string {
       }
       if (unquotedVal !== undefined) {
         if (
-          /^(?:Bearer|Basic|Token|ApiKey|Digest|OAuth)$/i.test(unquotedVal) &&
-          /^[ \t]+\[REDACTED[^\]]*\]/.test(source.slice(offset + fullMatch.length))
+          /^x-access-$/i.test(source.slice(Math.max(0, offset - 9), offset)) &&
+          /^token:$/i.test(prefix)
+        ) {
+          const atIdx = unquotedVal.indexOf('@');
+          if (atIdx !== -1 && isValidUppercaseRedactedPlaceholder(unquotedVal.slice(0, atIdx))) {
+            return fullMatch;
+          }
+        }
+        const trailingSlice = source.slice(offset + fullMatch.length);
+        const trailingTokenMatch = /^[ \t]+(\[[^\]]+\][^\s'"`,;}\])\r\n]*)/.exec(trailingSlice);
+        const isAuthHeaderKey = /^(?:proxy[-_]?)?authorization[ \t]*[:=][ \t]*$/i.test(prefix);
+        const isSchemeWord =
+          /^(?:Bearer|Basic|Token|ApiKey|Digest|OAuth)$/i.test(unquotedVal) ||
+          (isAuthHeaderKey && /^[A-Za-z0-9_-]+$/.test(unquotedVal));
+        if (
+          isSchemeWord &&
+          trailingTokenMatch &&
+          isValidUppercaseRedactedPlaceholder(trailingTokenMatch[1]!)
         ) {
           return fullMatch;
         }
@@ -365,19 +639,18 @@ export function redactGitHubSecrets(
 
   let sanitized = stripInvisibleAndBidiChars(stripAnsiSequences(input))
     .replace(COMPLETE_PEM_PRIVATE_KEY_PATTERN, '[REDACTED_PEM_PRIVATE_KEY]')
-    .replace(TRUNCATED_PEM_PRIVATE_KEY_PATTERN, '[REDACTED_PEM_PRIVATE_KEY]')
-    .replace(X_ACCESS_TOKEN_URL_PATTERN, '$1[REDACTED]');
+    .replace(TRUNCATED_PEM_PRIVATE_KEY_PATTERN, '[REDACTED_PEM_PRIVATE_KEY]');
 
-  sanitized = redactDatabaseCredentialUris(sanitized)
-    .replace(HTTP_URL_USERINFO_PATTERN, '$1[REDACTED_CREDENTIALS]@')
-    .replace(SENSITIVE_URL_QUERY_PARAM_PATTERN, '$1[REDACTED]')
-    .replace(BEARER_BASIC_HEADER_PATTERN, '$1 [REDACTED]')
-    .replace(
-      AUTH_HEADER_PATTERN,
-      (_match, prefix: string, scheme?: string) => `${prefix}${scheme ?? ''}[REDACTED]`
-    )
-    .replace(API_KEY_HEADER_PATTERN, '$1: [REDACTED]')
-    .replace(GITHUB_TOKEN_PATTERN, '[REDACTED_GITHUB_TOKEN]');
+  sanitized = redactXAccessTokenUrls(sanitized);
+  sanitized = redactDatabaseCredentialUris(sanitized);
+  sanitized = redactHttpUrlUserinfo(sanitized);
+  sanitized = redactSensitiveUrlQueryParams(sanitized);
+  sanitized = redactBearerBasicHeaders(sanitized);
+  sanitized = redactAuthorizationHeaders(sanitized);
+  sanitized = redactApiKeyHeaders(sanitized).replace(
+    GITHUB_TOKEN_PATTERN,
+    '[REDACTED_GITHUB_TOKEN]'
+  );
 
   for (const secret of expandSecretVariants(extraSecrets)) {
     sanitized = sanitized.replace(new RegExp(escapeRegExp(secret), 'g'), '[REDACTED_SECRET]');
@@ -387,10 +660,10 @@ export function redactGitHubSecrets(
     .replace(WEBHOOK_SECRET_PATTERN, '[REDACTED_WEBHOOK_SECRET]')
     .replace(STANDALONE_JWT_PATTERN, '[REDACTED_JWT]')
     .replace(AWS_ACCESS_KEY_PATTERN, '[REDACTED_AWS_KEY]')
-    .replace(KNOWN_PROVIDER_SECRET_PATTERN, '[REDACTED_SECRET]')
-    .replace(AZURE_CONN_SECRET_PATTERN, '$1=[REDACTED_SECRET]')
-    .replace(CURL_USER_FLAG_PATTERN, '$1[REDACTED_CREDENTIALS]$3');
+    .replace(KNOWN_PROVIDER_SECRET_PATTERN, '[REDACTED_SECRET]');
 
+  sanitized = redactAzureConnectionSecrets(sanitized);
+  sanitized = redactCurlUserFlags(sanitized);
   sanitized = redactStructuredSecretAssignments(sanitized);
 
   return sanitized;
@@ -423,19 +696,11 @@ export function sanitizeEvidenceExcerpt(input: string, maxLength: number): strin
 
 const SENSITIVE_PATTERN_CHECKS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY/i,
-  X_ACCESS_TOKEN_URL_PATTERN,
-  HTTP_URL_USERINFO_PATTERN,
-  SENSITIVE_URL_QUERY_PARAM_PATTERN,
-  BEARER_BASIC_HEADER_PATTERN,
-  AUTH_HEADER_PATTERN,
-  API_KEY_HEADER_PATTERN,
   GITHUB_TOKEN_PATTERN,
   WEBHOOK_SECRET_PATTERN,
   STANDALONE_JWT_PATTERN,
   AWS_ACCESS_KEY_PATTERN,
   KNOWN_PROVIDER_SECRET_PATTERN,
-  AZURE_CONN_SECRET_PATTERN,
-  CURL_USER_FLAG_PATTERN,
 ];
 
 /**
@@ -455,10 +720,18 @@ export function containsSensitiveSecretPattern(value: unknown): boolean {
     }
     pattern.lastIndex = 0;
   }
-  if (redactDatabaseCredentialUris(normalized) !== normalized) {
-    return true;
-  }
-  if (redactStructuredSecretAssignments(normalized) !== normalized) {
+  if (
+    redactXAccessTokenUrls(normalized) !== normalized ||
+    redactDatabaseCredentialUris(normalized) !== normalized ||
+    redactHttpUrlUserinfo(normalized) !== normalized ||
+    redactSensitiveUrlQueryParams(normalized) !== normalized ||
+    redactBearerBasicHeaders(normalized) !== normalized ||
+    redactAuthorizationHeaders(normalized) !== normalized ||
+    redactApiKeyHeaders(normalized) !== normalized ||
+    redactAzureConnectionSecrets(normalized) !== normalized ||
+    redactCurlUserFlags(normalized) !== normalized ||
+    redactStructuredSecretAssignments(normalized) !== normalized
+  ) {
     return true;
   }
   return false;
