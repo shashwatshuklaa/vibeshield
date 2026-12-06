@@ -1,5 +1,6 @@
 import { Schema } from 'mongoose';
 import {
+  hasUnsafeUnicodeOrControl,
   isSafeRepositoryRelativePath,
   isSafeScannerIdentifier,
   isSha256Hex,
@@ -9,22 +10,17 @@ import {
   type FindingLocation,
   type ScannerIdentity,
 } from '@vibeshield/types';
+import { containsSensitiveSecretPattern } from '../utils/redaction.js';
 
 export const FINDING_INLINE_SECRET_REGEX =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_=-]{10,}|github_pat_[A-Za-z0-9_]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,})\b|rediss?:\/\/[^\s@]+@|mongodb(?:\+srv)?:\/\/[^\s@]+@|\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}\b/i;
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_=-]{10,}|github_pat_[A-Za-z0-9_]{16,}|whsec_[A-Za-z0-9+/=_-]{10,}|(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AIPA|ANPA|ANVA|APKA|AROA|ASCA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,})\b|eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}|(?:rediss?|mongodb(?:\+srv)?|postgres(?:ql)?|mysql|mariadb|amqps?):\/\/[^\s@]+@|\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}\b/i;
 
 export function hasControlCharacter(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
+  return hasUnsafeUnicodeOrControl(value);
 }
 
 export function containsPlaintextSecretPattern(value: unknown): boolean {
-  return typeof value === 'string' && FINDING_INLINE_SECRET_REGEX.test(value);
+  return containsSensitiveSecretPattern(value);
 }
 
 export function isPositiveInt(value: unknown): boolean {
@@ -172,9 +168,10 @@ export const findingEvidenceSchema: Schema<FindingEvidenceAttributes> =
             value === null ||
             (typeof value === 'string' &&
               value.length <= MAX_EVIDENCE_EXCERPT_LENGTH &&
-              !value.includes('\0') &&
+              !hasUnsafeUnicodeOrControl(value, { allowNewlinesAndTabs: true }) &&
               !containsPlaintextSecretPattern(value)),
-          message: 'Evidence excerpt exceeds bounds or contains an unredacted secret pattern',
+          message:
+            'Evidence excerpt exceeds bounds or contains unsafe control characters or unredacted secrets',
         },
       },
       digestSha256: {

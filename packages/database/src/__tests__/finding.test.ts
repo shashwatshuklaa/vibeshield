@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import mongoose from 'mongoose';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -14,16 +15,22 @@ import {
 } from '@vibeshield/types';
 import {
   cancelScanWithLease,
+  containsSensitiveSecretPattern,
   failScanWithLease,
   isValidBranchKey,
   isValidScanLifecycleTransition,
   normalizeBranchKey,
+  normalizeSafeHttpsReferenceUrl,
   persistScanFindingsWithLease,
+  redactAndBoundText,
+  redactGitHubSecrets,
   releaseScanLeaseForRetry,
+  sanitizeEvidenceExcerpt,
   ScanDispatchOutboxModel,
   ScanFindingOccurrenceModel,
   ScanLifecycleError,
   ScanModel,
+  stripAnsiAndUnsafeControls,
   toPublicScanRecord,
   updateScanScannerStagesWithLease,
   VulnerabilityFindingModel,
@@ -302,14 +309,42 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
         leaseToken,
         findings: [
           makeValidPersistenceInput({
+            title: 'Leaked AWS key AKIAIOSFODNN7EXAMPLE in code',
+          }) as never,
+        ],
+      })
+    ).rejects.toThrow(/secret/i);
+
+    await expect(
+      persistScanFindingsWithLease({
+        scanId,
+        organizationId: orgId,
+        projectId,
+        leaseToken,
+        findings: [
+          makeValidPersistenceInput({
+            references: ['https://example.com/hook?token=synthTokenValue123'],
+          }) as never,
+        ],
+      })
+    ).rejects.toThrow(/HTTPS references/i);
+
+    await expect(
+      persistScanFindingsWithLease({
+        scanId,
+        organizationId: orgId,
+        projectId,
+        leaseToken,
+        findings: [
+          makeValidPersistenceInput({
             evidence: {
-              redactedExcerpt: 'AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE',
+              redactedExcerpt: 'bad\uD800unicode',
               digestSha256: 'a'.repeat(64),
             },
           }) as never,
         ],
       })
-    ).rejects.toThrow(/unredacted secret/i);
+    ).rejects.toThrow(/malformed/i);
 
     const oversizedBatch = Array.from({ length: MAX_FINDINGS_PER_SCAN + 1 }, () =>
       makeValidPersistenceInput()
@@ -673,6 +708,262 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
         makeValidFindingDoc({ branchKey: 'refs/heads/' })
       );
       expect(badVf.validateSync()?.errors.branchKey).toBeDefined();
+    });
+  });
+
+  describe('FIND-PERSIST-004 secret redaction, Unicode sanitization, and URL validation', () => {
+    it('redacts all required synthetic secret formats deterministically and idempotently', () => {
+      const syntheticJwt =
+        'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aF91c2VyIn0.syntheticSignature12345';
+      const syntheticWhsec = 'whsec_syntheticWebhookSigningSecret987654';
+      const syntheticGh = 'ghp_syntheticGitHubPat1234567890';
+      const syntheticZeroWidthGh = 'ghp_\u200BsynthZeroWidthToken987654';
+      const syntheticPrefixGh = 'MY_ghp_syntheticPrefixedToken12345';
+      const syntheticAwsKey = 'AKIAIOSFODNN7EXAMPLE';
+      const syntheticAwsSecret = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+      const syntheticPostgres = 'postgres://dbuser:synthPgPass99@db.internal:5432/prod';
+      const syntheticMysql = 'mysql://admin:synthMysqlPass88@mysql.internal:3306/app';
+      const syntheticMongo = 'mongodb+srv://app:synthMongoPass77@cluster.example.net/db';
+      const syntheticRedis = 'rediss://:synthRedisPass66@redis.internal:6379/0';
+      const syntheticXAccess = 'https://x-access-token:synthXToken55@github.com/org/repo.git';
+      const syntheticHttpAuth = 'https://svcuser:synthHttpPass44@registry.example.com/pkg';
+      const syntheticQueryUrl =
+        'https://hooks.example.com/cb?api_key=synthApiKey33&password=synthQueryPassword22';
+      const syntheticTruncatedPem =
+        '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsyntheticTruncatedMaterialWithoutEnd';
+      const syntheticGenericAssign =
+        '{"api_key":"synthJsonApiKey11","password":"synthJsonPassword00","secret":"synthJsonSecret99"}';
+
+      const samples = [
+        `jwt=${syntheticJwt}`,
+        `whsec=${syntheticWhsec}`,
+        `gh=${syntheticGh}`,
+        `zw=${syntheticZeroWidthGh}`,
+        `pref=${syntheticPrefixGh}`,
+        `AWS_ACCESS_KEY_ID=${syntheticAwsKey}`,
+        `AWS_SECRET_ACCESS_KEY=${syntheticAwsSecret}`,
+        `pg=${syntheticPostgres}`,
+        `mysql=${syntheticMysql}`,
+        `mongo=${syntheticMongo}`,
+        `redis=${syntheticRedis}`,
+        `xacc=${syntheticXAccess}`,
+        `httpauth=${syntheticHttpAuth}`,
+        `qurl=${syntheticQueryUrl}`,
+        `auth=Authorization: Token synthBearerToken12345`,
+        `proxy=Proxy-Authorization: Basic dXNlcjpzeW50aFBhc3M=`,
+        `xapi=X-Api-Key: synthHeaderApiKey123`,
+        `curl -u svc:synthCurlPass123 https://api.example.com`,
+        `json=${syntheticGenericAssign}`,
+        `pem=${syntheticTruncatedPem}`,
+      ];
+
+      for (const sample of samples) {
+        const once = redactGitHubSecrets(sample);
+        const twice = redactGitHubSecrets(once);
+        expect(twice).toBe(once);
+        expect(containsSensitiveSecretPattern(once)).toBe(false);
+      }
+
+      const combined = redactGitHubSecrets(samples.join(' | '));
+      for (const secretFragment of [
+        syntheticJwt,
+        'syntheticSignature12345',
+        syntheticWhsec,
+        syntheticGh,
+        'synthZeroWidthToken987654',
+        'syntheticPrefixedToken12345',
+        syntheticAwsKey,
+        syntheticAwsSecret,
+        'synthPgPass99',
+        'synthMysqlPass88',
+        'synthMongoPass77',
+        'synthRedisPass66',
+        'synthXToken55',
+        'synthHttpPass44',
+        'synthApiKey33',
+        'synthQueryPassword22',
+        'synthBearerToken12345',
+        'dXNlcjpzeW50aFBhc3M=',
+        'synthHeaderApiKey123',
+        'synthCurlPass123',
+        'synthJsonApiKey11',
+        'synthJsonPassword00',
+        'synthJsonSecret99',
+        'MIIEowIBAAKCAQEAsyntheticTruncatedMaterialWithoutEnd',
+      ]) {
+        expect(combined).not.toContain(secretFragment);
+      }
+    });
+
+    it('sanitizes ANSI/OSC escapes, C0/C1 controls, bidi overrides, and zero-width chars while preserving international text', () => {
+      const dirty =
+        '\x1b[31mError:\x1b[0m \x1b]8;;https://evil.test\x07click\x1b]8;;\x07\x9b2J \u202Eevil\u2066 \u200Bcafé 日本語 Привет 🔒\r\n\tline2';
+      const cleaned = sanitizeEvidenceExcerpt(dirty, MAX_EVIDENCE_EXCERPT_LENGTH);
+      expect(cleaned).toBe('Error: click evil café 日本語 Привет 🔒\n\tline2');
+      expect(cleaned).not.toContain('\x1b');
+      expect(cleaned).not.toContain('\x9b');
+      expect(cleaned).not.toContain('\u202E');
+      expect(cleaned).not.toContain('\u2066');
+      expect(cleaned).not.toContain('\u200B');
+
+      const singleLine = stripAnsiAndUnsafeControls('Line1\nLine2\x1b[31m!\x1b[0m', {
+        allowNewlinesAndTabs: false,
+      });
+      expect(singleLine).toBe('Line1 Line2!');
+    });
+
+    it('redacts secrets spanning truncation boundaries without leaving partial secret fragments or split surrogates', () => {
+      const prefix = 'A'.repeat(492);
+      const spanningSecret = 'whsec_spanningBoundarySecretValue123456';
+      const bounded = redactAndBoundText(`${prefix}${spanningSecret}`, 500);
+      expect(bounded.length).toBeLessThanOrEqual(500);
+      expect(bounded).not.toContain('whsec_');
+      expect(bounded).not.toContain('spanningBoundarySecretValue123456');
+
+      // Surrogate pair right at boundary 500 must not leave a lone high surrogate
+      const emojiBoundary = `${'a'.repeat(499)}🔒tail`;
+      const sliced = redactAndBoundText(emojiBoundary, 500);
+      expect(sliced).toBe('a'.repeat(499));
+    });
+
+    it('rejects unsafe HTTPS reference URLs (credentials, sensitive query/fragment params, controls, whitespace, backslashes)', () => {
+      expect(normalizeSafeHttpsReferenceUrl('https://cwe.mitre.org/data/definitions/89.html')).toBe(
+        'https://cwe.mitre.org/data/definitions/89.html'
+      );
+      expect(normalizeSafeHttpsReferenceUrl('http://example.com/advisory')).toBeNull();
+      expect(normalizeSafeHttpsReferenceUrl('https://user:pass@example.com/advisory')).toBeNull();
+      expect(normalizeSafeHttpsReferenceUrl('https://user@example.com/advisory')).toBeNull();
+      expect(
+        normalizeSafeHttpsReferenceUrl('https://example.com/advisory?token=abc123')
+      ).toBeNull();
+      expect(
+        normalizeSafeHttpsReferenceUrl('https://example.com/advisory?X-Amz-Signature=deadbeef')
+      ).toBeNull();
+      expect(
+        normalizeSafeHttpsReferenceUrl('https://example.com/advisory#access_token=abc123')
+      ).toBeNull();
+      expect(
+        normalizeSafeHttpsReferenceUrl('https://example.com/ghp_syntheticGitHubPat1234567890')
+      ).toBeNull();
+      expect(normalizeSafeHttpsReferenceUrl('https://example.com/a\nb')).toBeNull();
+      expect(normalizeSafeHttpsReferenceUrl('https://example.com/a\tb')).toBeNull();
+      expect(normalizeSafeHttpsReferenceUrl('\x01https://example.com/a')).toBeNull();
+      expect(normalizeSafeHttpsReferenceUrl('https://evil.com\\@trusted.com')).toBeNull();
+      expect(normalizeSafeHttpsReferenceUrl('https://example.com/\u202Eabc')).toBeNull();
+    });
+
+    it('computes digestSha256 strictly over post-redaction content and prevents raw secret persistence in both models', async () => {
+      const orgId = new mongoose.Types.ObjectId().toString();
+      const projectId = new mongoose.Types.ObjectId().toString();
+      const scanId = new mongoose.Types.ObjectId().toString();
+      const leaseToken = 'valid_lease_token_1234567890';
+      const now = new Date();
+      const rawSecret = 'ghp_syntheticPersistedSecret123456';
+      const rawExcerpt = `\x1b[31mconst tok = "${rawSecret}";\x1b[0m`;
+      const expectedSanitized = 'const tok = "[REDACTED_GITHUB_TOKEN]";';
+      const expectedDigest = createHash('sha256').update(expectedSanitized, 'utf8').digest('hex');
+
+      const session = {
+        inTransaction: () => true,
+      } as unknown as mongoose.ClientSession;
+      vi.spyOn(mongoose, 'startSession').mockResolvedValueOnce({
+        withTransaction: async (fn: () => Promise<unknown>) => await fn(),
+        endSession: async () => undefined,
+        inTransaction: () => true,
+      } as never);
+
+      const scanDoc = new ScanModel({
+        _id: new mongoose.Types.ObjectId(scanId),
+        organizationId: new mongoose.Types.ObjectId(orgId),
+        projectId: new mongoose.Types.ObjectId(projectId),
+        repositoryConnectionId: new mongoose.Types.ObjectId(),
+        githubInstallationId: 1001,
+        githubRepositoryId: 2002,
+        requestedRef: 'main',
+        resolvedCommitSha: 'a'.repeat(40),
+        triggerSource: ScanTriggerSourceValue.MANUAL,
+        status: ScanLifecycleStatusValue.IN_PROGRESS,
+        isActive: true,
+        attemptCount: 1,
+        maxAttempts: 3,
+        cancellation: { requestedAt: null },
+        lease: {
+          workerId: 'worker-1',
+          token: leaseToken,
+          acquiredAt: now,
+          heartbeatAt: now,
+          expiresAt: new Date(now.getTime() + 60_000),
+        },
+        acquisition: {
+          resolvedCommitSha: 'a'.repeat(40),
+          compressedArchiveBytes: 100,
+          extractedBytes: 200,
+          extractedFileCount: 2,
+          acquisitionCompletedAt: now,
+        },
+        inProgressAt: now,
+        startedAt: now,
+      });
+
+      vi.spyOn(ScanModel, 'findOne').mockReturnValueOnce({
+        select: () => ({ session: async () => scanDoc }),
+      } as never);
+      vi.spyOn(ScanFindingOccurrenceModel, 'deleteMany').mockResolvedValueOnce({
+        deletedCount: 0,
+      } as never);
+      vi.spyOn(ScanFindingOccurrenceModel, 'find').mockReturnValueOnce({
+        select: () => ({ session: () => ({ lean: async () => [] }) }),
+      } as never);
+      const vfBulkSpy = vi
+        .spyOn(VulnerabilityFindingModel, 'bulkWrite')
+        .mockResolvedValueOnce({} as never);
+      vi.spyOn(VulnerabilityFindingModel, 'find').mockReturnValueOnce({
+        select: () => ({
+          session: () => ({
+            lean: async () => [{ _id: new mongoose.Types.ObjectId(), fingerprint: 'a'.repeat(64) }],
+          }),
+        }),
+      } as never);
+      const occBulkSpy = vi
+        .spyOn(ScanFindingOccurrenceModel, 'bulkWrite')
+        .mockResolvedValueOnce({} as never);
+      vi.spyOn(ScanFindingOccurrenceModel, 'aggregate').mockReturnValueOnce({
+        session: async () => [{ _id: Severity.HIGH, count: 1 }],
+      } as never);
+      vi.spyOn(ScanModel, 'findOneAndUpdate').mockResolvedValueOnce(scanDoc as never);
+
+      // Even if caller supplies a digest of the raw secret, it MUST be replaced with post-redaction digest
+      const rawDigest = createHash('sha256').update(rawExcerpt, 'utf8').digest('hex');
+      const res = await persistScanFindingsWithLease(
+        {
+          scanId,
+          organizationId: orgId,
+          projectId,
+          leaseToken,
+          findings: [
+            makeValidPersistenceInput({
+              evidence: {
+                redactedExcerpt: rawExcerpt,
+                digestSha256: rawDigest,
+              },
+            }) as never,
+          ],
+          now,
+        },
+        session
+      );
+
+      expect(res.status).toBe('PERSISTED');
+      const vfSerialized = JSON.stringify(vfBulkSpy.mock.calls[0]?.[0]);
+      const occSerialized = JSON.stringify(occBulkSpy.mock.calls[0]?.[0]);
+      expect(vfSerialized).not.toContain(rawSecret);
+      expect(occSerialized).not.toContain(rawSecret);
+      expect(vfSerialized).not.toContain(rawDigest);
+      expect(occSerialized).not.toContain(rawDigest);
+      expect(vfSerialized).toContain(expectedSanitized.replace(/"/g, '\\"'));
+      expect(occSerialized).toContain(expectedSanitized.replace(/"/g, '\\"'));
+      expect(vfSerialized).toContain(expectedDigest);
+      expect(occSerialized).toContain(expectedDigest);
     });
   });
 });

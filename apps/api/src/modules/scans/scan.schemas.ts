@@ -1,33 +1,27 @@
-import { isValidObjectId } from '@vibeshield/database';
-import { SCAN_LIFECYCLE_STATUSES, SCAN_TRIGGER_SOURCES } from '@vibeshield/types';
+import { containsPlaintextSecretPattern, isValidObjectId } from '@vibeshield/database';
+import {
+  hasUnsafeUnicodeOrControl,
+  SCAN_LIFECYCLE_STATUSES,
+  SCAN_TRIGGER_SOURCES,
+} from '@vibeshield/types';
 import { z } from '@vibeshield/env';
 
 /**
  * Validates a Git reference using the same rules enforced by the ScanModel validator:
  * - Length 1–255 characters.
- * - No ASCII control characters.
+ * - No unsafe Unicode or control characters (C0/C1, bidi overrides, zero-width invisibles, lone surrogates).
  * - No path-unsafe patterns (double dots, leading/trailing slash, .lock suffix, etc.).
- * - No embedded secrets (private keys, GitHub tokens, MongoDB URIs).
+ * - No embedded secrets.
  */
 const UNSAFE_REF_CHARS_REGEX = /[\s~^:?*[\\]|\.\.|^\/|\/$|\.lock$/;
-const INLINE_SECRET_CHECK_REGEX =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_=-]{10,}|github_pat_[A-Za-z0-9_]{16,})\b|rediss?:\/\/|mongodb(?:\+srv)?:\/\//i;
-
-function hasControlCharacter(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
 
 function isValidGitRef(value: string): boolean {
   return (
     value.length >= 1 &&
     value.length <= 255 &&
-    !hasControlCharacter(value) &&
+    !hasUnsafeUnicodeOrControl(value) &&
     !UNSAFE_REF_CHARS_REGEX.test(value) &&
-    !INLINE_SECRET_CHECK_REGEX.test(value)
+    !containsPlaintextSecretPattern(value)
   );
 }
 
@@ -50,7 +44,7 @@ function safeIdentifierSchema(label: string) {
       SAFE_IDENTIFIER_REGEX,
       `${label} must be 1–128 characters: letters, digits, dots, underscores, hyphens`
     )
-    .refine((value) => !INLINE_SECRET_CHECK_REGEX.test(value), {
+    .refine((value) => !containsPlaintextSecretPattern(value), {
       message: `${label} must not contain secret or token patterns`,
     })
     .nullable()

@@ -488,5 +488,26 @@ describe('@vibeshield/security-worker Unit Tests', () => {
         code: 'NO_PROCESSOR_REGISTERED',
       });
     });
+
+    it('redacts secrets and strips ANSI escapes and newlines in worker logger messages', () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      const logger = createWorkerLogger('error', ['explicitWorkerSecret999']);
+
+      logger.error(
+        '\x1b[31mFailed\x1b[0m\n[FORGED_LINE] postgres://u:synthPgPass11@db:5432/app whsec_synthHookSecret123 explicitWorkerSecret999',
+        {
+          detail: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.synthJwtSig222',
+        }
+      );
+
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const logged = String(errorSpy.mock.calls[0]?.[0]);
+      expect(logged).not.toContain('\n');
+      expect(logged).not.toContain('\x1b');
+      expect(logged).not.toContain('synthPgPass11');
+      expect(logged).not.toContain('whsec_synthHookSecret123');
+      expect(logged).not.toContain('explicitWorkerSecret999');
+      expect(logged).not.toContain('synthJwtSig222');
+    });
   });
 });

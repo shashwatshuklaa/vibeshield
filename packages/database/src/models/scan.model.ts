@@ -19,7 +19,8 @@ import {
 } from '@vibeshield/types';
 import { redactMongoUri } from '../connection.js';
 import { getOrCreateModel } from '../utils/normalization.js';
-import { redactGitHubSecrets } from '../utils/redaction.js';
+import { redactAndBoundText } from '../utils/redaction.js';
+import { containsPlaintextSecretPattern, hasControlCharacter } from './finding-shared.js';
 
 export const MIN_SCAN_MAX_ATTEMPTS = 1;
 export const MAX_SCAN_MAX_ATTEMPTS = 20;
@@ -28,18 +29,6 @@ const REQUESTED_COMMIT_SHA_REGEX = /^[a-f0-9]{7,64}$/;
 const FULL_COMMIT_SHA_REGEX = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const SAFE_IDENTIFIER_REGEX = /^[A-Za-z0-9._-]{1,128}$/;
 const UNSAFE_REF_CHARS_REGEX = /[\s~^:?*[\\]|\.\.|^\/|\/$|\.lock$/;
-const INLINE_SECRET_CHECK_REGEX =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_=-]{10,}|github_pat_[A-Za-z0-9_]{16,})\b|rediss?:\/\/|mongodb(?:\+srv)?:\/\//i;
-
-function hasControlCharacter(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
 
 function isPositiveInt(value: unknown): boolean {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1;
@@ -56,7 +45,7 @@ function isValidGitRef(value: unknown): boolean {
     value.length <= 255 &&
     !hasControlCharacter(value) &&
     !UNSAFE_REF_CHARS_REGEX.test(value) &&
-    !INLINE_SECRET_CHECK_REGEX.test(value)
+    !containsPlaintextSecretPattern(value)
   );
 }
 
@@ -73,7 +62,7 @@ function isNullableSafeIdentifier(value: unknown): boolean {
     value === null ||
     (typeof value === 'string' &&
       SAFE_IDENTIFIER_REGEX.test(value) &&
-      !INLINE_SECRET_CHECK_REGEX.test(value))
+      !containsPlaintextSecretPattern(value))
   );
 }
 
@@ -96,8 +85,7 @@ function sanitizeNullableText(value: unknown, maxLength: number): string | null 
   if (trimmed.length === 0) {
     return null;
   }
-  const redacted = redactGitHubSecrets(redactMongoUri(trimmed));
-  return redacted.length > maxLength ? redacted.slice(0, maxLength) : redacted;
+  return redactAndBoundText(redactMongoUri(trimmed), maxLength);
 }
 
 export interface ScanWorkerLeaseAttributes {
@@ -191,7 +179,9 @@ const scanWorkerLeaseSchema = new Schema<ScanWorkerLeaseAttributes>(
       maxlength: [128, 'Worker identifier cannot exceed 128 characters'],
       validate: {
         validator: (value: unknown) =>
-          typeof value === 'string' && !INLINE_SECRET_CHECK_REGEX.test(value),
+          typeof value === 'string' &&
+          !hasControlCharacter(value) &&
+          !containsPlaintextSecretPattern(value),
         message: 'Worker identifier contains disallowed secret pattern',
       },
     },
@@ -338,7 +328,7 @@ const scanScannerStageSchema = new Schema<ScanScannerStageAttributes>(
           (typeof value === 'string' &&
             value.length >= 1 &&
             !hasControlCharacter(value) &&
-            !INLINE_SECRET_CHECK_REGEX.test(value)),
+            !containsPlaintextSecretPattern(value)),
         message: 'Scanner version contains invalid or disallowed characters',
       },
     },

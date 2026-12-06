@@ -1,4 +1,8 @@
-import { redactGitHubSecrets, redactMongoUri } from '@vibeshield/database';
+import {
+  redactGitHubSecrets,
+  redactMongoUri,
+  stripAnsiAndUnsafeControls,
+} from '@vibeshield/database';
 import type { BaseEnv } from '@vibeshield/env';
 import { formatSafeRedisError } from '@vibeshield/queue';
 
@@ -36,7 +40,8 @@ export function formatSafeWorkerMessage(
     INTERNAL_SIGNATURE_PATTERN,
     'sha256=[REDACTED_SIGNATURE]'
   );
-  return redactGitHubSecrets(redactMongoUri(signatureScrubbed), extraSecrets);
+  const redacted = redactGitHubSecrets(redactMongoUri(signatureScrubbed), extraSecrets);
+  return stripAnsiAndUnsafeControls(redacted, { allowNewlinesAndTabs: false });
 }
 
 function sanitizeContextValue(value: unknown, extraSecrets: readonly string[]): unknown {

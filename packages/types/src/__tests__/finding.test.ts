@@ -3,6 +3,8 @@ import {
   FINDING_CATEGORIES,
   FINDING_CONFIDENCES,
   FINDING_STATUSES,
+  hasLoneSurrogate,
+  hasUnsafeUnicodeOrControl,
   isSafeRepositoryRelativePath,
   isSafeScannerIdentifier,
   isSha256Hex,
@@ -16,6 +18,7 @@ import {
   MAX_FINDINGS_PER_SCAN,
   SCANNER_STAGE_STATUSES,
   Severity,
+  stripInvisibleAndBidiChars,
 } from '../index.js';
 
 describe('@vibeshield/types finding contracts & validation helpers', () => {
@@ -35,7 +38,23 @@ describe('@vibeshield/types finding contracts & validation helpers', () => {
     expect(isSafeRepositoryRelativePath('src/')).toBe(false);
     expect(isSafeRepositoryRelativePath('src/file\0.ts')).toBe(false);
     expect(isSafeRepositoryRelativePath('src/file\n.ts')).toBe(false);
+    expect(isSafeRepositoryRelativePath('src/file.ts ')).toBe(false);
+    expect(isSafeRepositoryRelativePath(' src/file.ts')).toBe(false);
+    expect(isSafeRepositoryRelativePath('src/\u202Egp.ts')).toBe(false);
+    expect(isSafeRepositoryRelativePath('src/\u200Bfile.ts')).toBe(false);
+    expect(isSafeRepositoryRelativePath('src/\u009Bfile.ts')).toBe(false);
+    expect(isSafeRepositoryRelativePath('src/\uD800file.ts')).toBe(false);
+    expect(isSafeRepositoryRelativePath('src/café/日本語.ts')).toBe(true);
     expect(isSafeRepositoryRelativePath('a'.repeat(MAX_FINDING_PATH_LENGTH + 1))).toBe(false);
+
+    expect(hasLoneSurrogate('abc\uD800')).toBe(true);
+    expect(hasLoneSurrogate('🔒')).toBe(false);
+    expect(hasUnsafeUnicodeOrControl('hello\u202Eworld')).toBe(true);
+    expect(hasUnsafeUnicodeOrControl('hello\u200Bworld')).toBe(true);
+    expect(hasUnsafeUnicodeOrControl('hello\x9b31m')).toBe(true);
+    expect(hasUnsafeUnicodeOrControl('line1\n\tline2', { allowNewlinesAndTabs: true })).toBe(false);
+    expect(hasUnsafeUnicodeOrControl('café 日本語 🔒')).toBe(false);
+    expect(stripInvisibleAndBidiChars('ghp_\u200B\u202Eabc\uFEFF')).toBe('ghp_abc');
   });
 
   it('validates SHA-256 digests, scanner identifiers, and finding enums', () => {

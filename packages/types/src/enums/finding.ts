@@ -68,14 +68,88 @@ const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/;
 const SAFE_SCANNER_NAME_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const WINDOWS_DRIVE_PREFIX_REGEX = /^[A-Za-z]:/;
 
-function hasAsciiControlCharacter(value: string): boolean {
+function isInvisibleOrBidiCode(code: number): boolean {
+  return (
+    code === 0x00ad ||
+    code === 0x034f ||
+    code === 0x061c ||
+    (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x2028 && code <= 0x202e) ||
+    (code >= 0x2060 && code <= 0x2064) ||
+    (code >= 0x2066 && code <= 0x2069) ||
+    code === 0xfeff
+  );
+}
+
+/**
+ * Returns true if the string contains any unpaired UTF-16 surrogate code unit.
+ */
+export function hasLoneSurrogate(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) {
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        return true;
+      }
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
       return true;
     }
   }
   return false;
+}
+
+/**
+ * Checks whether a string contains unsafe C0/C1 control characters, DEL, Unicode bidi
+ * controls/overrides, zero-width/invisible formatting characters, line/paragraph separators,
+ * or unpaired UTF-16 surrogates. Legitimate international characters and valid surrogate pairs
+ * are permitted.
+ */
+export function hasUnsafeUnicodeOrControl(
+  value: string,
+  options: { allowNewlinesAndTabs?: boolean } = {}
+): boolean {
+  const allowNewlinesAndTabs = options.allowNewlinesAndTabs === true;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        return true;
+      }
+      i += 1;
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+    if (code <= 0x1f) {
+      if (allowNewlinesAndTabs && (code === 0x09 || code === 0x0a)) {
+        continue;
+      }
+      return true;
+    }
+    if ((code >= 0x7f && code <= 0x9f) || isInvisibleOrBidiCode(code)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strips Unicode bidirectional controls and zero-width/invisible formatting characters while
+ * preserving normal international text, ASCII, and valid surrogate pairs.
+ */
+export function stripInvisibleAndBidiChars(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (!isInvisibleOrBidiCode(code)) {
+      out += value[i];
+    }
+  }
+  return out;
 }
 
 export function isSha256Hex(value: unknown): value is string {
@@ -91,7 +165,8 @@ export function isSafeRepositoryRelativePath(value: unknown): value is string {
     typeof value !== 'string' ||
     value.length === 0 ||
     value.length > MAX_FINDING_PATH_LENGTH ||
-    hasAsciiControlCharacter(value) ||
+    value !== value.trim() ||
+    hasUnsafeUnicodeOrControl(value) ||
     value.includes('\\') ||
     WINDOWS_DRIVE_PREFIX_REGEX.test(value) ||
     value.startsWith('/') ||
@@ -103,7 +178,13 @@ export function isSafeRepositoryRelativePath(value: unknown): value is string {
 
   const segments = value.split('/');
   for (const segment of segments) {
-    if (segment.length === 0 || segment === '.' || segment === '..') {
+    const trimmedSegment = segment.trim();
+    if (
+      segment.length === 0 ||
+      trimmedSegment.length === 0 ||
+      trimmedSegment === '.' ||
+      trimmedSegment === '..'
+    ) {
       return false;
     }
   }

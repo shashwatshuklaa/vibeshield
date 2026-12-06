@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto';
 import type { ClientSession, Types } from 'mongoose';
 import {
   FindingConfidenceValue,
   FindingStatusValue,
+  hasLoneSurrogate,
   isSafeRepositoryRelativePath,
   isSafeScannerIdentifier,
   isSha256Hex,
@@ -41,6 +43,7 @@ import { ScanFindingOccurrenceModel } from '../models/scan-finding-occurrence.mo
 import { ScanModel, type ScanScannerStageAttributes } from '../models/scan.model.js';
 import { VulnerabilityFindingModel } from '../models/vulnerability-finding.model.js';
 import { isValidObjectId, normalizeBranchKey } from '../utils/normalization.js';
+import { normalizeSafeHttpsReferenceUrl, sanitizeEvidenceExcerpt } from '../utils/redaction.js';
 import { toPublicScanRecord } from './scan-lifecycle.js';
 import { constantTimeTokenMatch, ScanLifecycleError } from './scan-shared.js';
 
@@ -190,18 +193,6 @@ function mergeDuplicateFindings(
   };
 }
 
-function isValidHttpsUrl(value: unknown): value is string {
-  if (typeof value !== 'string' || value.length === 0 || value.length > 500) {
-    return false;
-  }
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
-  } catch {
-    return false;
-  }
-}
-
 function validateAndNormalizeFinding(
   raw: NormalizedFindingPersistenceInput,
   index: number
@@ -342,14 +333,21 @@ function validateAndNormalizeFinding(
         typeof excerpt !== 'string' ||
         excerpt.length > MAX_EVIDENCE_EXCERPT_LENGTH ||
         excerpt.includes('\0') ||
-        containsPlaintextSecretPattern(excerpt)
+        hasLoneSurrogate(excerpt)
       ) {
         throw new ScanLifecycleError(
-          `Finding at index ${index} evidence excerpt exceeds ${MAX_EVIDENCE_EXCERPT_LENGTH} chars or contains an unredacted secret`,
+          `Finding at index ${index} evidence excerpt exceeds ${MAX_EVIDENCE_EXCERPT_LENGTH} chars or contains malformed characters`,
           'INVALID_FINDING_INPUT'
         );
       }
-      redactedExcerpt = excerpt;
+      const sanitizedExcerpt = sanitizeEvidenceExcerpt(excerpt, MAX_EVIDENCE_EXCERPT_LENGTH);
+      if (containsPlaintextSecretPattern(sanitizedExcerpt)) {
+        throw new ScanLifecycleError(
+          `Finding at index ${index} evidence excerpt contains an unredacted secret`,
+          'INVALID_FINDING_INPUT'
+        );
+      }
+      redactedExcerpt = sanitizedExcerpt;
     }
     if (raw.evidence.digestSha256 !== undefined && raw.evidence.digestSha256 !== null) {
       const digest =
@@ -362,8 +360,13 @@ function validateAndNormalizeFinding(
           'INVALID_FINDING_INPUT'
         );
       }
-      digestSha256 = digest;
     }
+    // Always compute digestSha256 strictly over the post-redaction canonical excerpt so
+    // raw unredacted secrets are never hashed and exposed as an offline oracle.
+    digestSha256 =
+      redactedExcerpt !== null
+        ? createHash('sha256').update(redactedExcerpt, 'utf8').digest('hex')
+        : null;
   }
 
   const rawCweIds = raw.cweIds ?? [];
@@ -391,15 +394,22 @@ function validateAndNormalizeFinding(
   }
 
   const rawReferences = raw.references ?? [];
-  if (
-    !Array.isArray(rawReferences) ||
-    rawReferences.length > MAX_FINDING_REFERENCES ||
-    rawReferences.some((ref) => !isValidHttpsUrl(ref))
-  ) {
+  if (!Array.isArray(rawReferences) || rawReferences.length > MAX_FINDING_REFERENCES) {
     throw new ScanLifecycleError(
       `Finding at index ${index} has invalid HTTPS references`,
       'INVALID_FINDING_INPUT'
     );
+  }
+  const normalizedReferences: string[] = [];
+  for (const ref of rawReferences) {
+    const normalized = normalizeSafeHttpsReferenceUrl(ref);
+    if (normalized === null) {
+      throw new ScanLifecycleError(
+        `Finding at index ${index} has invalid or unsafe HTTPS references`,
+        'INVALID_FINDING_INPUT'
+      );
+    }
+    normalizedReferences.push(normalized);
   }
 
   return {
@@ -413,7 +423,7 @@ function validateAndNormalizeFinding(
     description,
     cweIds: Array.from(new Set(rawCweIds)).sort(compareStringsLexical),
     cveIds: Array.from(new Set(rawCveIds)).sort(compareStringsLexical),
-    references: Array.from(new Set(rawReferences)).sort(compareStringsLexical),
+    references: Array.from(new Set(normalizedReferences)).sort(compareStringsLexical),
     location: {
       filePath,
       startLine,

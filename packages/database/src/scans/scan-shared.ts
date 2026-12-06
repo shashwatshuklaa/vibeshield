@@ -8,7 +8,7 @@ import {
   type ScanDispatchOutboxAttributes,
 } from '../models/scan-dispatch-outbox.model.js';
 import { isValidObjectId } from '../utils/normalization.js';
-import { redactGitHubSecrets } from '../utils/redaction.js';
+import { redactGitHubSecrets, stripAnsiAndUnsafeControls } from '../utils/redaction.js';
 
 export const MAX_DISPATCH_GENERATION = 1_000_000;
 export {
@@ -20,7 +20,11 @@ export class ScanLifecycleError extends Error {
   public readonly code: string;
 
   constructor(message: string, code = 'SCAN_LIFECYCLE_ERROR') {
-    super(redactGitHubSecrets(redactMongoUri(message)));
+    super(
+      stripAnsiAndUnsafeControls(redactGitHubSecrets(redactMongoUri(message)), {
+        allowNewlinesAndTabs: false,
+      })
+    );
     this.name = 'ScanLifecycleError';
     this.code = code;
   }

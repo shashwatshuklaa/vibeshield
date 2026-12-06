@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import mongoose from 'mongoose';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -2278,6 +2279,114 @@ describe.skipIf(!REPLICA_URI)(
         'refs/pull/123/head',
         'refs/tags/v1.0',
       ]);
+    });
+
+    it('enforces FIND-PERSIST-004: actively redacts mixed secrets and ANSI/bidi controls in excerpt, computes post-redaction digestSha256, and prevents raw secret persistence in both models', async () => {
+      const t0 = new Date('2026-04-10T14:00:00.000Z');
+      const { scan, leaseToken } = await createInProgressScan(t0);
+      const fp = 'f'.repeat(64);
+      const rawJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.syntheticJwtSignature999';
+      const rawWhsec = 'whsec_syntheticIntegrationSecret888';
+      const rawPostgres = 'postgres://app:synthIntPgPass777@db.internal:5432/prod';
+      const rawZeroWidthGh = 'ghp_\u200BsynthIntZwGh666555';
+      const rawExcerpt = `\x1b[31mjwt=${rawJwt} whsec=${rawWhsec}\u202E ${rawPostgres} ${rawZeroWidthGh}\x1b[0m`;
+      const callerRawDigest = createHash('sha256').update(rawExcerpt, 'utf8').digest('hex');
+
+      const res = await persistScanFindingsWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken,
+        findings: [
+          makeFindingInput({
+            fingerprint: fp,
+            title: 'Hardcoded credential exposure <script>alert(1)</script>',
+            description: 'Sensitive credential material detected in source.',
+            references: ['https://cwe.mitre.org/data/definitions/798.html'],
+            evidence: {
+              redactedExcerpt: rawExcerpt,
+              digestSha256: callerRawDigest,
+            },
+          }),
+        ] as never,
+        now: t0,
+      });
+
+      expect(res.status).toBe('PERSISTED');
+
+      const [vf, occ] = await Promise.all([
+        VulnerabilityFindingModel.findOne({
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: fp,
+        }).lean(),
+        ScanFindingOccurrenceModel.findOne({
+          organizationId: orgA,
+          scanId: scan.id,
+          fingerprint: fp,
+        }).lean(),
+      ]);
+
+      expect(vf).not.toBeNull();
+      expect(occ).not.toBeNull();
+      expect(vf?.evidence?.redactedExcerpt).toBe(occ?.evidence?.redactedExcerpt);
+      expect(vf?.evidence?.digestSha256).toBe(occ?.evidence?.digestSha256);
+
+      const expectedPostRedactionDigest = createHash('sha256')
+        .update(vf!.evidence!.redactedExcerpt!, 'utf8')
+        .digest('hex');
+      expect(vf?.evidence?.digestSha256).toBe(expectedPostRedactionDigest);
+      expect(vf?.evidence?.digestSha256).not.toBe(callerRawDigest);
+
+      const vfJson = JSON.stringify(vf);
+      const occJson = JSON.stringify(occ);
+      for (const secretFragment of [
+        rawJwt,
+        'syntheticJwtSignature999',
+        rawWhsec,
+        'synthIntPgPass777',
+        'synthIntZwGh666555',
+        '\x1b',
+        '\u202E',
+        '\u200B',
+      ]) {
+        expect(vfJson).not.toContain(secretFragment);
+        expect(occJson).not.toContain(secretFragment);
+      }
+
+      // Rejects unsafe references, bidi filePath, and unredacted secret in title without mutating DB
+      await expect(
+        persistScanFindingsWithLease({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken,
+          findings: [
+            makeFindingInput({
+              fingerprint: '1'.repeat(64),
+              references: ['https://example.com/cb?api_key=synthQuerySecret123'],
+            }),
+          ] as never,
+          now: t0,
+        })
+      ).rejects.toThrow(/HTTPS references/i);
+
+      await expect(
+        persistScanFindingsWithLease({
+          scanId: scan.id,
+          organizationId: orgA,
+          projectId: projectA1,
+          leaseToken,
+          findings: [
+            makeFindingInput({
+              fingerprint: '1'.repeat(64),
+              location: { filePath: 'src/\u202Eapp.ts', startLine: 1 },
+            }),
+          ] as never,
+          now: t0,
+        })
+      ).rejects.toThrow(/filePath/i);
     });
   }
 );
