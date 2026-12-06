@@ -11,26 +11,42 @@ const COMPLETE_PEM_PRIVATE_KEY_PATTERN =
 const TRUNCATED_PEM_PRIVATE_KEY_PATTERN =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?:\s+BLOCK)?-----[\s\S]*/gi;
 
-const X_ACCESS_TOKEN_URL_PATTERN = /(x-access-token:)(?!\[REDACTED\])[^\s@'"`<>]+/gi;
+const REDACTED_PLACEHOLDER_BODY = '\\[REDACTED(?:_[A-Z0-9_]+)?\\]';
+
+const X_ACCESS_TOKEN_URL_PATTERN = new RegExp(
+  `(x-access-token:)(?!${REDACTED_PLACEHOLDER_BODY})[^\\s@'"\`<>]+`,
+  'gi'
+);
 
 // Matches HTTP/HTTPS authority credentials (both `user:pass@` and username-only `token@`)
 // without matching `@` inside path, query, or fragment segments.
-const HTTP_URL_USERINFO_PATTERN =
-  /(https?:\/\/)(?!x-access-token:\[REDACTED\]@)(?!\[REDACTED_CREDENTIALS\]@(?![^/\s'"`<>?#]*@))([^/\s'"`<>?#]+@)/gi;
+const HTTP_URL_USERINFO_PATTERN = new RegExp(
+  `(https?:\\/\\/)(?!x-access-token:${REDACTED_PLACEHOLDER_BODY}@)(?!${REDACTED_PLACEHOLDER_BODY}@(?![^/\\s'"\`<>?#]*@))([^/\\s'"\`<>?#]+@)`,
+  'gi'
+);
 
 const DATABASE_URI_CANDIDATE_PATTERN =
   /\b(mongodb(?:\+srv)?|rediss?|postgres(?:ql)?|mysql|mariadb|amqps?|mssql|sqlserver|cockroachdb|clickhouse|neo4j(?:\+s)?|oracle|s?ftps?):\/\/([^\s'"`<>]+)/gi;
 
-const SENSITIVE_URL_QUERY_PARAM_PATTERN =
-  /([?&#](?:access_token|refresh_token|id_token|api_?key|client_secret|password|passwd|pwd|webhook_secret|signing_secret|secret|token|auth(?:orization)?|sig(?:nature)?|x-amz-signature|x-amz-credential|x-amz-security-token|sas)=)(?!\[REDACTED\])([^&\s'"`<>#]+)/gi;
+const SENSITIVE_URL_QUERY_PARAM_PATTERN = new RegExp(
+  `([?&#](?:access_token|refresh_token|id_token|api_?key|client_secret|password|passwd|pwd|webhook_secret|signing_secret|secret|token|auth(?:orization)?|sig(?:nature)?|x-amz-signature|x-amz-credential|x-amz-security-token|sas)=)(?!${REDACTED_PLACEHOLDER_BODY})([^&\\s'"\`<>#]+)`,
+  'gi'
+);
 
-const BEARER_BASIC_HEADER_PATTERN = /\b(Bearer|Basic)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{6,}/gi;
+const BEARER_BASIC_HEADER_PATTERN = new RegExp(
+  `\\b(Bearer|Basic)[ \\t]+(?!${REDACTED_PLACEHOLDER_BODY})[A-Za-z0-9._~+/=-]{6,}`,
+  'gi'
+);
 
-const AUTH_HEADER_PATTERN =
-  /\b((?:Proxy-)?Authorization\s*:\s*)(?!(?:[A-Za-z0-9_-]+\s+)?\[REDACTED[^\]]*\])(?:([A-Za-z0-9_-]+\s+)([^\r\n'"`;]{6,})|([^\s\r\n'"`;]{6,}))/gi;
+const AUTH_HEADER_PATTERN = new RegExp(
+  `\\b((?:Proxy-)?Authorization[ \\t]*:[ \\t]*)(?!(?:[A-Za-z0-9_-]+[ \\t]+)?${REDACTED_PLACEHOLDER_BODY})(?:([A-Za-z0-9_-]+[ \\t]+)([^\\r\\n'"\`;]{2,})|([^\\s\\r\\n'"\`;]{4,})(?![ \\t]+[^\\s\\r\\n'"\`;]))`,
+  'gi'
+);
 
-const API_KEY_HEADER_PATTERN =
-  /\b(X-Api-Key|X-Auth-Token|Private-Token)\s*:\s*(?!\[REDACTED\])([^\s\r\n'"`;]{6,})/gi;
+const API_KEY_HEADER_PATTERN = new RegExp(
+  `\\b(X-Api-Key|X-Auth-Token|Private-Token)[ \\t]*:[ \\t]*(?!${REDACTED_PLACEHOLDER_BODY})([^\\s\\r\\n'"\`;]{4,})`,
+  'gi'
+);
 
 const GITHUB_TOKEN_PATTERN =
   /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_=-]{10,}(?:\.[A-Za-z0-9_=-]+)*|github_pat_[A-Za-z0-9_]{16,})(?![A-Za-z0-9])/g;
@@ -46,11 +62,15 @@ const AWS_ACCESS_KEY_PATTERN =
 const KNOWN_PROVIDER_SECRET_PATTERN =
   /(?<![A-Za-z0-9])(?:xox[baprs]-[A-Za-z0-9-]{10,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|ya29\.[0-9A-Za-z_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|hvs\.[A-Za-z0-9_-]{16,}|dop_v1_[a-f0-9]{32,})(?![A-Za-z0-9])/g;
 
-const AZURE_CONN_SECRET_PATTERN =
-  /\b(AccountKey|SharedAccessKey|SharedAccessSignature)\s*=\s*(?!\[REDACTED)([^;\s'"]{8,})/gi;
+const AZURE_CONN_SECRET_PATTERN = new RegExp(
+  `\\b(AccountKey|SharedAccessKey|SharedAccessSignature)[ \\t]*=[ \\t]*(?!${REDACTED_PLACEHOLDER_BODY})([^;\\s'"]{8,})`,
+  'gi'
+);
 
-const CURL_USER_FLAG_PATTERN =
-  /(\bcurl\b[^\r\n]*?\s(?:-u|--user)\s+['"]?)(?!\[REDACTED_CREDENTIALS\])([^:\s'"]+:[^\s'"]+)(['"]?)/gi;
+const CURL_USER_FLAG_PATTERN = new RegExp(
+  `(\\bcurl\\b[^\\r\\n]*?\\s(?:-u|--user)\\s+['"]?)(?!${REDACTED_PLACEHOLDER_BODY})([^:\\s'"]+:[^\\s'"]+)(['"]?)`,
+  'gi'
+);
 
 const SENSITIVE_ASSIGNMENT_KEY_LIST =
   'aws_secret_access_key|aws_session_token|private_key(?:_id)?|client_secret|webhook_secret|signing_secret|api_?key|access_?token|refresh_?token|auth_?token|bearer_?token|secret_?key|proxy[-_]?authorization|authorization|x[-_]api[-_]key|x[-_]auth[-_]token|private[-_]token|password|passwd|pwd|secret|token|credential';
@@ -219,8 +239,8 @@ function isAlreadyRedactedOrSafePlaceholder(rawValue: string): boolean {
     return true;
   }
   return (
-    /^(?:[a-z0-9-]{1,16}[:_])?\[REDACTED[^\]]*\]$/i.test(trimmed) ||
-    /^(?:Bearer|Basic|Token)\s+\[REDACTED\]$/i.test(trimmed) ||
+    /^(?:[a-z0-9-]{1,16}[:_])?\[REDACTED(?:_[A-Z0-9_]+)?\]$/i.test(trimmed) ||
+    /^(?:Bearer|Basic|Token|Digest|ApiKey)[ \t]+\[REDACTED(?:_[A-Z0-9_]+)?\]$/i.test(trimmed) ||
     /^(?:null|true|false|undefined)$/i.test(trimmed) ||
     /^(?:process\.env\.|env\.|\$\{|<[A-Z0-9_]+>)/i.test(trimmed)
   );

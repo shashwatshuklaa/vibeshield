@@ -1117,5 +1117,77 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
       expect(scanDocWithErr.failureMessage).not.toContain('\x1b');
       expect(scanDocWithErr.failureMessage).not.toContain('synthAnsiCsiToken123456');
     });
+
+    it('remediates FIND-REAUDIT2-001 and FIND-REAUDIT2-002: short Auth/API-key headers and multi-pass placeholder idempotency', () => {
+      // FIND-REAUDIT2-001: short unquoted Authorization / Proxy-Authorization credentials (<6 chars)
+      // must redact the credential while preserving the scheme keyword (and handle longer credentials)
+      const shortAuthCases: Array<[string, string, string]> = [
+        ['Authorization: Bearer abcd', 'Authorization: Bearer [REDACTED]', 'abcd'],
+        ['Authorization: Basic 1234', 'Authorization: Basic [REDACTED]', '1234'],
+        ['Proxy-Authorization: Digest 12345', 'Proxy-Authorization: Digest [REDACTED]', '12345'],
+        ['Authorization: Token 1234', 'Authorization: Token [REDACTED]', '1234'],
+        ['Authorization: ApiKey ab12', 'Authorization: ApiKey [REDACTED]', 'ab12'],
+        [
+          'Authorization: Bearer longerSyntheticSecret123',
+          'Authorization: Bearer [REDACTED]',
+          'longerSyntheticSecret123',
+        ],
+      ];
+
+      for (const [raw, expected, secretFragment] of shortAuthCases) {
+        const r1 = redactGitHubSecrets(raw);
+        const r2 = redactGitHubSecrets(r1);
+        const r3 = redactGitHubSecrets(r2);
+        expect(r1).toBe(expected);
+        expect(r2).toBe(r1);
+        expect(r3).toBe(r1);
+        expect(r1).not.toContain(secretFragment);
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        expect(containsSensitiveSecretPattern(r1)).toBe(false);
+        expect(sanitizeEvidenceExcerpt(raw, MAX_EVIDENCE_EXCERPT_LENGTH)).toBe(expected);
+      }
+
+      // FIND-REAUDIT2-002: short 4-5 char API-key headers & placeholder variant 3-pass idempotency
+      const shortApiKeyCases = [
+        ['X-Api-Key: 12345', '12345'],
+        ['X-Auth-Token: 12345', '12345'],
+        ['Private-Token: 12345', '12345'],
+      ] as const;
+
+      for (const [raw, fragment] of shortApiKeyCases) {
+        const s1 = sanitizeEvidenceExcerpt(raw, MAX_EVIDENCE_EXCERPT_LENGTH);
+        const s2 = redactGitHubSecrets(s1);
+        const s3 = redactGitHubSecrets(s2);
+        expect(s1).not.toContain(fragment);
+        expect(s2).toBe(s1);
+        expect(s3).toBe(s1);
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        expect(containsSensitiveSecretPattern(s1)).toBe(false);
+      }
+
+      const alreadyRedactedVariants = [
+        'Authorization: Bearer [REDACTED]',
+        'Authorization: Bearer [REDACTED_SECRET]',
+        'Proxy-Authorization: Digest [REDACTED_CREDENTIALS]',
+        'X-Api-Key: [REDACTED]',
+        'X-Api-Key: [REDACTED_SECRET]',
+        'X-Auth-Token: [REDACTED_SECRET]',
+        'Private-Token: [REDACTED_CREDENTIALS]',
+        'https://x-access-token:[REDACTED_SECRET]@github.com/org/repo.git',
+        'https://example.com/cb?token=[REDACTED_SECRET]',
+        'AccountKey=[REDACTED_SECRET]',
+        'curl -u [REDACTED_CREDENTIALS] https://api.example.com',
+      ];
+
+      for (const redactedInput of alreadyRedactedVariants) {
+        const p1 = redactGitHubSecrets(redactedInput);
+        const p2 = redactGitHubSecrets(p1);
+        const p3 = redactGitHubSecrets(p2);
+        expect(p1).toBe(redactedInput);
+        expect(p2).toBe(redactedInput);
+        expect(p3).toBe(redactedInput);
+        expect(containsSensitiveSecretPattern(redactedInput)).toBe(false);
+      }
+    });
   });
 });
