@@ -327,15 +327,41 @@ function scanJsonEscapedSegmentEnd(
   const quote = line[startIndex + 1]!;
   let i = startIndex + 2;
   while (i < line.length) {
-    if (line[i] === '\\' && i + 1 < line.length) {
-      if (line[i + 1] === quote) {
-        return { end: i + 2, closed: true };
+    if (line[i] === '\\') {
+      let bsCount = 0;
+      while (i + bsCount < line.length && line[i + bsCount] === '\\') {
+        bsCount += 1;
       }
-      i += 2;
+      const afterBsIdx = i + bsCount;
+      if (afterBsIdx < line.length && line[afterBsIdx] === quote) {
+        if (bsCount % 2 === 1) {
+          // 1 backslash (`\"` / `\'`) closes the escaped credential; >=3 odd backslashes (`\\\"`)
+          // represent escaped literal backslashes + escaped quote: treat as closing when at end of
+          // credential (followed by outer quote, `;`, whitespace, or EOL), otherwise continue scanning
+          // over the inner escaped quote.
+          const nextCh = line[afterBsIdx + 1];
+          if (
+            bsCount === 1 ||
+            nextCh === undefined ||
+            nextCh === '"' ||
+            nextCh === "'" ||
+            nextCh === ';' ||
+            /\s/.test(nextCh)
+          ) {
+            return { end: afterBsIdx + 1, closed: true };
+          }
+          i = afterBsIdx + 1;
+          continue;
+        }
+        // Even number of backslashes followed by quote: literal backslashes followed by an
+        // unescaped outer closing quote.
+        return { end: afterBsIdx, closed: false };
+      }
+      i = afterBsIdx;
       continue;
     }
     // An unescaped outer quote closes the enclosing JSON/JS string before a closing escaped quote.
-    if (line[i] === '"') {
+    if (line[i] === '"' || line[i] === quote) {
       return { end: i, closed: false };
     }
     i += 1;
@@ -348,8 +374,11 @@ const AUTH_MULTI_PARAM_KEY_REGEX = new RegExp(`^[A-Za-z0-9_.-]+${HWS}*=${HWS}*`)
 const AUTH_MULTI_PARAM_UNQUOTED_REGEX = new RegExp(
   `^(?:[^\\s\\r\\n\\u2028\\u2029,;"']|;(?!$|[\\s,;])(?![A-Za-z0-9_-]+${HWS}*[:=]))*`
 );
+const AUTH_SEMICOLON_PARAM_NAMES =
+  '(?:username|realm|nonce|uri|response|algorithm|cnonce|opaque|qop|nc|domain|stale|charset|userhash|Credential|SignedHeaders|Signature)';
 const AUTH_MULTI_PARAM_SEP_REGEX = new RegExp(
-  `^${HWS}*,${HWS}*(?=${AUTH_MULTI_PARAM_KEY_REGEX.source.slice(1)})|^${HWS}+(?=${AUTH_MULTI_PARAM_KEY_REGEX.source.slice(1)})`
+  `^${HWS}*,${HWS}*(?=${AUTH_MULTI_PARAM_KEY_REGEX.source.slice(1)})|^${HWS}*;${HWS}*(?=${AUTH_SEMICOLON_PARAM_NAMES}${HWS}*=)|^${HWS}+(?=${AUTH_MULTI_PARAM_KEY_REGEX.source.slice(1)})`,
+  'i'
 );
 
 function scanAuthMultiParamEnd(text: string): number {
@@ -671,8 +700,13 @@ export function stripAnsiAndUnsafeControls(
   for (let i = 0; i < withoutBidiAndInvisible.length; i += 1) {
     const code = withoutBidiAndInvisible.charCodeAt(i);
     if (code <= 0x1f) {
-      if (allowNewlinesAndTabs && (code === 0x09 || code === 0x0a)) {
-        out += withoutBidiAndInvisible[i];
+      if (allowNewlinesAndTabs) {
+        if (code === 0x09 || code === 0x0a) {
+          out += withoutBidiAndInvisible[i];
+        }
+      } else if (code === 0x09) {
+        // Normalize horizontal tabs to spaces in single-line sinks so tokens/schemes never fuse.
+        out += ' ';
       }
       continue;
     }
@@ -702,6 +736,12 @@ export function sliceUtf16Safely(input: string, maxLength: number): string {
   return input.slice(0, end);
 }
 
+function normalizeForSecretMatching(input: string): string {
+  // Preserve Unicode line/paragraph separators as `\n` before stripping invisible/bidi
+  // obfuscation so adjacent headers separated by U+2028/U+2029 are never fused together.
+  return stripInvisibleAndBidiChars(stripAnsiSequences(input).replace(/[\u2028\u2029]/g, '\n'));
+}
+
 /**
  * Redacts GitHub token prefixes, authorization/API-key headers, PEM private-key blocks
  * (complete and truncated), JWTs, webhook secrets, AWS/cloud tokens, credentialed database/HTTP
@@ -718,7 +758,7 @@ export function redactGitHubSecrets(
     return input;
   }
 
-  let sanitized = stripInvisibleAndBidiChars(stripAnsiSequences(input))
+  let sanitized = normalizeForSecretMatching(input)
     .replace(COMPLETE_PEM_PRIVATE_KEY_PATTERN, '[REDACTED_PEM_PRIVATE_KEY]')
     .replace(TRUNCATED_PEM_PRIVATE_KEY_PATTERN, '[REDACTED_PEM_PRIVATE_KEY]');
 
@@ -792,7 +832,7 @@ export function containsSensitiveSecretPattern(value: unknown): boolean {
   if (typeof value !== 'string' || value.length === 0) {
     return false;
   }
-  const normalized = stripInvisibleAndBidiChars(stripAnsiSequences(value));
+  const normalized = normalizeForSecretMatching(value);
   for (const pattern of SENSITIVE_PATTERN_CHECKS) {
     pattern.lastIndex = 0;
     if (pattern.test(normalized)) {

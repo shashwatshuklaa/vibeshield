@@ -1497,5 +1497,189 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
         }
       }
     });
+
+    it('remediates FIND-REAUDIT5-001 through FIND-REAUDIT5-004: tab normalization in error/model sinks, U+2028/U+2029 header separation, JSON-escaped inner quotes, and semicolon-delimited Digest params', () => {
+      // FIND-REAUDIT5-001: tab-separated scheme + Digest/SigV4 params through formatSafeError and model/error sinks
+      const tabCases: Array<{ raw: string; leakedFragments: string[] }> = [
+        {
+          raw: 'Authorization: Digest\tusername="Mufasa", response="6629fae"',
+          leakedFragments: ['Mufasa', '6629fae'],
+        },
+        {
+          raw: 'Authorization: Digest\tusername = "Mufasa", response = "6629fae"',
+          leakedFragments: ['Mufasa', '6629fae', 'Digestusername'],
+        },
+        {
+          raw: 'Authorization: AWS4-HMAC-SHA256\tCredential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=abcdef1234567890',
+          leakedFragments: ['AKIAIOSFODNN7EXAMPLE', 'x-amz-date', 'abcdef1234567890'],
+        },
+      ];
+
+      for (const { raw, leakedFragments } of tabCases) {
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        const safeErr = formatSafeError(new Error(raw));
+        expect(containsSensitiveSecretPattern(safeErr)).toBe(false);
+        expect(safeErr).not.toContain('\t');
+        expect(safeErr).not.toContain('\n');
+
+        const lifecycleErr = new ScanLifecycleError(raw);
+        expect(containsSensitiveSecretPattern(lifecycleErr.message)).toBe(false);
+        expect(lifecycleErr.message).not.toContain('\t');
+
+        const webhookDoc = new WebhookDeliveryModel({
+          deliveryId: 'deliv-reaudit5',
+          event: 'push',
+          payloadSha256: 'b'.repeat(64),
+          outcome: 'FAILED',
+          errorMessage: raw,
+          receivedAt: new Date(),
+          expiresAt: new Date(Date.now() + 60_000),
+        });
+        expect(containsSensitiveSecretPattern(webhookDoc.errorMessage)).toBe(false);
+
+        const outboxDoc = new ScanDispatchOutboxModel({
+          scanId: new mongoose.Types.ObjectId(),
+          organizationId: new mongoose.Types.ObjectId(),
+          projectId: new mongoose.Types.ObjectId(),
+          state: 'PENDING',
+          nextAttemptAt: new Date(),
+          lastError: raw,
+        });
+        expect(containsSensitiveSecretPattern(outboxDoc.lastError)).toBe(false);
+
+        const scanDoc = new ScanModel({
+          organizationId: new mongoose.Types.ObjectId(),
+          projectId: new mongoose.Types.ObjectId(),
+          repositoryConnectionId: new mongoose.Types.ObjectId(),
+          githubInstallationId: 1,
+          githubRepositoryId: 2,
+          requestedRef: 'main',
+          triggerSource: ScanTriggerSourceValue.MANUAL,
+          status: ScanLifecycleStatusValue.FAILED,
+          isActive: false,
+          attemptCount: 1,
+          maxAttempts: 3,
+          failureMessage: raw,
+        });
+        expect(containsSensitiveSecretPattern(scanDoc.failureMessage)).toBe(false);
+
+        for (const fragment of leakedFragments) {
+          expect(safeErr).not.toContain(fragment);
+          expect(lifecycleErr.message).not.toContain(fragment);
+          expect(webhookDoc.errorMessage).not.toContain(fragment);
+          expect(outboxDoc.lastError).not.toContain(fragment);
+          expect(scanDoc.failureMessage).not.toContain(fragment);
+        }
+      }
+
+      // FIND-REAUDIT5-002, 003, 004 + combined multi-finding cases across 5 passes
+      const crossPathCases: Array<{
+        raw: string;
+        expected: string;
+        leakedFragments: string[];
+        preservedFragments?: string[];
+      }> = [
+        {
+          // FIND-REAUDIT5-002: U+2028 / U+2029 separating adjacent auth headers
+          raw: 'Authorization: Bearer tok1\u2028Proxy-Authorization: Digest tok2',
+          expected: 'Authorization: Bearer [REDACTED]\nProxy-Authorization: Digest [REDACTED]',
+          leakedFragments: ['tok1', 'tok2'],
+        },
+        {
+          raw: 'Authorization: Bearer tok1\u2029Proxy-Authorization: Digest tok2',
+          expected: 'Authorization: Bearer [REDACTED]\nProxy-Authorization: Digest [REDACTED]',
+          leakedFragments: ['tok1', 'tok2'],
+        },
+        {
+          raw: 'Authorization: Bearer tok1\u2028safe prose untouched',
+          expected: 'Authorization: Bearer [REDACTED]\nsafe prose untouched',
+          leakedFragments: ['tok1'],
+          preservedFragments: ['safe prose untouched'],
+        },
+        {
+          // FIND-REAUDIT5-003: escaped inner quotes, backslash parity, and single-quoted outer unclosed \'
+          raw: '{"msg": "Authorization: Bearer \\"a\\\\\\"b\\"", "ok": true}',
+          expected: '{"msg": "Authorization: Bearer [REDACTED]", "ok": true}',
+          leakedFragments: ['a\\\\\\"b', 'b\\"'],
+          preservedFragments: ['"ok": true'],
+        },
+        {
+          raw: '{"msg": "Authorization: Bearer \\"my\\\\\\"", "ok": true}',
+          expected: '{"msg": "Authorization: Bearer [REDACTED]", "ok": true}',
+          leakedFragments: ['my\\\\'],
+          preservedFragments: ['"ok": true'],
+        },
+        {
+          raw: '{"msg": "Authorization: Bearer \\"foo\\\\", "ok": true}',
+          expected: '{"msg": "Authorization: Bearer [REDACTED]", "ok": true}',
+          leakedFragments: ['foo\\\\'],
+          preservedFragments: ['"ok": true'],
+        },
+        {
+          raw: "{'msg': 'Authorization: Bearer \\'unclosed', 'ok': true}",
+          expected: "{'msg': 'Authorization: Bearer [REDACTED]', 'ok': true}",
+          leakedFragments: ['unclosed'],
+          preservedFragments: ["'ok': true"],
+        },
+        {
+          // FIND-REAUDIT5-004: semicolon-delimited Digest params across orders/OWS while preserving adjacent headers/unrelated assignments
+          raw: 'Authorization: Digest username="Mufasa"; response="6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', '6629fae'],
+        },
+        {
+          raw: 'Authorization: Digest response = "6629fae"; qop = auth; username = alice; nc=00000001; unrelatedField=safe',
+          expected: 'Authorization: Digest [REDACTED]; unrelatedField=safe',
+          leakedFragments: ['6629fae', 'alice', '00000001'],
+          preservedFragments: ['unrelatedField=safe'],
+        },
+        {
+          raw: 'Authorization: Digest username="Mufasa"; response="6629fae"; X-Api-Key: secret99',
+          expected: 'Authorization: Digest [REDACTED]; X-Api-Key: [REDACTED]',
+          leakedFragments: ['Mufasa', '6629fae', 'secret99'],
+          preservedFragments: ['X-Api-Key: [REDACTED]'],
+        },
+        {
+          // Combined all 4 findings in one excerpt
+          raw: 'Authorization: Digest\tusername="Mufasa"; response="6629fae"\u2028Proxy-Authorization: Bearer "a\\"b" | {"msg": "Authorization: Bearer \\"c\\\\\\"d\\"", "ok": true} | Authorization: AWS4-HMAC-SHA256\tCredential=AKIAIOSFODNN7EXAMPLE/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=sig999',
+          expected:
+            'Authorization: Digest\t[REDACTED]\nProxy-Authorization: Bearer [REDACTED] | {"msg": "Authorization: Bearer [REDACTED]", "ok": true} | Authorization: AWS4-HMAC-SHA256\t[REDACTED]',
+          leakedFragments: [
+            'Mufasa',
+            '6629fae',
+            'a\\"b',
+            'c\\\\\\"d',
+            'AKIAIOSFODNN7EXAMPLE',
+            'sig999',
+          ],
+          preservedFragments: ['"ok": true'],
+        },
+      ];
+
+      for (const { raw, expected, leakedFragments, preservedFragments } of crossPathCases) {
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        let current = raw;
+        for (let pass = 0; pass < 5; pass += 1) {
+          current = redactGitHubSecrets(current);
+          expect(current).toBe(expected);
+          expect(containsSensitiveSecretPattern(current)).toBe(false);
+        }
+        const excerpt = sanitizeEvidenceExcerpt(raw, MAX_EVIDENCE_EXCERPT_LENGTH);
+        expect(excerpt).toBe(expected);
+        expect(containsSensitiveSecretPattern(excerpt)).toBe(false);
+        const safeErr = formatSafeError(new Error(raw));
+        expect(containsSensitiveSecretPattern(safeErr)).toBe(false);
+
+        for (const fragment of leakedFragments) {
+          expect(current).not.toContain(fragment);
+          expect(excerpt).not.toContain(fragment);
+          expect(safeErr).not.toContain(fragment);
+        }
+        for (const safePart of preservedFragments ?? []) {
+          expect(current).toContain(safePart);
+          expect(excerpt).toContain(safePart);
+        }
+      }
+    });
   });
 });
