@@ -1371,5 +1371,131 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
         }
       }
     });
+
+    it('remediates FIND-REAUDIT4-001, 002 and 003: AWS SigV4 semicolons, JSON-escaped quotes, Digest OWS around =, and NBSP/Unicode horizontal whitespace', () => {
+      const reaudit4Cases: Array<{
+        raw: string;
+        expected: string;
+        leakedFragments: string[];
+        preservedFragments?: string[];
+      }> = [
+        {
+          // FIND-REAUDIT4-001: real AWS SigV4 with semicolon-delimited SignedHeaders
+          raw: 'Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=abcdef1234567890',
+          expected: 'Authorization: AWS4-HMAC-SHA256 [REDACTED]',
+          leakedFragments: ['AKIAIOSFODNN7EXAMPLE', 'x-amz-date', 'Signature', 'abcdef1234567890'],
+        },
+        {
+          raw: 'Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=abcdef1234567890; X-Api-Key: secret99',
+          expected: 'Authorization: AWS4-HMAC-SHA256 [REDACTED]; X-Api-Key: [REDACTED]',
+          leakedFragments: ['x-amz-date', 'abcdef1234567890', 'secret99'],
+          preservedFragments: ['X-Api-Key: [REDACTED]'],
+        },
+        {
+          raw: 'Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=abcdef1234567890 -- keep trailing prose',
+          expected: 'Authorization: AWS4-HMAC-SHA256 [REDACTED] -- keep trailing prose',
+          leakedFragments: ['abcdef1234567890', 'Signature'],
+          preservedFragments: ['keep trailing prose'],
+        },
+        {
+          // FIND-REAUDIT4-002: JSON-escaped quoted credentials, escaped backslashes, malformed quotes, adjacent fields
+          raw: '{"msg": "Authorization: Bearer \\"mysecret123\\"", "ok": true}',
+          expected: '{"msg": "Authorization: Bearer [REDACTED]", "ok": true}',
+          leakedFragments: ['mysecret123'],
+          preservedFragments: ['"ok": true'],
+        },
+        {
+          raw: '{"msg": "Authorization: Bearer \\"my\\\\secret\\"", "ok": true}',
+          expected: '{"msg": "Authorization: Bearer [REDACTED]", "ok": true}',
+          leakedFragments: ['my\\\\secret', 'secret'],
+          preservedFragments: ['"ok": true'],
+        },
+        {
+          raw: '{"msg": "Authorization: Bearer \\"unclosedSecret", "ok": true}',
+          expected: '{"msg": "Authorization: Bearer [REDACTED]", "ok": true}',
+          leakedFragments: ['unclosedSecret'],
+          preservedFragments: ['"ok": true'],
+        },
+        {
+          raw: '{"msg": "Authorization: Bearer \'mysecret123\'; X-Api-Key: 12345", "ok": true}',
+          expected:
+            '{"msg": "Authorization: Bearer [REDACTED]; X-Api-Key: [REDACTED]", "ok": true}',
+          leakedFragments: ['mysecret123', '12345'],
+          preservedFragments: ['"ok": true'],
+        },
+        {
+          raw: '{"msg": "Authorization: Digest username=\\"Mufasa\\", response=\\"6629fae\\"", "ok": true}',
+          expected: '{"msg": "Authorization: Digest [REDACTED]", "ok": true}',
+          leakedFragments: ['Mufasa', '6629fae'],
+          preservedFragments: ['"ok": true'],
+        },
+        {
+          // FIND-REAUDIT4-003: Digest optional whitespace around = & different parameter orders
+          raw: 'Authorization: Digest username = "Mufasa", response = "6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', '6629fae'],
+        },
+        {
+          raw: 'Authorization: Digest response = "6629fae", nc = 00000001, username = Alice; X-Api-Key: 98765',
+          expected: 'Authorization: Digest [REDACTED]; X-Api-Key: [REDACTED]',
+          leakedFragments: ['6629fae', '00000001', 'Alice', '98765'],
+          preservedFragments: ['X-Api-Key: [REDACTED]'],
+        },
+        {
+          // FIND-REAUDIT4-003: NBSP (U+00A0), EM SPACE (U+2003), vertical tab around schemes/headers
+          raw: 'Authorization: Bearer\u00a0secret123',
+          expected: 'Authorization: Bearer [REDACTED]',
+          leakedFragments: ['secret123', '[REDACTED]\u00a0secret123'],
+        },
+        {
+          raw: 'Proxy-Authorization: Basic\u00a0dXNlcjpwYXNz',
+          expected: 'Proxy-Authorization: Basic [REDACTED]',
+          leakedFragments: ['dXNlcjpwYXNz'],
+        },
+        {
+          raw: 'Authorization:\u00a0Bearer\u00a0abcd',
+          expected: 'Authorization:\u00a0Bearer\u00a0[REDACTED]',
+          leakedFragments: ['abcd'],
+        },
+        {
+          raw: 'Authorization: Token\u2003myToken99',
+          expected: 'Authorization: Token\u2003[REDACTED]',
+          leakedFragments: ['myToken99'],
+        },
+      ];
+
+      for (const { raw, expected, leakedFragments, preservedFragments } of reaudit4Cases) {
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        let current = raw;
+        for (let pass = 0; pass < 5; pass += 1) {
+          current = redactGitHubSecrets(current);
+          expect(current).toBe(expected);
+          expect(containsSensitiveSecretPattern(current)).toBe(false);
+        }
+        for (const fragment of leakedFragments) {
+          expect(current).not.toContain(fragment);
+        }
+        for (const safePart of preservedFragments ?? []) {
+          expect(current).toContain(safePart);
+        }
+        const excerpt = sanitizeEvidenceExcerpt(raw, MAX_EVIDENCE_EXCERPT_LENGTH);
+        expect(excerpt).toBe(expected);
+        expect(containsSensitiveSecretPattern(excerpt)).toBe(false);
+      }
+
+      // Already-redacted JSON-escaped placeholder & NBSP placeholder remain stable & non-sensitive
+      for (const safeSample of [
+        '{"msg": "Authorization: Bearer \\"[REDACTED]\\"", "ok": true}',
+        'Authorization: Bearer\u00a0[REDACTED]',
+      ]) {
+        expect(containsSensitiveSecretPattern(safeSample)).toBe(false);
+        let current = safeSample;
+        for (let pass = 0; pass < 5; pass += 1) {
+          current = redactGitHubSecrets(current);
+          expect(current).toBe(safeSample);
+          expect(containsSensitiveSecretPattern(current)).toBe(false);
+        }
+      }
+    });
   });
 });

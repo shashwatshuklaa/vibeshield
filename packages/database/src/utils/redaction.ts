@@ -12,8 +12,13 @@ const TRUNCATED_PEM_PRIVATE_KEY_PATTERN =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?:\s+BLOCK)?-----[\s\S]*/gi;
 
 const EXACT_UPPERCASE_REDACTED_PLACEHOLDER_REGEX = /^\[REDACTED(?:_[A-Z0-9_]+)?\]$/;
-const SCHEME_PREFIXED_PLACEHOLDER_REGEX =
-  /^(?:Bearer|Basic|Token|Digest|ApiKey)[ \t]+(\[[^\]]+\])$/i;
+// Horizontal whitespace (ASCII space/tab, NBSP U+00A0, vertical tab/form-feed, Unicode space separators)
+// excluding all line breaks (`\r`, `\n`, `\u2028`, `\u2029`).
+const HWS = '[^\\S\\r\\n\\u2028\\u2029]';
+const SCHEME_PREFIXED_PLACEHOLDER_REGEX = new RegExp(
+  `^(?:Bearer|Basic|Token|Digest|ApiKey)${HWS}+(\\[[^\\]]+\\])$`,
+  'i'
+);
 const PREFIX_COLON_PLACEHOLDER_REGEX = /^(?:[a-z0-9-]{1,16}[:_])(\[[^\]]+\])$/i;
 
 const X_ACCESS_TOKEN_URL_PATTERN = /(x-access-token:)([^\s@'"`<>]+)/gi;
@@ -28,13 +33,17 @@ const DATABASE_URI_CANDIDATE_PATTERN =
 const SENSITIVE_URL_QUERY_PARAM_PATTERN =
   /([?&#](?:access_token|refresh_token|id_token|api_?key|client_secret|password|passwd|pwd|webhook_secret|signing_secret|secret|token|auth(?:orization)?|sig(?:nature)?|x-amz-signature|x-amz-credential|x-amz-security-token|sas)=)([^&\s'"`<>#]+)/gi;
 
-const BEARER_BASIC_HEADER_PATTERN =
-  /\b(Bearer|Basic)[ \t]+(\[REDACTED[^\s\r\n'"`;]*|[A-Za-z0-9._~+/=-]{6,})/gi;
+const BEARER_BASIC_HEADER_PATTERN = new RegExp(
+  `\\b(Bearer|Basic)${HWS}+(\\[REDACTED[^\\s\\r\\n'"\`;]*|[A-Za-z0-9._~+/=-]{6,})`,
+  'gi'
+);
 
-const AUTH_HEADER_PREFIX_PATTERN = /\b((?:Proxy-)?Authorization[ \t]*:[ \t]*)/gi;
+const AUTH_HEADER_PREFIX_PATTERN = new RegExp(`\\b((?:Proxy-)?Authorization${HWS}*:${HWS}*)`, 'gi');
 
-const API_KEY_HEADER_PATTERN =
-  /\b(X-Api-Key|X-Auth-Token|Private-Token)[ \t]*:[ \t]*([^\s\r\n'"`;]{4,})/gi;
+const API_KEY_HEADER_PATTERN = new RegExp(
+  `\\b(X-Api-Key|X-Auth-Token|Private-Token)${HWS}*:${HWS}*([^\\s\\r\\n'"\`;]{4,})`,
+  'gi'
+);
 
 const GITHUB_TOKEN_PATTERN =
   /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_=-]{10,}(?:\.[A-Za-z0-9_=-]+)*|github_pat_[A-Za-z0-9_]{16,})(?![A-Za-z0-9])/g;
@@ -311,27 +320,64 @@ function scanQuotedSegmentEnd(line: string, startIndex: number): { end: number; 
   return { end: line.length, closed: false };
 }
 
+function scanJsonEscapedSegmentEnd(
+  line: string,
+  startIndex: number
+): { end: number; closed: boolean } {
+  const quote = line[startIndex + 1]!;
+  let i = startIndex + 2;
+  while (i < line.length) {
+    if (line[i] === '\\' && i + 1 < line.length) {
+      if (line[i + 1] === quote) {
+        return { end: i + 2, closed: true };
+      }
+      i += 2;
+      continue;
+    }
+    // An unescaped outer quote closes the enclosing JSON/JS string before a closing escaped quote.
+    if (line[i] === '"') {
+      return { end: i, closed: false };
+    }
+    i += 1;
+  }
+  return { end: line.length, closed: false };
+}
+
+const AUTH_SCHEME_PREFIX_REGEX = new RegExp(`^([A-Za-z0-9_-]+)(${HWS}+)(?=[^\\s;])`);
+const AUTH_MULTI_PARAM_KEY_REGEX = new RegExp(`^[A-Za-z0-9_.-]+${HWS}*=${HWS}*`);
+const AUTH_MULTI_PARAM_UNQUOTED_REGEX = new RegExp(
+  `^(?:[^\\s\\r\\n\\u2028\\u2029,;"']|;(?!$|[\\s,;])(?![A-Za-z0-9_-]+${HWS}*[:=]))*`
+);
+const AUTH_MULTI_PARAM_SEP_REGEX = new RegExp(
+  `^${HWS}*,${HWS}*(?=${AUTH_MULTI_PARAM_KEY_REGEX.source.slice(1)})|^${HWS}+(?=${AUTH_MULTI_PARAM_KEY_REGEX.source.slice(1)})`
+);
+
 function scanAuthMultiParamEnd(text: string): number {
   let pos = 0;
   let lastEnd = 0;
 
   while (pos < text.length) {
-    const keyMatch = /^[A-Za-z0-9_.-]+=/.exec(text.slice(pos));
+    const remaining = text.slice(pos);
+    const keyMatch = AUTH_MULTI_PARAM_KEY_REGEX.exec(remaining);
     if (!keyMatch) {
       break;
     }
     pos += keyMatch[0].length;
     if (pos < text.length && (text[pos] === '"' || text[pos] === "'")) {
       pos = scanQuotedSegmentEnd(text, pos).end;
+    } else if (
+      pos + 1 < text.length &&
+      text[pos] === '\\' &&
+      (text[pos + 1] === '"' || text[pos + 1] === "'")
+    ) {
+      pos = scanJsonEscapedSegmentEnd(text, pos).end;
     } else {
-      const unquoted = /^[^\s\r\n,;"']*/.exec(text.slice(pos));
+      const unquoted = AUTH_MULTI_PARAM_UNQUOTED_REGEX.exec(text.slice(pos));
       pos += unquoted ? unquoted[0].length : 0;
     }
     lastEnd = pos;
 
-    const sepMatch = /^[ \t]*,[ \t]*(?=[A-Za-z0-9_.-]+=)|^[ \t]+(?=[A-Za-z0-9_.-]+=)/.exec(
-      text.slice(pos)
-    );
+    const sepMatch = AUTH_MULTI_PARAM_SEP_REGEX.exec(text.slice(pos));
     if (!sepMatch) {
       break;
     }
@@ -342,9 +388,10 @@ function scanAuthMultiParamEnd(text: string): number {
 }
 
 /**
- * Parses and redacts unquoted, quoted, single-character, and multi-parameter (e.g. HTTP Digest /
- * AWS SigV4) `Authorization` and `Proxy-Authorization` header values without consuming adjacent
- * headers or truncating auth scheme keywords.
+ * Parses and redacts unquoted, quoted, JSON-escaped quoted, single-character, and multi-parameter
+ * (e.g. HTTP Digest / AWS SigV4 with `;`-delimited `SignedHeaders`) `Authorization` and
+ * `Proxy-Authorization` header values across ASCII and Unicode horizontal whitespace without
+ * consuming adjacent headers or truncating auth scheme keywords.
  */
 function redactAuthorizationHeaders(input: string): string {
   AUTH_HEADER_PREFIX_PATTERN.lastIndex = 0;
@@ -372,7 +419,8 @@ function redactAuthorizationHeaders(input: string): string {
 
     let lineEnd = input.length;
     for (let i = valStart; i < input.length; i += 1) {
-      if (input[i] === '\r' || input[i] === '\n') {
+      const ch = input[i];
+      if (ch === '\r' || ch === '\n' || ch === '\u2028' || ch === '\u2029') {
         lineEnd = i;
         break;
       }
@@ -382,7 +430,7 @@ function redactAuthorizationHeaders(input: string): string {
     }
 
     const lineRest = input.slice(valStart, lineEnd);
-    const schemeMatch = /^([A-Za-z0-9_-]+)([ \t]+)(?=[^\s;])/.exec(lineRest);
+    const schemeMatch = AUTH_SCHEME_PREFIX_REGEX.exec(lineRest);
 
     if (schemeMatch) {
       const schemePart = schemeMatch[0];
@@ -396,12 +444,37 @@ function redactAuthorizationHeaders(input: string): string {
         // fall through to schemeless handling of `schemeMatch[1]`.
         if (!(quoted.closed && (inner.length === 0 || /^[,;}\])]/.test(inner)))) {
           const absCredStart = valStart + afterStart;
+          const semiIdx = lineRest.indexOf(';', afterStart);
           const absCredEnd = quoted.closed
             ? absCredStart + quoted.end
-            : valStart +
-              (lineRest.indexOf(';', afterStart) !== -1
-                ? lineRest.indexOf(';', afterStart)
-                : lineRest.length);
+            : valStart + (semiIdx !== -1 ? semiIdx : lineRest.length);
+          const trimmedInner = inner.trim();
+          const alreadyRedacted =
+            quoted.closed && isValidUppercaseRedactedPlaceholder(trimmedInner);
+
+          if (!alreadyRedacted) {
+            result += input.slice(cursor, absCredStart) + '[REDACTED]';
+            cursor = absCredEnd;
+            AUTH_HEADER_PREFIX_PATTERN.lastIndex = cursor;
+          } else {
+            AUTH_HEADER_PREFIX_PATTERN.lastIndex = absCredEnd;
+          }
+          continue;
+        }
+      } else if (
+        afterScheme.length >= 2 &&
+        afterScheme[0] === '\\' &&
+        (afterScheme[1] === '"' || afterScheme[1] === "'")
+      ) {
+        const quoted = scanJsonEscapedSegmentEnd(afterScheme, 0);
+        const inner = quoted.closed ? afterScheme.slice(2, quoted.end - 2) : afterScheme.slice(2);
+        if (!(quoted.closed && (inner.length === 0 || /^[,;}\])]/.test(inner)))) {
+          const absCredStart = valStart + afterStart;
+          const semiIdx = lineRest.indexOf(';', afterStart);
+          const absCredEnd =
+            quoted.closed || quoted.end < afterScheme.length
+              ? absCredStart + quoted.end
+              : valStart + (semiIdx !== -1 ? semiIdx : lineRest.length);
           const trimmedInner = inner.trim();
           const alreadyRedacted =
             quoted.closed && isValidUppercaseRedactedPlaceholder(trimmedInner);
@@ -416,7 +489,7 @@ function redactAuthorizationHeaders(input: string): string {
           continue;
         }
       } else {
-        if (/^[A-Za-z0-9_.-]+=/.test(afterScheme)) {
+        if (AUTH_MULTI_PARAM_KEY_REGEX.test(afterScheme)) {
           const paramEnd = scanAuthMultiParamEnd(afterScheme);
           if (paramEnd > 0) {
             const absCredStart = valStart + afterStart;
@@ -538,15 +611,23 @@ function redactStructuredSecretAssignments(input: string): string {
           }
         }
         const trailingSlice = source.slice(offset + fullMatch.length);
-        const trailingTokenMatch = /^[ \t]+(\[[^\]]+\][^\s'"`,;}\])\r\n]*)/.exec(trailingSlice);
-        const isAuthHeaderKey = /^(?:proxy[-_]?)?authorization[ \t]*[:=][ \t]*$/i.test(prefix);
+        const trailingTokenMatch = new RegExp(
+          `^${HWS}+(?:(\\\\?["'])(\\[[^\\]]+\\])\\1|(\\[[^\\]]+\\][^\\s'"\`,;}\\]\\)\\r\\n]*))`
+        ).exec(trailingSlice);
+        const isAuthHeaderKey = new RegExp(
+          `^(?:proxy[-_]?)?authorization${HWS}*[:=]${HWS}*$`,
+          'i'
+        ).test(prefix);
         const isSchemeWord =
           /^(?:Bearer|Basic|Token|ApiKey|Digest|OAuth)$/i.test(unquotedVal) ||
           (isAuthHeaderKey && /^[A-Za-z0-9_-]+$/.test(unquotedVal));
+        const trailingPlaceholder = trailingTokenMatch
+          ? (trailingTokenMatch[2] ?? trailingTokenMatch[3])
+          : undefined;
         if (
           isSchemeWord &&
-          trailingTokenMatch &&
-          isValidUppercaseRedactedPlaceholder(trailingTokenMatch[1]!)
+          trailingPlaceholder &&
+          isValidUppercaseRedactedPlaceholder(trailingPlaceholder)
         ) {
           return fullMatch;
         }

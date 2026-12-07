@@ -2571,6 +2571,106 @@ describe.skipIf(!REPLICA_URI)(
           now: t0,
         })
       ).rejects.toThrow();
+
+      // FIND-REAUDIT4-001, 002, 003 persistence-boundary verification:
+      // AWS SigV4 with `;`-delimited SignedHeaders, JSON-escaped quotes, Digest OWS around `=`, and
+      // NBSP U+00A0 must redact identically in both collections with recomputed digestSha256 and
+      // fail closed if left unredacted in non-excerpt text fields like title.
+      const reaudit4Fp = '9'.repeat(64);
+      const reaudit4Excerpt = [
+        'Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=abcdef1234567890',
+        '{"msg": "Authorization: Bearer \\"mysecret123\\"", "ok": true}',
+        'Authorization: Digest username = "Mufasa", response = "6629fae"',
+        'Authorization: Bearer\u00a0secret123',
+      ].join('\n');
+      const reaudit4CallerDigest = createHash('sha256')
+        .update(reaudit4Excerpt, 'utf8')
+        .digest('hex');
+
+      const reaudit4Res = await persistScanFindingsWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken,
+        findings: [
+          makeFindingInput({
+            fingerprint: reaudit4Fp,
+            evidence: {
+              redactedExcerpt: reaudit4Excerpt,
+              digestSha256: reaudit4CallerDigest,
+            },
+          }),
+        ] as never,
+        now: t0,
+      });
+      expect(reaudit4Res.status).toBe('PERSISTED');
+
+      const [vf4, occ4] = await Promise.all([
+        VulnerabilityFindingModel.findOne({
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: reaudit4Fp,
+        }).lean(),
+        ScanFindingOccurrenceModel.findOne({
+          organizationId: orgA,
+          scanId: scan.id,
+          fingerprint: reaudit4Fp,
+        }).lean(),
+      ]);
+
+      expect(vf4).not.toBeNull();
+      expect(occ4).not.toBeNull();
+      expect(vf4?.evidence?.redactedExcerpt).toBe(occ4?.evidence?.redactedExcerpt);
+      expect(vf4?.evidence?.digestSha256).toBe(occ4?.evidence?.digestSha256);
+      expect(vf4?.evidence?.digestSha256).not.toBe(reaudit4CallerDigest);
+      expect(vf4?.evidence?.digestSha256).toBe(
+        createHash('sha256').update(vf4!.evidence!.redactedExcerpt!, 'utf8').digest('hex')
+      );
+
+      for (const secretFragment of [
+        'AKIAIOSFODNN7EXAMPLE',
+        'x-amz-date',
+        'abcdef1234567890',
+        'mysecret123',
+        'Mufasa',
+        '6629fae',
+        'secret123',
+      ]) {
+        expect(vf4?.evidence?.redactedExcerpt).not.toContain(secretFragment);
+        expect(occ4?.evidence?.redactedExcerpt).not.toContain(secretFragment);
+      }
+      expect(vf4?.evidence?.redactedExcerpt).toContain(
+        'Authorization: AWS4-HMAC-SHA256 [REDACTED]'
+      );
+      expect(vf4?.evidence?.redactedExcerpt).toContain(
+        '{"msg": "Authorization: Bearer [REDACTED]", "ok": true}'
+      );
+      expect(vf4?.evidence?.redactedExcerpt).toContain('Authorization: Digest [REDACTED]');
+      expect(vf4?.evidence?.redactedExcerpt).toContain('Authorization: Bearer [REDACTED]');
+
+      for (const unsafeTitle of [
+        'Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=abcdef1234567890',
+        '{"msg": "Authorization: Bearer \\"mysecret123\\""}',
+        'Authorization: Digest username = "Mufasa", response = "6629fae"',
+        'Authorization: Bearer\u00a0secret123',
+      ]) {
+        await expect(
+          persistScanFindingsWithLease({
+            scanId: scan.id,
+            organizationId: orgA,
+            projectId: projectA1,
+            leaseToken,
+            findings: [
+              makeFindingInput({
+                fingerprint: '4'.repeat(64),
+                title: unsafeTitle,
+              }),
+            ] as never,
+            now: t0,
+          })
+        ).rejects.toThrow();
+      }
     });
   }
 );
