@@ -1628,10 +1628,10 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
           leakedFragments: ['Mufasa', '6629fae'],
         },
         {
-          raw: 'Authorization: Digest response = "6629fae"; qop = auth; username = alice; nc=00000001; unrelatedField=safe',
-          expected: 'Authorization: Digest [REDACTED]; unrelatedField=safe',
+          raw: 'Authorization: Digest response = "6629fae"; qop = auth; username = alice; nc=00000001; safe trailing prose',
+          expected: 'Authorization: Digest [REDACTED]; safe trailing prose',
           leakedFragments: ['6629fae', 'alice', '00000001'],
-          preservedFragments: ['unrelatedField=safe'],
+          preservedFragments: ['safe trailing prose'],
         },
         {
           raw: 'Authorization: Digest username="Mufasa"; response="6629fae"; X-Api-Key: secret99',
@@ -1729,10 +1729,10 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
           leakedFragments: ['Mufasa', 'deadbeef1234', '6629fae'],
         },
         {
-          raw: 'Authorization: Digest username="Mufasa"; ext1=foo; response="6629fae"; unrelated=safe',
-          expected: 'Authorization: Digest [REDACTED]; unrelated=safe',
+          raw: 'Authorization: Digest username="Mufasa"; ext1=foo; response="6629fae"; trailing prose',
+          expected: 'Authorization: Digest [REDACTED]; trailing prose',
           leakedFragments: ['Mufasa', 'deadbeef', '6629fae', 'ext1'],
-          preservedFragments: ['unrelated=safe'],
+          preservedFragments: ['trailing prose'],
         },
         {
           raw: 'Authorization: Digest username="Mufasa"; mac="deadbeef"; response="6629fae"; X-Api-Key: 12345',
@@ -1802,6 +1802,159 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
       expect(errMixed).not.toContain('\x0b');
       expect(errMixed).not.toContain('\x0c');
       expect(errMixed).not.toContain('\u0085');
+    });
+
+    it('remediates FIND-REAUDIT7-001 through FIND-REAUDIT7-003: C0/C1 control boundaries, RFC 7616 extended params, escaped semicolons, and trailing unknown Digest params', () => {
+      // FIND-REAUDIT7-001: exact reproductions and full non-line-break/non-CSI C0/C1 control matrix
+      const c0c1Inputs = [
+        {
+          raw: 'Authorization: Bearer\x01secret1\nAuthorization: Digest\x08username="Mufasa", response="6629fae"',
+          fragments: ['secret1', 'Mufasa', '6629fae', 'Bearersecret1', 'Digestusername'],
+        },
+        {
+          raw: 'Authorization: Bearer\x00secret1\nAuthorization: Digest\x00username="Mufasa", response="6629fae"',
+          fragments: ['secret1', 'Mufasa', '6629fae', 'Bearersecret1', 'Digestusername'],
+        },
+        {
+          raw: 'Authorization: Bearer\x7fsecret1\nAuthorization: Bearer\x80secret2\nAuthorization: Digest\x9fusername="Mufasa", response="6629fae"',
+          fragments: ['secret1', 'secret2', 'Mufasa', '6629fae', 'Bearersecret1', 'Bearersecret2'],
+        },
+      ];
+
+      for (const { raw, fragments } of c0c1Inputs) {
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        const r = redactGitHubSecrets(raw);
+        const ex = sanitizeEvidenceExcerpt(raw, MAX_EVIDENCE_EXCERPT_LENGTH);
+        const err = formatSafeError(new Error(raw));
+        for (const out of [r, ex, err]) {
+          expect(containsSensitiveSecretPattern(out)).toBe(false);
+          for (const frag of fragments) {
+            expect(out).not.toContain(frag);
+          }
+        }
+        const scanDoc = new ScanModel({
+          organizationId: new mongoose.Types.ObjectId(),
+          projectId: new mongoose.Types.ObjectId(),
+          repositoryConnectionId: new mongoose.Types.ObjectId(),
+          githubInstallationId: 1,
+          githubRepositoryId: 2,
+          requestedRef: 'main',
+          triggerSource: ScanTriggerSourceValue.MANUAL,
+          status: ScanLifecycleStatusValue.FAILED,
+          isActive: false,
+          attemptCount: 1,
+          maxAttempts: 3,
+          failureMessage: raw,
+        });
+        expect(containsSensitiveSecretPattern(scanDoc.failureMessage)).toBe(false);
+        for (const frag of fragments) {
+          expect(scanDoc.failureMessage).not.toContain(frag);
+        }
+      }
+
+      // Sweep non-line-break, non-CSI C0/C1 controls (0x00..0x1f and 0x7f..0x9f excluding \n, \r, \x85, \x9b CSI)
+      for (let code = 0x00; code <= 0x9f; code += 1) {
+        if (code > 0x1f && code < 0x7f) {
+          continue;
+        }
+        if (code === 0x0a || code === 0x0d || code === 0x85 || code === 0x9b) {
+          continue;
+        }
+        const ch = String.fromCharCode(code);
+        for (const raw of [
+          `Authorization: Bearer${ch}secret1`,
+          `Authorization: Digest${ch}username="Mufasa", response="6629fae"`,
+        ]) {
+          const r = redactGitHubSecrets(raw);
+          const ex = sanitizeEvidenceExcerpt(raw, MAX_EVIDENCE_EXCERPT_LENGTH);
+          const err = formatSafeError(new Error(raw));
+          for (const out of [r, ex, err]) {
+            expect(out).not.toContain('secret1');
+            expect(out).not.toContain('Mufasa');
+            expect(out).not.toContain('6629fae');
+            expect(containsSensitiveSecretPattern(out)).toBe(false);
+          }
+        }
+      }
+
+      // FIND-REAUDIT7-002 & 003: RFC 7616 username*=, escaped semicolons (bs=0..12), and trailing unknown Digest params
+      for (let n = 0; n <= 12; n += 1) {
+        const bs = '\\'.repeat(n);
+        const raw = `{"msg": "Authorization: Bearer ${bs}"a;b${bs}"", "ok": true}`;
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        let cur = raw;
+        for (let pass = 0; pass < 5; pass += 1) {
+          cur = redactGitHubSecrets(cur);
+          expect(cur).toBe('{"msg": "Authorization: Bearer [REDACTED]", "ok": true}');
+          expect(containsSensitiveSecretPattern(cur)).toBe(false);
+        }
+      }
+
+      const reaudit7Cases: Array<{
+        raw: string;
+        expected: string;
+        leakedFragments: string[];
+        preservedFragments?: string[];
+      }> = [
+        {
+          raw: 'Authorization: Digest username*=UTF-8\'\'Mufasa, response="6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', '6629fae', 'UTF-8'],
+        },
+        {
+          raw: 'Authorization: Digest realm="app"; custom*=UTF-8\'en\'Alice%20Smith, response = "6629fae"; X-Api-Key: 12345',
+          expected: 'Authorization: Digest [REDACTED]; X-Api-Key: [REDACTED]',
+          leakedFragments: ['Alice', '6629fae', '12345'],
+          preservedFragments: ['X-Api-Key: [REDACTED]'],
+        },
+        {
+          raw: '{"msg": "Authorization: Bearer \\"a\\\\\\";b\\"", "ok": true}',
+          expected: '{"msg": "Authorization: Bearer [REDACTED]", "ok": true}',
+          leakedFragments: ['a\\\\\\";b', ';b"'],
+          preservedFragments: ['"ok": true'],
+        },
+        {
+          raw: 'Authorization: Digest username="Mufasa"; proof="secret999"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', 'secret999', 'proof'],
+        },
+        {
+          raw: 'Authorization: Digest username="Mufasa"; proof="secret999"; safe trailing prose',
+          expected: 'Authorization: Digest [REDACTED]; safe trailing prose',
+          leakedFragments: ['Mufasa', 'secret999'],
+          preservedFragments: ['safe trailing prose'],
+        },
+        {
+          raw: 'Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=abcdef1234567890; safe=ok',
+          expected: 'Authorization: AWS4-HMAC-SHA256 [REDACTED]; safe=ok',
+          leakedFragments: ['AKIAIOSFODNN7EXAMPLE', 'x-amz-date', 'abcdef1234567890'],
+          preservedFragments: ['safe=ok'],
+        },
+      ];
+
+      for (const { raw, expected, leakedFragments, preservedFragments } of reaudit7Cases) {
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        let cur = raw;
+        for (let pass = 0; pass < 5; pass += 1) {
+          cur = redactGitHubSecrets(cur);
+          expect(cur).toBe(expected);
+          expect(containsSensitiveSecretPattern(cur)).toBe(false);
+        }
+        const ex = sanitizeEvidenceExcerpt(raw, MAX_EVIDENCE_EXCERPT_LENGTH);
+        expect(ex).toBe(expected);
+        expect(containsSensitiveSecretPattern(ex)).toBe(false);
+        const err = formatSafeError(new Error(raw));
+        expect(containsSensitiveSecretPattern(err)).toBe(false);
+        for (const frag of leakedFragments) {
+          expect(cur).not.toContain(frag);
+          expect(ex).not.toContain(frag);
+          expect(err).not.toContain(frag);
+        }
+        for (const safePart of preservedFragments ?? []) {
+          expect(cur).toContain(safePart);
+          expect(ex).toContain(safePart);
+        }
+      }
     });
   });
 });

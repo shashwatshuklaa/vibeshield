@@ -2814,6 +2814,68 @@ describe.skipIf(!REPLICA_URI)(
       expect(vf6?.evidence?.redactedExcerpt).toContain('Authorization: Digest [REDACTED]');
       expect(vf6?.evidence?.redactedExcerpt).toContain('Authorization: Bearer [REDACTED]');
       expect(vf6?.evidence?.redactedExcerpt).toContain('Proxy-Authorization: Digest [REDACTED]');
+
+      // FIND-REAUDIT7-001 through FIND-REAUDIT7-003 persistence-boundary verification:
+      const reaudit7Fp = '6'.repeat(64);
+      const reaudit7Excerpt = [
+        'Authorization: Bearer\x01secret1',
+        'Authorization: Digest\x08username="Mufasa", response="6629fae"',
+        'Authorization: Digest username*=UTF-8\'\'Mufasa, response="6629fae"',
+        '{"msg": "Authorization: Bearer \\"a\\\\\\";b\\"", "ok": true}',
+        'Authorization: Digest username="Mufasa"; proof="secret999"',
+      ].join('\n');
+      const reaudit7CallerDigest = createHash('sha256')
+        .update(reaudit7Excerpt, 'utf8')
+        .digest('hex');
+
+      const reaudit7Res = await persistScanFindingsWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken,
+        findings: [
+          makeFindingInput({
+            fingerprint: reaudit7Fp,
+            evidence: {
+              redactedExcerpt: reaudit7Excerpt,
+              digestSha256: reaudit7CallerDigest,
+            },
+          }),
+        ] as never,
+        now: t0,
+      });
+      expect(reaudit7Res.status).toBe('PERSISTED');
+
+      const [vf7, occ7] = await Promise.all([
+        VulnerabilityFindingModel.findOne({
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: reaudit7Fp,
+        }).lean(),
+        ScanFindingOccurrenceModel.findOne({
+          organizationId: orgA,
+          scanId: scan.id,
+          fingerprint: reaudit7Fp,
+        }).lean(),
+      ]);
+
+      expect(vf7).not.toBeNull();
+      expect(occ7).not.toBeNull();
+      expect(vf7?.evidence?.redactedExcerpt).toBe(occ7?.evidence?.redactedExcerpt);
+      expect(vf7?.evidence?.digestSha256).toBe(occ7?.evidence?.digestSha256);
+      expect(vf7?.evidence?.digestSha256).not.toBe(reaudit7CallerDigest);
+      expect(vf7?.evidence?.digestSha256).toBe(
+        createHash('sha256').update(vf7!.evidence!.redactedExcerpt!, 'utf8').digest('hex')
+      );
+
+      for (const secretFragment of ['secret1', 'Mufasa', '6629fae', ';b"', 'secret999']) {
+        expect(vf7?.evidence?.redactedExcerpt).not.toContain(secretFragment);
+        expect(occ7?.evidence?.redactedExcerpt).not.toContain(secretFragment);
+      }
+      expect(vf7?.evidence?.redactedExcerpt).toContain('Authorization: Bearer [REDACTED]');
+      expect(vf7?.evidence?.redactedExcerpt).toContain('Authorization: Digest [REDACTED]');
+      expect(vf7?.evidence?.redactedExcerpt).toContain('"ok": true');
     });
   }
 );

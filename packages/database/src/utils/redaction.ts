@@ -351,10 +351,10 @@ function scanJsonEscapedSegmentEnd(
           }
           if (bsCount % 2 === 1) {
             // Odd run > openBs (e.g., `\\\"` inside `\"...\"`): escaped literal backslashes +
-            // escaped quote. Treat as closing only if immediately at EOL/outer-quote/`;`,
-            // NOT on whitespace inside the credential (such as `\"a\\\" b\"`).
+            // escaped quote. Treat as closing only if immediately at EOL or outer quote, NOT on
+            // internal whitespace or semicolons inside the credential (such as `\"a\\\";b\"`).
             const nextCh = line[afterBsIdx + 1];
-            if (nextCh === undefined || nextCh === '"' || nextCh === "'" || nextCh === ';') {
+            if (nextCh === undefined || nextCh === '"' || nextCh === "'") {
               return { end: afterBsIdx + 1, closed: true };
             }
             i = afterBsIdx + 1;
@@ -386,16 +386,17 @@ function scanJsonEscapedSegmentEnd(
 }
 
 const AUTH_SCHEME_PREFIX_REGEX = new RegExp(`^([A-Za-z0-9_-]+)(${HWS}+)(?=[^\\s;])`);
-const AUTH_MULTI_PARAM_KEY_REGEX = new RegExp(`^([A-Za-z0-9_.-]+)${HWS}*=${HWS}*`);
+// HTTP token parameter name with optional RFC 5987/7616 `*` extension suffix (e.g. `username*=`).
+const AUTH_MULTI_PARAM_KEY_REGEX = new RegExp(`^([A-Za-z0-9_.-]+\\*?)${HWS}*=${HWS}*`);
 const AUTH_MULTI_PARAM_UNQUOTED_REGEX = new RegExp(
-  `^(?:[^\\s\\r\\n\\u0085\\u2028\\u2029,;"']|;(?!$|[\\s,;])(?![A-Za-z0-9_-]+${HWS}*[:=]))*`
+  `^(?:[^\\s\\r\\n\\u0085\\u2028\\u2029,;"']|'(?=[^\\s,;}\\]])|;(?!$|[\\s,;])(?![A-Za-z0-9_-]+\\*?${HWS}*[:=]))*`
 );
-const AUTH_RECOGNIZED_PARAM_NAME_REGEX =
-  /^(?:username|realm|nonce|uri|response|algorithm|cnonce|opaque|qop|nc|domain|stale|charset|userhash|credential|signedheaders|signature|mac|ts|ext|hash)$/i;
 const AUTH_COMMA_OR_SPACE_SEP_REGEX = new RegExp(
-  `^${HWS}*,${HWS}*(?=[A-Za-z0-9_.-]+${HWS}*=)|^${HWS}+(?=[A-Za-z0-9_.-]+${HWS}*=)`
+  `^${HWS}*,${HWS}*(?=[A-Za-z0-9_.-]+\\*?${HWS}*=)|^${HWS}+(?=[A-Za-z0-9_.-]+\\*?${HWS}*=)`
 );
-const AUTH_SEMICOLON_PARAM_SEP_REGEX = new RegExp(`^${HWS}*;${HWS}*(?=[A-Za-z0-9_.-]+${HWS}*=)`);
+const AUTH_SEMICOLON_PARAM_SEP_REGEX = new RegExp(
+  `^${HWS}*;${HWS}*(?=[A-Za-z0-9_.-]+\\*?${HWS}*=)`
+);
 
 function readSingleAuthParamValueEnd(text: string, valueStart: number): number {
   if (valueStart < text.length && (text[valueStart] === '"' || text[valueStart] === "'")) {
@@ -412,14 +413,16 @@ function readSingleAuthParamValueEnd(text: string, valueStart: number): number {
 }
 
 /**
- * Bounded state-machine parser for `key=value` authorization parameter chains (HTTP Digest,
- * AWS SigV4, MAC, etc.). Supports comma, space, and semicolon separators, including unknown
- * intermediate parameters (e.g., `mac=...; response=...`), while stopping before adjacent HTTP
- * headers (`; X-Api-Key: ...`) or trailing non-auth fields (`; unrelatedField=safe`).
+ * Bounded state-machine parser for `key=value` / `key*=value` authorization parameter chains
+ * (HTTP Digest, AWS SigV4, MAC, etc.). Supports comma, space, and (outside AWS SigV4 where
+ * `;` is internal to `SignedHeaders`) semicolon separators across arbitrary `key=value`
+ * parameters, while stopping cleanly before adjacent HTTP headers (`; X-Api-Key: ...`) or
+ * non-assignment trailing prose (`; trailing prose`).
  */
-function scanAuthMultiParamEnd(text: string): number {
+function scanAuthMultiParamEnd(text: string, scheme: string): number {
   let pos = 0;
   let lastEnd = 0;
+  const allowSemicolonParamSep = !/^AWS4-/i.test(scheme);
 
   while (pos < text.length) {
     const keyMatch = AUTH_MULTI_PARAM_KEY_REGEX.exec(text.slice(pos));
@@ -436,37 +439,15 @@ function scanAuthMultiParamEnd(text: string): number {
       continue;
     }
 
-    const semiSep = AUTH_SEMICOLON_PARAM_SEP_REGEX.exec(rest);
-    if (!semiSep) {
-      break;
+    if (allowSemicolonParamSep) {
+      const semiSep = AUTH_SEMICOLON_PARAM_SEP_REGEX.exec(rest);
+      if (semiSep) {
+        pos += semiSep[0].length;
+        continue;
+      }
     }
 
-    // Look ahead across `;`-delimited `key=val` segments: continue if the next key is a
-    // recognized auth parameter OR if a later parameter in the semicolon chain is recognized.
-    let probePos = pos + semiSep[0].length;
-    let foundRecognized = false;
-    while (probePos < text.length) {
-      const nextKey = AUTH_MULTI_PARAM_KEY_REGEX.exec(text.slice(probePos));
-      if (!nextKey) {
-        break;
-      }
-      if (AUTH_RECOGNIZED_PARAM_NAME_REGEX.test(nextKey[1]!)) {
-        foundRecognized = true;
-        break;
-      }
-      probePos = readSingleAuthParamValueEnd(text, probePos + nextKey[0].length);
-      const nextSep =
-        AUTH_COMMA_OR_SPACE_SEP_REGEX.exec(text.slice(probePos)) ??
-        AUTH_SEMICOLON_PARAM_SEP_REGEX.exec(text.slice(probePos));
-      if (!nextSep) {
-        break;
-      }
-      probePos += nextSep[0].length;
-    }
-    if (!foundRecognized) {
-      break;
-    }
-    pos += semiSep[0].length;
+    break;
   }
 
   return lastEnd;
@@ -575,7 +556,7 @@ function redactAuthorizationHeaders(input: string): string {
         }
       } else {
         if (AUTH_MULTI_PARAM_KEY_REGEX.test(afterScheme)) {
-          const paramEnd = scanAuthMultiParamEnd(afterScheme);
+          const paramEnd = scanAuthMultiParamEnd(afterScheme, schemeMatch[1]!);
           if (paramEnd > 0) {
             const absCredStart = valStart + afterStart;
             const absCredEnd = absCredStart + paramEnd;
@@ -756,20 +737,18 @@ export function stripAnsiAndUnsafeControls(
   for (let i = 0; i < withoutBidiAndInvisible.length; i += 1) {
     const code = withoutBidiAndInvisible.charCodeAt(i);
     if (code <= 0x1f) {
-      if (allowNewlinesAndTabs) {
-        if (code === 0x09 || code === 0x0a) {
-          out += withoutBidiAndInvisible[i];
-        } else if (code === 0x0b || code === 0x0c) {
-          // Normalize vertical-tab / form-feed whitespace controls to space so tokens never fuse.
-          out += ' ';
-        }
-      } else if (code === 0x09 || code === 0x0b || code === 0x0c) {
-        // Normalize horizontal/vertical whitespace controls to spaces in single-line sinks.
+      if (allowNewlinesAndTabs && (code === 0x09 || code === 0x0a)) {
+        out += withoutBidiAndInvisible[i];
+      } else {
+        // Normalize all other C0 controls (including \x00, \x01, \x08, \x0b, \x0c) to space so
+        // adjacent tokens, schemes, and parameters can never fuse together.
         out += ' ';
       }
       continue;
     }
     if (code >= 0x7f && code <= 0x9f) {
+      // Normalize DEL and C1 controls to space so token boundaries are never deleted.
+      out += ' ';
       continue;
     }
     out += withoutBidiAndInvisible[i];
@@ -796,11 +775,20 @@ export function sliceUtf16Safely(input: string, maxLength: number): string {
 }
 
 function normalizeForSecretMatching(input: string): string {
-  // Preserve CR, NEL (U+0085), and Unicode line/paragraph separators (U+2028/U+2029) as `\n`
-  // before stripping invisible/bidi obfuscation so adjacent headers are never fused together.
-  return stripInvisibleAndBidiChars(
-    stripAnsiSequences(input).replace(/\r\n|[\r\u0085\u2028\u2029]/g, '\n')
-  );
+  // Preserve CR, NEL (U+0085), and Unicode line/paragraph separators (U+2028/U+2029) as `\n`,
+  // and replace remaining C0/C1 controls with space after stripping ANSI escape sequences so
+  // control characters never fuse adjacent tokens or headers.
+  const lineNormalized = stripAnsiSequences(input).replace(/\r\n|[\r\u0085\u2028\u2029]/g, '\n');
+  let safeControlNormalized = '';
+  for (let i = 0; i < lineNormalized.length; i += 1) {
+    const code = lineNormalized.charCodeAt(i);
+    if ((code <= 0x1f && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f)) {
+      safeControlNormalized += ' ';
+    } else {
+      safeControlNormalized += lineNormalized[i];
+    }
+  }
+  return stripInvisibleAndBidiChars(safeControlNormalized);
 }
 
 /**
