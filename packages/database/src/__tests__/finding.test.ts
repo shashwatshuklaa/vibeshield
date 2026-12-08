@@ -1681,5 +1681,127 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
         }
       }
     });
+
+    it('remediates FIND-REAUDIT6-001 through FIND-REAUDIT6-003: multi-backslash escaped JSON quotes, C0/C1 control preservation, and unknown semicolon Digest params', () => {
+      // FIND-REAUDIT6-001: backslash runs 0..8 before quotes, double-encoded JSON, inner escaped quote + space
+      for (let n = 0; n <= 8; n += 1) {
+        const bs = '\\'.repeat(n);
+        const raw = `{"msg": "Authorization: Bearer ${bs}"secret123${bs}"", "ok": true}`;
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        let current = raw;
+        for (let pass = 0; pass < 5; pass += 1) {
+          current = redactGitHubSecrets(current);
+          expect(current).toBe('{"msg": "Authorization: Bearer [REDACTED]", "ok": true}');
+          expect(containsSensitiveSecretPattern(current)).toBe(false);
+        }
+        expect(current).not.toContain('secret123');
+      }
+
+      const reaudit6QuotedAndSemicolonCases: Array<{
+        raw: string;
+        expected: string;
+        leakedFragments: string[];
+        preservedFragments?: string[];
+      }> = [
+        {
+          raw: '{"outer": "{\\"msg\\": \\"Authorization: Bearer \\\\\\"mysecret123\\\\\\"\\"}", "ok": true}',
+          expected:
+            '{"outer": "{\\"msg\\": \\"Authorization: [REDACTED_SECRET] [REDACTED]\\"}", "ok": true}',
+          leakedFragments: ['mysecret123'],
+          preservedFragments: ['"ok": true'],
+        },
+        {
+          raw: '{"msg": "Authorization: Bearer \\"a\\\\\\" b\\"", "ok": true}',
+          expected: '{"msg": "Authorization: Bearer [REDACTED]", "ok": true}',
+          leakedFragments: ['a\\\\\\" b', ' b"'],
+          preservedFragments: ['"ok": true'],
+        },
+        {
+          raw: "{'msg': 'Authorization: Bearer \\'secret123\\'', 'ok': true}",
+          expected: "{'msg': 'Authorization: Bearer [REDACTED]', 'ok': true}",
+          leakedFragments: ['secret123'],
+          preservedFragments: ["'ok': true"],
+        },
+        {
+          // FIND-REAUDIT6-003: unknown semicolon param before recognized Digest param, trailing safe fields, AWS SigV4
+          raw: 'Authorization: Digest username="Mufasa"; mac="deadbeef1234"; response="6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', 'deadbeef1234', '6629fae'],
+        },
+        {
+          raw: 'Authorization: Digest username="Mufasa"; ext1=foo; response="6629fae"; unrelated=safe',
+          expected: 'Authorization: Digest [REDACTED]; unrelated=safe',
+          leakedFragments: ['Mufasa', 'deadbeef', '6629fae', 'ext1'],
+          preservedFragments: ['unrelated=safe'],
+        },
+        {
+          raw: 'Authorization: Digest username="Mufasa"; mac="deadbeef"; response="6629fae"; X-Api-Key: 12345',
+          expected: 'Authorization: Digest [REDACTED]; X-Api-Key: [REDACTED]',
+          leakedFragments: ['Mufasa', 'deadbeef', '6629fae', '12345'],
+          preservedFragments: ['X-Api-Key: [REDACTED]'],
+        },
+      ];
+
+      for (const {
+        raw,
+        expected,
+        leakedFragments,
+        preservedFragments,
+      } of reaudit6QuotedAndSemicolonCases) {
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        let current = raw;
+        for (let pass = 0; pass < 5; pass += 1) {
+          current = redactGitHubSecrets(current);
+          expect(current).toBe(expected);
+          expect(containsSensitiveSecretPattern(current)).toBe(false);
+        }
+        const excerpt = sanitizeEvidenceExcerpt(raw, MAX_EVIDENCE_EXCERPT_LENGTH);
+        expect(excerpt).toBe(expected);
+        expect(containsSensitiveSecretPattern(excerpt)).toBe(false);
+        const safeErr = formatSafeError(new Error(raw));
+        expect(containsSensitiveSecretPattern(safeErr)).toBe(false);
+
+        for (const fragment of leakedFragments) {
+          expect(current).not.toContain(fragment);
+          expect(excerpt).not.toContain(fragment);
+          expect(safeErr).not.toContain(fragment);
+        }
+        for (const safePart of preservedFragments ?? []) {
+          expect(current).toContain(safePart);
+          expect(excerpt).toContain(safePart);
+        }
+      }
+
+      // FIND-REAUDIT6-002: C0/C1 whitespace controls (\x09, \x0b, \x0c, \x0d, \x0a, \x85, \u2028, \u2029)
+      const mixedControls =
+        'Authorization: Bearer\x0bsecret1\nAuthorization: Digest\x0cusername="Mufasa", response="6629fae"\r\nAuthorization: Bearer tok1\u0085Proxy-Authorization: Digest tok2\u2028Authorization: Token\tmyTok99\u2029Proxy-Authorization: Basic secret99';
+      expect(containsSensitiveSecretPattern(mixedControls)).toBe(true);
+
+      const excerptMixed = sanitizeEvidenceExcerpt(mixedControls, MAX_EVIDENCE_EXCERPT_LENGTH);
+      const errMixed = formatSafeError(new Error(mixedControls));
+      const directMixed = redactGitHubSecrets(mixedControls);
+      for (const out of [excerptMixed, errMixed, directMixed]) {
+        expect(containsSensitiveSecretPattern(out)).toBe(false);
+        for (const fragment of [
+          'secret1',
+          'Mufasa',
+          '6629fae',
+          'tok1',
+          'tok2',
+          'myTok99',
+          'secret99',
+          'Digestusername',
+          'Bearersecret1',
+        ]) {
+          expect(out).not.toContain(fragment);
+        }
+      }
+      expect(errMixed).not.toContain('\n');
+      expect(errMixed).not.toContain('\r');
+      expect(errMixed).not.toContain('\t');
+      expect(errMixed).not.toContain('\x0b');
+      expect(errMixed).not.toContain('\x0c');
+      expect(errMixed).not.toContain('\u0085');
+    });
   });
 });

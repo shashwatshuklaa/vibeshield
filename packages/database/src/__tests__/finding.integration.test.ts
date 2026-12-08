@@ -2746,6 +2746,74 @@ describe.skipIf(!REPLICA_URI)(
       expect(vf5?.evidence?.redactedExcerpt).toContain(
         'Authorization: AWS4-HMAC-SHA256\t[REDACTED]'
       );
+
+      // FIND-REAUDIT6-001 through FIND-REAUDIT6-003 persistence-boundary verification:
+      const reaudit6Fp = '8'.repeat(64);
+      const reaudit6Excerpt = [
+        '{"outer": "{\\"msg\\": \\"Authorization: Bearer \\\\\\"mysecret123\\\\\\"\\"}", "ok": true}',
+        'Authorization: Digest\x0cusername="Mufasa", response="6629fae"',
+        'Authorization: Bearer\x0bsecret1\u0085Proxy-Authorization: Digest tok2',
+        'Authorization: Digest username="Mufasa"; mac="deadbeef1234"; response="6629fae"',
+      ].join('\n');
+      const reaudit6CallerDigest = createHash('sha256')
+        .update(reaudit6Excerpt, 'utf8')
+        .digest('hex');
+
+      const reaudit6Res = await persistScanFindingsWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken,
+        findings: [
+          makeFindingInput({
+            fingerprint: reaudit6Fp,
+            evidence: {
+              redactedExcerpt: reaudit6Excerpt,
+              digestSha256: reaudit6CallerDigest,
+            },
+          }),
+        ] as never,
+        now: t0,
+      });
+      expect(reaudit6Res.status).toBe('PERSISTED');
+
+      const [vf6, occ6] = await Promise.all([
+        VulnerabilityFindingModel.findOne({
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: reaudit6Fp,
+        }).lean(),
+        ScanFindingOccurrenceModel.findOne({
+          organizationId: orgA,
+          scanId: scan.id,
+          fingerprint: reaudit6Fp,
+        }).lean(),
+      ]);
+
+      expect(vf6).not.toBeNull();
+      expect(occ6).not.toBeNull();
+      expect(vf6?.evidence?.redactedExcerpt).toBe(occ6?.evidence?.redactedExcerpt);
+      expect(vf6?.evidence?.digestSha256).toBe(occ6?.evidence?.digestSha256);
+      expect(vf6?.evidence?.digestSha256).not.toBe(reaudit6CallerDigest);
+      expect(vf6?.evidence?.digestSha256).toBe(
+        createHash('sha256').update(vf6!.evidence!.redactedExcerpt!, 'utf8').digest('hex')
+      );
+
+      for (const secretFragment of [
+        'mysecret123',
+        'Mufasa',
+        '6629fae',
+        'secret1',
+        'tok2',
+        'deadbeef1234',
+      ]) {
+        expect(vf6?.evidence?.redactedExcerpt).not.toContain(secretFragment);
+        expect(occ6?.evidence?.redactedExcerpt).not.toContain(secretFragment);
+      }
+      expect(vf6?.evidence?.redactedExcerpt).toContain('Authorization: Digest [REDACTED]');
+      expect(vf6?.evidence?.redactedExcerpt).toContain('Authorization: Bearer [REDACTED]');
+      expect(vf6?.evidence?.redactedExcerpt).toContain('Proxy-Authorization: Digest [REDACTED]');
     });
   }
 );

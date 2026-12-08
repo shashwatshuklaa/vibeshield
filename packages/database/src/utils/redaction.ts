@@ -13,8 +13,8 @@ const TRUNCATED_PEM_PRIVATE_KEY_PATTERN =
 
 const EXACT_UPPERCASE_REDACTED_PLACEHOLDER_REGEX = /^\[REDACTED(?:_[A-Z0-9_]+)?\]$/;
 // Horizontal whitespace (ASCII space/tab, NBSP U+00A0, vertical tab/form-feed, Unicode space separators)
-// excluding all line breaks (`\r`, `\n`, `\u2028`, `\u2029`).
-const HWS = '[^\\S\\r\\n\\u2028\\u2029]';
+// excluding all line breaks (`\r`, `\n`, `\u0085`, `\u2028`, `\u2029`).
+const HWS = '[^\\S\\r\\n\\u0085\\u2028\\u2029]';
 const SCHEME_PREFIXED_PLACEHOLDER_REGEX = new RegExp(
   `^(?:Bearer|Basic|Token|Digest|ApiKey)${HWS}+(\\[[^\\]]+\\])$`,
   'i'
@@ -320,12 +320,23 @@ function scanQuotedSegmentEnd(line: string, startIndex: number): { end: number; 
   return { end: line.length, closed: false };
 }
 
+/**
+ * Scans a backslash-escaped quoted credential starting at `openBs` backslashes followed by `quote`
+ * (e.g. `\"...\"`, `\\"..."`, `\\\"...\\\"`). Uses backslash-run parity so inner escaped quotes
+ * and literal backslash runs (`bs = 1..8+`) are distinguished from outer closing delimiters.
+ */
 function scanJsonEscapedSegmentEnd(
   line: string,
   startIndex: number
 ): { end: number; closed: boolean } {
-  const quote = line[startIndex + 1]!;
-  let i = startIndex + 2;
+  let openBs = 0;
+  while (startIndex + openBs < line.length && line[startIndex + openBs] === '\\') {
+    openBs += 1;
+  }
+  const quote = line[startIndex + openBs]!;
+  const openIsOdd = openBs % 2 === 1;
+  let i = startIndex + openBs + 1;
+
   while (i < line.length) {
     if (line[i] === '\\') {
       let bsCount = 0;
@@ -334,28 +345,33 @@ function scanJsonEscapedSegmentEnd(
       }
       const afterBsIdx = i + bsCount;
       if (afterBsIdx < line.length && line[afterBsIdx] === quote) {
-        if (bsCount % 2 === 1) {
-          // 1 backslash (`\"` / `\'`) closes the escaped credential; >=3 odd backslashes (`\\\"`)
-          // represent escaped literal backslashes + escaped quote: treat as closing when at end of
-          // credential (followed by outer quote, `;`, whitespace, or EOL), otherwise continue scanning
-          // over the inner escaped quote.
-          const nextCh = line[afterBsIdx + 1];
-          if (
-            bsCount === 1 ||
-            nextCh === undefined ||
-            nextCh === '"' ||
-            nextCh === "'" ||
-            nextCh === ';' ||
-            /\s/.test(nextCh)
-          ) {
+        if (openIsOdd) {
+          if (bsCount === openBs) {
             return { end: afterBsIdx + 1, closed: true };
           }
-          i = afterBsIdx + 1;
-          continue;
+          if (bsCount % 2 === 1) {
+            // Odd run > openBs (e.g., `\\\"` inside `\"...\"`): escaped literal backslashes +
+            // escaped quote. Treat as closing only if immediately at EOL/outer-quote/`;`,
+            // NOT on whitespace inside the credential (such as `\"a\\\" b\"`).
+            const nextCh = line[afterBsIdx + 1];
+            if (nextCh === undefined || nextCh === '"' || nextCh === "'" || nextCh === ';') {
+              return { end: afterBsIdx + 1, closed: true };
+            }
+            i = afterBsIdx + 1;
+            continue;
+          }
+          // Even backslash run before quote inside odd-escaped quote: literal backslashes followed
+          // by an unescaped outer closing quote.
+          return { end: afterBsIdx, closed: false };
         }
-        // Even number of backslashes followed by quote: literal backslashes followed by an
-        // unescaped outer closing quote.
-        return { end: afterBsIdx, closed: false };
+
+        // Even opening backslashes (e.g., `\\"`): matching even backslash run >= openBs closes;
+        // odd run is an escaped inner quote; 0 backslashes is outer terminator.
+        if (bsCount >= openBs && bsCount % 2 === 0) {
+          return { end: afterBsIdx + 1, closed: true };
+        }
+        i = afterBsIdx + 1;
+        continue;
       }
       i = afterBsIdx;
       continue;
@@ -370,47 +386,87 @@ function scanJsonEscapedSegmentEnd(
 }
 
 const AUTH_SCHEME_PREFIX_REGEX = new RegExp(`^([A-Za-z0-9_-]+)(${HWS}+)(?=[^\\s;])`);
-const AUTH_MULTI_PARAM_KEY_REGEX = new RegExp(`^[A-Za-z0-9_.-]+${HWS}*=${HWS}*`);
+const AUTH_MULTI_PARAM_KEY_REGEX = new RegExp(`^([A-Za-z0-9_.-]+)${HWS}*=${HWS}*`);
 const AUTH_MULTI_PARAM_UNQUOTED_REGEX = new RegExp(
-  `^(?:[^\\s\\r\\n\\u2028\\u2029,;"']|;(?!$|[\\s,;])(?![A-Za-z0-9_-]+${HWS}*[:=]))*`
+  `^(?:[^\\s\\r\\n\\u0085\\u2028\\u2029,;"']|;(?!$|[\\s,;])(?![A-Za-z0-9_-]+${HWS}*[:=]))*`
 );
-const AUTH_SEMICOLON_PARAM_NAMES =
-  '(?:username|realm|nonce|uri|response|algorithm|cnonce|opaque|qop|nc|domain|stale|charset|userhash|Credential|SignedHeaders|Signature)';
-const AUTH_MULTI_PARAM_SEP_REGEX = new RegExp(
-  `^${HWS}*,${HWS}*(?=${AUTH_MULTI_PARAM_KEY_REGEX.source.slice(1)})|^${HWS}*;${HWS}*(?=${AUTH_SEMICOLON_PARAM_NAMES}${HWS}*=)|^${HWS}+(?=${AUTH_MULTI_PARAM_KEY_REGEX.source.slice(1)})`,
-  'i'
+const AUTH_RECOGNIZED_PARAM_NAME_REGEX =
+  /^(?:username|realm|nonce|uri|response|algorithm|cnonce|opaque|qop|nc|domain|stale|charset|userhash|credential|signedheaders|signature|mac|ts|ext|hash)$/i;
+const AUTH_COMMA_OR_SPACE_SEP_REGEX = new RegExp(
+  `^${HWS}*,${HWS}*(?=[A-Za-z0-9_.-]+${HWS}*=)|^${HWS}+(?=[A-Za-z0-9_.-]+${HWS}*=)`
 );
+const AUTH_SEMICOLON_PARAM_SEP_REGEX = new RegExp(`^${HWS}*;${HWS}*(?=[A-Za-z0-9_.-]+${HWS}*=)`);
 
+function readSingleAuthParamValueEnd(text: string, valueStart: number): number {
+  if (valueStart < text.length && (text[valueStart] === '"' || text[valueStart] === "'")) {
+    return scanQuotedSegmentEnd(text, valueStart).end;
+  }
+  if (valueStart < text.length && text[valueStart] === '\\') {
+    const bsMatch = /^(\\+)(["'])/.exec(text.slice(valueStart));
+    if (bsMatch) {
+      return valueStart + scanJsonEscapedSegmentEnd(text.slice(valueStart), 0).end;
+    }
+  }
+  const unquoted = AUTH_MULTI_PARAM_UNQUOTED_REGEX.exec(text.slice(valueStart));
+  return valueStart + (unquoted ? unquoted[0].length : 0);
+}
+
+/**
+ * Bounded state-machine parser for `key=value` authorization parameter chains (HTTP Digest,
+ * AWS SigV4, MAC, etc.). Supports comma, space, and semicolon separators, including unknown
+ * intermediate parameters (e.g., `mac=...; response=...`), while stopping before adjacent HTTP
+ * headers (`; X-Api-Key: ...`) or trailing non-auth fields (`; unrelatedField=safe`).
+ */
 function scanAuthMultiParamEnd(text: string): number {
   let pos = 0;
   let lastEnd = 0;
 
   while (pos < text.length) {
-    const remaining = text.slice(pos);
-    const keyMatch = AUTH_MULTI_PARAM_KEY_REGEX.exec(remaining);
+    const keyMatch = AUTH_MULTI_PARAM_KEY_REGEX.exec(text.slice(pos));
     if (!keyMatch) {
       break;
     }
-    pos += keyMatch[0].length;
-    if (pos < text.length && (text[pos] === '"' || text[pos] === "'")) {
-      pos = scanQuotedSegmentEnd(text, pos).end;
-    } else if (
-      pos + 1 < text.length &&
-      text[pos] === '\\' &&
-      (text[pos + 1] === '"' || text[pos + 1] === "'")
-    ) {
-      pos = scanJsonEscapedSegmentEnd(text, pos).end;
-    } else {
-      const unquoted = AUTH_MULTI_PARAM_UNQUOTED_REGEX.exec(text.slice(pos));
-      pos += unquoted ? unquoted[0].length : 0;
-    }
+    pos = readSingleAuthParamValueEnd(text, pos + keyMatch[0].length);
     lastEnd = pos;
 
-    const sepMatch = AUTH_MULTI_PARAM_SEP_REGEX.exec(text.slice(pos));
-    if (!sepMatch) {
+    const rest = text.slice(pos);
+    const commaOrSpace = AUTH_COMMA_OR_SPACE_SEP_REGEX.exec(rest);
+    if (commaOrSpace) {
+      pos += commaOrSpace[0].length;
+      continue;
+    }
+
+    const semiSep = AUTH_SEMICOLON_PARAM_SEP_REGEX.exec(rest);
+    if (!semiSep) {
       break;
     }
-    pos += sepMatch[0].length;
+
+    // Look ahead across `;`-delimited `key=val` segments: continue if the next key is a
+    // recognized auth parameter OR if a later parameter in the semicolon chain is recognized.
+    let probePos = pos + semiSep[0].length;
+    let foundRecognized = false;
+    while (probePos < text.length) {
+      const nextKey = AUTH_MULTI_PARAM_KEY_REGEX.exec(text.slice(probePos));
+      if (!nextKey) {
+        break;
+      }
+      if (AUTH_RECOGNIZED_PARAM_NAME_REGEX.test(nextKey[1]!)) {
+        foundRecognized = true;
+        break;
+      }
+      probePos = readSingleAuthParamValueEnd(text, probePos + nextKey[0].length);
+      const nextSep =
+        AUTH_COMMA_OR_SPACE_SEP_REGEX.exec(text.slice(probePos)) ??
+        AUTH_SEMICOLON_PARAM_SEP_REGEX.exec(text.slice(probePos));
+      if (!nextSep) {
+        break;
+      }
+      probePos += nextSep[0].length;
+    }
+    if (!foundRecognized) {
+      break;
+    }
+    pos += semiSep[0].length;
   }
 
   return lastEnd;
@@ -449,7 +505,7 @@ function redactAuthorizationHeaders(input: string): string {
     let lineEnd = input.length;
     for (let i = valStart; i < input.length; i += 1) {
       const ch = input[i];
-      if (ch === '\r' || ch === '\n' || ch === '\u2028' || ch === '\u2029') {
+      if (ch === '\r' || ch === '\n' || ch === '\u0085' || ch === '\u2028' || ch === '\u2029') {
         lineEnd = i;
         break;
       }
@@ -465,6 +521,7 @@ function redactAuthorizationHeaders(input: string): string {
       const schemePart = schemeMatch[0];
       const afterStart = schemePart.length;
       const afterScheme = lineRest.slice(afterStart);
+      const escapedQuotePrefixMatch = /^(\\+)(["'])/.exec(afterScheme);
 
       if (afterScheme[0] === '"' || afterScheme[0] === "'") {
         const quoted = scanQuotedSegmentEnd(afterScheme, 0);
@@ -490,13 +547,12 @@ function redactAuthorizationHeaders(input: string): string {
           }
           continue;
         }
-      } else if (
-        afterScheme.length >= 2 &&
-        afterScheme[0] === '\\' &&
-        (afterScheme[1] === '"' || afterScheme[1] === "'")
-      ) {
+      } else if (escapedQuotePrefixMatch) {
+        const openPrefixLen = escapedQuotePrefixMatch[0].length;
         const quoted = scanJsonEscapedSegmentEnd(afterScheme, 0);
-        const inner = quoted.closed ? afterScheme.slice(2, quoted.end - 2) : afterScheme.slice(2);
+        const inner = quoted.closed
+          ? afterScheme.slice(openPrefixLen, quoted.end - openPrefixLen)
+          : afterScheme.slice(openPrefixLen);
         if (!(quoted.closed && (inner.length === 0 || /^[,;}\])]/.test(inner)))) {
           const absCredStart = valStart + afterStart;
           const semiIdx = lineRest.indexOf(';', afterStart);
@@ -690,8 +746,8 @@ export function stripAnsiAndUnsafeControls(
 ): string {
   const allowNewlinesAndTabs = options.allowNewlinesAndTabs === true;
   const normalizedLineEndings = allowNewlinesAndTabs
-    ? input.replace(/\r\n|\r|\u2028|\u2029/g, '\n')
-    : input.replace(/\r\n|[\r\n\u2028\u2029]/g, ' ');
+    ? input.replace(/\r\n|\r|\u0085|\u2028|\u2029/g, '\n')
+    : input.replace(/\r\n|[\r\n\u0085\u2028\u2029]/g, ' ');
   const withoutAnsi = stripAnsiSequences(normalizedLineEndings);
 
   const withoutBidiAndInvisible = stripInvisibleAndBidiChars(withoutAnsi);
@@ -703,9 +759,12 @@ export function stripAnsiAndUnsafeControls(
       if (allowNewlinesAndTabs) {
         if (code === 0x09 || code === 0x0a) {
           out += withoutBidiAndInvisible[i];
+        } else if (code === 0x0b || code === 0x0c) {
+          // Normalize vertical-tab / form-feed whitespace controls to space so tokens never fuse.
+          out += ' ';
         }
-      } else if (code === 0x09) {
-        // Normalize horizontal tabs to spaces in single-line sinks so tokens/schemes never fuse.
+      } else if (code === 0x09 || code === 0x0b || code === 0x0c) {
+        // Normalize horizontal/vertical whitespace controls to spaces in single-line sinks.
         out += ' ';
       }
       continue;
@@ -737,9 +796,11 @@ export function sliceUtf16Safely(input: string, maxLength: number): string {
 }
 
 function normalizeForSecretMatching(input: string): string {
-  // Preserve Unicode line/paragraph separators as `\n` before stripping invisible/bidi
-  // obfuscation so adjacent headers separated by U+2028/U+2029 are never fused together.
-  return stripInvisibleAndBidiChars(stripAnsiSequences(input).replace(/[\u2028\u2029]/g, '\n'));
+  // Preserve CR, NEL (U+0085), and Unicode line/paragraph separators (U+2028/U+2029) as `\n`
+  // before stripping invisible/bidi obfuscation so adjacent headers are never fused together.
+  return stripInvisibleAndBidiChars(
+    stripAnsiSequences(input).replace(/\r\n|[\r\u0085\u2028\u2029]/g, '\n')
+  );
 }
 
 /**
