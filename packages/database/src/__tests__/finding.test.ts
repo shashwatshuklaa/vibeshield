@@ -15,6 +15,7 @@ import {
 } from '@vibeshield/types';
 import {
   cancelScanWithLease,
+  containsPlaintextSecretPattern,
   containsSensitiveSecretPattern,
   failScanWithLease,
   formatSafeError,
@@ -1954,6 +1955,234 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
           expect(cur).toContain(safePart);
           expect(ex).toContain(safePart);
         }
+      }
+    });
+
+    it('remediates FIND-REAUDIT8-001 through FIND-REAUDIT8-005: ANSI/CSI/OSC boundaries, escaped quotes, odd backslash-run Digest, unknown directives/AWS4 semicolons, and JSON-escaped Bearer idempotency', () => {
+      interface Reaudit8Case {
+        raw: string;
+        expected: string;
+        leakedFragments: string[];
+        preservedFragments?: string[];
+      }
+
+      const reaudit8Cases: Reaudit8Case[] = [
+        // FIND-REAUDIT8-001: ANSI, CSI (0x9B), OSC (0x9D), and invisible/bidi Unicode boundaries + embedded inside secrets
+        {
+          raw: 'Authorization: Digest\x9busername="Mufasa", response="6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', '6629fae'],
+        },
+        {
+          raw: 'Authorization: Digest\x1b[31musername="Mufasa", response="6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', '6629fae'],
+        },
+        {
+          raw: 'Authorization: Digest\x9d0;title\x9cusername="Mufasa", response="6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', '6629fae'],
+        },
+        {
+          raw: 'Authorization: Digest\u200busername="Mufasa", response="6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', '6629fae'],
+        },
+        {
+          raw: 'Bearer\x1b[31msecret_tok123',
+          expected: 'Bearer [REDACTED]',
+          leakedFragments: ['secret_tok123'],
+        },
+        {
+          raw: 'Bearer\u200bsecret_tok123',
+          expected: 'Bearer [REDACTED]',
+          leakedFragments: ['secret_tok123'],
+        },
+        {
+          raw: 'Bearer\x1b[31msec\u200bret_tok123',
+          expected: 'Bearer [REDACTED]',
+          leakedFragments: ['secret_tok123', 'ret_tok123'],
+        },
+        {
+          raw: '{"token"\x9b:"ghp_1234567890abcdef"}',
+          expected: '{"token" :"[REDACTED_GITHUB_TOKEN]"}',
+          leakedFragments: ['ghp_1234567890abcdef'],
+        },
+        {
+          raw: 'ghp_\x1b[31m123456\u202e7890abcdef',
+          expected: '[REDACTED_GITHUB_TOKEN]',
+          leakedFragments: ['ghp_', '123456', '7890abcdef'],
+        },
+        // FIND-REAUDIT8-002: Backslash-escaped quoted credentials
+        {
+          raw: 'password=\\"hunter2\\"',
+          expected: 'password=\\"[REDACTED_SECRET]\\"',
+          leakedFragments: ['hunter2'],
+        },
+        {
+          raw: 'secret=\\"mysecret123\\"',
+          expected: 'secret=\\"[REDACTED_SECRET]\\"',
+          leakedFragments: ['mysecret123'],
+        },
+        {
+          raw: 'token=\\"tok_secret_123\\"',
+          expected: 'token=\\"[REDACTED_SECRET]\\"',
+          leakedFragments: ['tok_secret_123'],
+        },
+        {
+          raw: 'X-Api-Key: \\"apikey_secret_123\\"',
+          expected: 'X-Api-Key: \\"[REDACTED]\\"',
+          leakedFragments: ['apikey_secret_123'],
+        },
+        {
+          raw: 'Authorization: \\"secret_123456\\"',
+          expected: 'Authorization: \\"[REDACTED_SECRET]\\"',
+          leakedFragments: ['secret_123456'],
+        },
+        // FIND-REAUDIT8-003: Odd backslash-run Digest parsing
+        {
+          raw: 'Authorization: Digest username=\\"a\\\\\\", response=\\"6629fae\\"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['6629fae'],
+        },
+        // FIND-REAUDIT8-004: Unknown directives, malformed parameters, and AWS4 semicolons
+        {
+          raw: 'Authorization: Digest username="Mufasa"; customflag; response="6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', '6629fae'],
+        },
+        {
+          raw: 'Authorization: Digest username="Mufasa"; customflag; Signature="abcdef1234567890"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', 'abcdef1234567890'],
+        },
+        {
+          raw: 'Authorization: Digest username="Mufasa", customflag, response="6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', '6629fae'],
+        },
+        {
+          raw: 'Authorization: Digest username**=abc, response="6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['6629fae'],
+        },
+        {
+          raw: 'Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/s3/aws4_request; SignedHeaders=host;x-amz-date; Signature=abcdef1234567890',
+          expected: 'Authorization: AWS4-HMAC-SHA256 [REDACTED]',
+          leakedFragments: ['AKIAIOSFODNN7EXAMPLE', 'x-amz-date', 'abcdef1234567890'],
+        },
+        {
+          raw: 'Authorization: Digest username="Mufasa"; customflag; response="6629fae"; trailing prose',
+          expected: 'Authorization: Digest [REDACTED]; trailing prose',
+          leakedFragments: ['Mufasa', '6629fae'],
+          preservedFragments: ['trailing prose'],
+        },
+        {
+          raw: 'Authorization: Digest username="Mufasa"; customflag; response="6629fae"; X-Api-Key: secret_key_99',
+          expected: 'Authorization: Digest [REDACTED]; X-Api-Key: [REDACTED]',
+          leakedFragments: ['Mufasa', '6629fae', 'secret_key_99'],
+          preservedFragments: ['X-Api-Key: [REDACTED]'],
+        },
+        // FIND-REAUDIT8-005: JSON-escaped Bearer idempotency
+        {
+          raw: '{"h":"Authorization: \\\\\\"Bearer secret_123456\\\\\\""}',
+          expected: '{"h":"Authorization: \\\\\\"Bearer [REDACTED]\\\\\\""}',
+          leakedFragments: ['secret_123456'],
+          preservedFragments: ['"h":"Authorization:'],
+        },
+        {
+          raw: '{"h":"Authorization: \\"Bearer secret_123456\\""}',
+          expected: '{"h":"Authorization: \\"Bearer [REDACTED]\\""}',
+          leakedFragments: ['secret_123456'],
+          preservedFragments: ['"h":"Authorization:'],
+        },
+        // Combined multi-finding case
+        {
+          raw: '{"auth":"Authorization: Digest\x1b[31musername=\\"a\\\\\\", customflag, response=\\"6629fae\\"","b":"Authorization: \\\\\\"Bearer tok_comb_99\\\\\\""}',
+          expected:
+            '{"auth":"Authorization: Digest [REDACTED]","b":"Authorization: \\\\\\"Bearer [REDACTED]\\\\\\""}',
+          leakedFragments: ['6629fae', 'tok_comb_99'],
+        },
+      ];
+
+      for (const { raw, expected, leakedFragments, preservedFragments } of reaudit8Cases) {
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        expect(containsPlaintextSecretPattern(raw)).toBe(true);
+
+        let cur = raw;
+        for (let pass = 0; pass < 5; pass += 1) {
+          cur = redactGitHubSecrets(cur);
+          expect(cur).toBe(expected);
+          expect(containsSensitiveSecretPattern(cur)).toBe(false);
+          expect(containsPlaintextSecretPattern(cur)).toBe(false);
+        }
+
+        const excerpt = sanitizeEvidenceExcerpt(raw, MAX_EVIDENCE_EXCERPT_LENGTH);
+        expect(excerpt).toBe(expected);
+        expect(containsSensitiveSecretPattern(excerpt)).toBe(false);
+        expect(containsPlaintextSecretPattern(excerpt)).toBe(false);
+
+        const safeErr = formatSafeError(new Error(raw));
+        expect(containsSensitiveSecretPattern(safeErr)).toBe(false);
+        expect(containsPlaintextSecretPattern(safeErr)).toBe(false);
+
+        const lifecycleErr = new ScanLifecycleError(
+          formatSafeError(new Error(raw)),
+          'INVALID_FINDING_INPUT'
+        );
+        expect(containsSensitiveSecretPattern(lifecycleErr.message)).toBe(false);
+
+        const digest = createHash('sha256').update(excerpt, 'utf8').digest('hex');
+        const vfDoc = new VulnerabilityFindingModel(
+          makeValidFindingDoc({ evidence: { redactedExcerpt: excerpt, digestSha256: digest } })
+        );
+        const occDoc = new ScanFindingOccurrenceModel(
+          makeValidOccurrenceDoc({ evidence: { redactedExcerpt: excerpt, digestSha256: digest } })
+        );
+        expect(vfDoc.validateSync()).toBeUndefined();
+        expect(occDoc.validateSync()).toBeUndefined();
+        expect(vfDoc.evidence?.redactedExcerpt).toBe(occDoc.evidence?.redactedExcerpt);
+        expect(vfDoc.evidence?.digestSha256).toBe(occDoc.evidence?.digestSha256);
+
+        for (const frag of leakedFragments) {
+          expect(cur).not.toContain(frag);
+          expect(excerpt).not.toContain(frag);
+          expect(safeErr).not.toContain(frag);
+        }
+        for (const safePart of preservedFragments ?? []) {
+          expect(cur).toContain(safePart);
+          expect(excerpt).toContain(safePart);
+        }
+      }
+
+      // FIND-REAUDIT8-003: Sweep odd openBs (1..21) and even openBs (2..6) with `,` and `;`
+      for (const sep of [',', ';']) {
+        for (let openBs = 1; openBs <= 21; openBs += 2) {
+          const openDelim = '\\'.repeat(openBs) + '"';
+          const closeWithLiteralBs = '\\'.repeat(openBs + 2) + '"';
+          const input = `Authorization: Digest username=${openDelim}a${closeWithLiteralBs}${sep} response=${openDelim}6629fae${openDelim}`;
+          expect(containsSensitiveSecretPattern(input)).toBe(true);
+          const redacted = redactGitHubSecrets(input);
+          expect(redacted).toBe('Authorization: Digest [REDACTED]');
+          expect(redacted).not.toContain('6629fae');
+          expect(containsSensitiveSecretPattern(redacted)).toBe(false);
+          expect(redactGitHubSecrets(redacted)).toBe(redacted);
+        }
+        for (let evenBs = 2; evenBs <= 6; evenBs += 2) {
+          const openDelim = '\\'.repeat(evenBs) + '"';
+          const input = `Authorization: Digest username=${openDelim}a${openDelim}${sep} response=${openDelim}6629fae${openDelim}`;
+          expect(containsSensitiveSecretPattern(input)).toBe(true);
+          const redacted = redactGitHubSecrets(input);
+          expect(redacted).toBe('Authorization: Digest [REDACTED]');
+          expect(redacted).not.toContain('6629fae');
+          expect(containsSensitiveSecretPattern(redacted)).toBe(false);
+        }
+      }
+
+      // FIND-REAUDIT8-002: Safe short values in escaped quotes must not trigger false positives
+      for (const safeInput of ['password=\\"ok\\"', 'token=\\"ab\\"', 'secret=\\"null\\"']) {
+        expect(containsSensitiveSecretPattern(safeInput)).toBe(false);
+        expect(redactGitHubSecrets(safeInput)).toBe(safeInput);
       }
     });
   });

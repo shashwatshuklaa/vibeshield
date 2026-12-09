@@ -2876,6 +2876,80 @@ describe.skipIf(!REPLICA_URI)(
       expect(vf7?.evidence?.redactedExcerpt).toContain('Authorization: Bearer [REDACTED]');
       expect(vf7?.evidence?.redactedExcerpt).toContain('Authorization: Digest [REDACTED]');
       expect(vf7?.evidence?.redactedExcerpt).toContain('"ok": true');
+
+      // FIND-REAUDIT8-001 through FIND-REAUDIT8-005 persistence-boundary verification:
+      const reaudit8Fp = '5'.repeat(64);
+      const reaudit8Excerpt = [
+        'Authorization: Digest\x9busername="Mufasa", response="6629fae"',
+        'Authorization: Digest\x1b[31musername="Mufasa", response="6629fae"',
+        'password=\\"hunter2\\"',
+        'Authorization: Digest username=\\"a\\\\\\", response=\\"6629fae\\"',
+        'Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/s3/aws4_request; SignedHeaders=host;x-amz-date; Signature=abcdef1234567890',
+        '{"h":"Authorization: \\\\\\"Bearer secret_123456\\\\\\""}',
+      ].join('\n');
+      const reaudit8CallerDigest = createHash('sha256')
+        .update(reaudit8Excerpt, 'utf8')
+        .digest('hex');
+
+      const reaudit8Res = await persistScanFindingsWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken,
+        findings: [
+          makeFindingInput({
+            fingerprint: reaudit8Fp,
+            evidence: {
+              redactedExcerpt: reaudit8Excerpt,
+              digestSha256: reaudit8CallerDigest,
+            },
+          }),
+        ] as never,
+        now: t0,
+      });
+      expect(reaudit8Res.status).toBe('PERSISTED');
+
+      const [vf8, occ8] = await Promise.all([
+        VulnerabilityFindingModel.findOne({
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: reaudit8Fp,
+        }).lean(),
+        ScanFindingOccurrenceModel.findOne({
+          organizationId: orgA,
+          scanId: scan.id,
+          fingerprint: reaudit8Fp,
+        }).lean(),
+      ]);
+
+      expect(vf8).not.toBeNull();
+      expect(occ8).not.toBeNull();
+      expect(vf8?.evidence?.redactedExcerpt).toBe(occ8?.evidence?.redactedExcerpt);
+      expect(vf8?.evidence?.digestSha256).toBe(occ8?.evidence?.digestSha256);
+      expect(vf8?.evidence?.digestSha256).not.toBe(reaudit8CallerDigest);
+      expect(vf8?.evidence?.digestSha256).toBe(
+        createHash('sha256').update(vf8!.evidence!.redactedExcerpt!, 'utf8').digest('hex')
+      );
+
+      for (const secretFragment of [
+        'Mufasa',
+        '6629fae',
+        'hunter2',
+        'AKIAIOSFODNN7EXAMPLE',
+        'abcdef1234567890',
+        'secret_123456',
+      ]) {
+        expect(vf8?.evidence?.redactedExcerpt).not.toContain(secretFragment);
+        expect(occ8?.evidence?.redactedExcerpt).not.toContain(secretFragment);
+      }
+      expect(vf8?.evidence?.redactedExcerpt).toContain('password=\\"[REDACTED_SECRET]\\"');
+      expect(vf8?.evidence?.redactedExcerpt).toContain(
+        'Authorization: AWS4-HMAC-SHA256 [REDACTED]'
+      );
+      expect(vf8?.evidence?.redactedExcerpt).toContain(
+        '{"h":"Authorization: \\\\\\"Bearer [REDACTED]\\\\\\""}'
+      );
     });
   }
 );
