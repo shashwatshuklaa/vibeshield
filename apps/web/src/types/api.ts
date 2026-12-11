@@ -1,0 +1,211 @@
+import type {
+  FindingCategory,
+  FindingConfidence,
+  FindingStatus,
+  ScanFailureCode,
+  ScanFindingSummary,
+  ScanLifecycleStatus,
+  ScannerStageSummary,
+  ScanTriggerSource,
+  Severity,
+} from '@vibeshield/types';
+
+export type OrganizationRole = 'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER';
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  displayName: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface LoginResponse {
+  user: AuthUser;
+  accessToken: string;
+  expiresIn: number;
+}
+
+export interface RefreshResponse {
+  accessToken: string;
+  expiresIn: number;
+}
+
+export interface OrganizationSummary {
+  id: string;
+  name: string;
+  slug: string;
+  role: OrganizationRole;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicProject {
+  id: string;
+  organizationId: string;
+  name: string;
+  slug: string;
+  description: string | null;
+  createdBy: string;
+  archivedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaginatedProjectsResponse {
+  projects: PublicProject[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}
+
+export interface ProjectRepositoryConnectionView {
+  id: string;
+  projectId: string;
+  organizationId: string;
+  ownerLogin: string;
+  repoName: string;
+  fullName: string;
+  defaultBranch: string;
+  isPrivate: boolean;
+  repositoryAccessState: string;
+  installationAvailability: string;
+  lastSyncedAt: string | null;
+}
+
+export interface PublicScanRecord {
+  id: string;
+  organizationId: string;
+  projectId: string;
+  requestedRef: string;
+  resolvedCommitSha: string | null;
+  triggerSource: ScanTriggerSource;
+  status: ScanLifecycleStatus;
+  isActive: boolean;
+  attemptCount: number;
+  maxAttempts: number;
+  scannerStages: ScannerStageSummary[];
+  findingSummary: ScanFindingSummary | null;
+  failureCode: ScanFailureCode | null;
+  failureMessage: string | null;
+  queuedAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  failedAt: string | null;
+  cancelledAt: string | null;
+}
+
+export interface PaginatedScansResponse {
+  scans: PublicScanRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface PublicVulnerabilityFinding {
+  id: string;
+  organizationId: string;
+  projectId: string;
+  fingerprint: string;
+  scannerName: string;
+  scannerVersion: string | null;
+  ruleId: string;
+  category: FindingCategory;
+  severity: Severity;
+  confidence: FindingConfidence | null;
+  status: FindingStatus;
+  branchKey: string;
+  title: string;
+  description: string;
+  cweIds: string[];
+  cveIds: string[];
+  references: string[];
+  location: {
+    filePath: string;
+    startLine: number | null;
+    endLine: number | null;
+    startColumn: number | null;
+    endColumn: number | null;
+  };
+  evidence: {
+    redactedExcerpt: string | null;
+    digestSha256: string | null;
+  };
+  firstDetectedScanId: string;
+  lastDetectedScanId: string;
+  firstDetectedAt: string;
+  lastDetectedAt: string;
+  resolvedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaginatedFindingsResponse {
+  findings: PublicVulnerabilityFinding[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface PublicScanFindingOccurrence {
+  id: string;
+  organizationId: string;
+  projectId: string;
+  scanId: string;
+  findingId: string;
+  attemptCount: number;
+  fingerprint: string;
+  scannerName: string;
+  scannerVersion: string | null;
+  ruleId: string;
+  category: FindingCategory;
+  severity: Severity;
+  confidence: FindingConfidence | null;
+  title: string;
+  commitSha: string;
+  location: {
+    filePath: string;
+    startLine: number | null;
+    endLine: number | null;
+    startColumn: number | null;
+    endColumn: number | null;
+  };
+  evidence: {
+    redactedExcerpt: string | null;
+    digestSha256: string | null;
+  };
+  cweIds: string[];
+  cveIds: string[];
+  detectedAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaginatedScanOccurrencesResponse {
+  occurrences: PublicScanFindingOccurrence[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface GitHubInstallationView {
+  id: string;
+  githubInstallationId: number;
+  accountLogin: string;
+  accountType: string;
+  status: string;
+  isActive: boolean;
+  lastSyncedAt: string | null;
+}
+
+export function canTriageFindings(role: OrganizationRole | null | undefined): boolean {
+  return role === 'OWNER' || role === 'ADMIN' || role === 'MEMBER';
+}
+
+export function canTriggerScans(role: OrganizationRole | null | undefined): boolean {
+  return role === 'OWNER' || role === 'ADMIN' || role === 'MEMBER';
+}
