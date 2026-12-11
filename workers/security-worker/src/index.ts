@@ -6,4 +6,6 @@ export * from './acquisition/archive-extractor.js';
 export * from './acquisition/workspace-ownership.js';
 export * from './runtime/security-worker.js';
 export * from './scans/scan-acquisition-processor.js';
+export * from './scans/scan-execution-processor.js';
+export * from './scanners/index.js';
 export * from './worker.js';

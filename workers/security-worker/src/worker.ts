@@ -9,7 +9,7 @@ import {
   type SecurityWorkerRuntime,
   type WorkerDatabaseManagerLike,
 } from './runtime/security-worker.js';
-import { createScanAcquisitionProcessor } from './scans/scan-acquisition-processor.js';
+import { createSecurityScanProcessor } from './scans/scan-execution-processor.js';
 import { createWorkerLogger, formatSafeWorkerMessage, type WorkerLogger } from './utils/logger.js';
 
 export interface StartWorkerHostOptions<TResult = unknown> {
@@ -56,7 +56,7 @@ export async function startSecurityWorkerHost<TResult = unknown>(
             workerId: string;
             workerWorkspaceDir?: string;
           }) =>
-            createScanAcquisitionProcessor({
+            createSecurityScanProcessor({
               config,
               workerId: context.workerId,
               workerWorkspaceDir: context.workerWorkspaceDir,

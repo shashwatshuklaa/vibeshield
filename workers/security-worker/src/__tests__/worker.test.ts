@@ -172,6 +172,20 @@ describe('@vibeshield/security-worker Unit Tests', () => {
         heartbeatIntervalMs: 20_000,
         shutdownGraceMs: 10_000,
         queuePrefix: 'vibeshield',
+        scannerExecutionMode: 'docker',
+        scannerTimeoutMs: 180_000,
+        scannerMaxOutputBytes: 16_777_216,
+        scannerContainerMemory: '1024m',
+        scannerContainerCpus: '1.0',
+        scannerContainerPidsLimit: 128,
+        scannerImages: {
+          semgrep: 'returntocorp/semgrep:1.99.0',
+          gitleaks: 'zricethezav/gitleaks:v8.21.2',
+          trivy: 'aquasec/trivy:0.58.1',
+          osv: 'ghcr.io/google/osv-scanner:v1.9.1',
+        },
+        scannerSemgrepRuleset: 'p/default',
+        enabledScanners: ['semgrep', 'gitleaks', 'trivy', 'osv'],
       });
     });
 

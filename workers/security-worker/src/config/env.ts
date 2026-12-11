@@ -87,6 +87,37 @@ export function isValidInternalWorkerAuthSecret(secret: string): boolean {
   );
 }
 
+export type ScannerExecutionMode = 'docker' | 'local';
+export type SupportedScannerName = 'semgrep' | 'gitleaks' | 'trivy' | 'osv';
+
+const SUPPORTED_SCANNER_NAMES: readonly SupportedScannerName[] = [
+  'semgrep',
+  'gitleaks',
+  'trivy',
+  'osv',
+];
+
+const DEFAULT_SCANNER_IMAGES: Record<SupportedScannerName, string> = {
+  semgrep: 'returntocorp/semgrep:1.99.0',
+  gitleaks: 'zricethezav/gitleaks:v8.21.2',
+  trivy: 'aquasec/trivy:0.58.1',
+  osv: 'ghcr.io/google/osv-scanner:v1.9.1',
+};
+
+const DOCKER_MEMORY_LIMIT_REGEX = /^[1-9][0-9]{0,5}[kmgKMG]$/;
+const DOCKER_CPU_LIMIT_REGEX = /^(?:0\.[1-9]\d*|[1-9]\d*(?:\.\d+)?)$/;
+const SAFE_DOCKER_IMAGE_REGEX = /^[a-z0-9][a-z0-9._/:@-]{1,254}$/i;
+const SAFE_SEMGREP_CONFIG_REGEX = /^[a-zA-Z0-9._:/-]{1,200}$/;
+
+function parseEnabledScannersList(raw: string): SupportedScannerName[] {
+  const parts = raw
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter((part) => part.length > 0);
+  const unique = Array.from(new Set(parts));
+  return unique as SupportedScannerName[];
+}
+
 const workerEnvSchema = baseEnvSchema
   .pick({
     NODE_ENV: true,
@@ -195,6 +226,103 @@ const workerEnvSchema = baseEnvSchema
         message: `INTERNAL_WORKER_AUTH_SECRET must contain at least ${MIN_INTERNAL_AUTH_SECRET_LENGTH} non-whitespace characters.`,
       })
       .optional(),
+    // Optional scanner execution configuration
+    SCANNER_EXECUTION_MODE: z.enum(['docker', 'local']).default('docker'),
+    SCANNER_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(1_800_000).default(180_000),
+    SCANNER_MAX_OUTPUT_BYTES: z.coerce
+      .number()
+      .int()
+      .min(65_536)
+      .max(104_857_600)
+      .default(16_777_216),
+    SCANNER_CONTAINER_MEMORY: z
+      .string()
+      .trim()
+      .regex(
+        DOCKER_MEMORY_LIMIT_REGEX,
+        'SCANNER_CONTAINER_MEMORY must be a valid Docker size (e.g. 1024m).'
+      )
+      .default('1024m'),
+    SCANNER_CONTAINER_CPUS: z
+      .string()
+      .trim()
+      .regex(
+        DOCKER_CPU_LIMIT_REGEX,
+        'SCANNER_CONTAINER_CPUS must be a positive decimal (e.g. 1.0).'
+      )
+      .default('1.0'),
+    SCANNER_CONTAINER_PIDS_LIMIT: z.coerce.number().int().min(16).max(2048).default(128),
+    SCANNER_SEMGREP_IMAGE: z
+      .string()
+      .trim()
+      .regex(
+        SAFE_DOCKER_IMAGE_REGEX,
+        'SCANNER_SEMGREP_IMAGE must be a valid container image reference.'
+      )
+      .default(DEFAULT_SCANNER_IMAGES.semgrep),
+    SCANNER_GITLEAKS_IMAGE: z
+      .string()
+      .trim()
+      .regex(
+        SAFE_DOCKER_IMAGE_REGEX,
+        'SCANNER_GITLEAKS_IMAGE must be a valid container image reference.'
+      )
+      .default(DEFAULT_SCANNER_IMAGES.gitleaks),
+    SCANNER_TRIVY_IMAGE: z
+      .string()
+      .trim()
+      .regex(
+        SAFE_DOCKER_IMAGE_REGEX,
+        'SCANNER_TRIVY_IMAGE must be a valid container image reference.'
+      )
+      .default(DEFAULT_SCANNER_IMAGES.trivy),
+    SCANNER_OSV_IMAGE: z
+      .string()
+      .trim()
+      .regex(
+        SAFE_DOCKER_IMAGE_REGEX,
+        'SCANNER_OSV_IMAGE must be a valid container image reference.'
+      )
+      .default(DEFAULT_SCANNER_IMAGES.osv),
+    SCANNER_SEMGREP_RULESET: z
+      .string()
+      .trim()
+      .regex(SAFE_SEMGREP_CONFIG_REGEX, 'SCANNER_SEMGREP_RULESET contains invalid characters.')
+      .default('p/default'),
+    SCANNER_TRIVY_CACHE_DIR: z
+      .string()
+      .trim()
+      .refine(isValidWorkspaceParentDir, {
+        message:
+          'SCANNER_TRIVY_CACHE_DIR must be an absolute non-root directory path without NUL bytes.',
+      })
+      .transform((value) => path.resolve(value))
+      .optional(),
+    SCANNER_OSV_LOCAL_DB_DIR: z
+      .string()
+      .trim()
+      .refine(isValidWorkspaceParentDir, {
+        message:
+          'SCANNER_OSV_LOCAL_DB_DIR must be an absolute non-root directory path without NUL bytes.',
+      })
+      .transform((value) => path.resolve(value))
+      .optional(),
+    SCANNER_ENABLED_SCANNERS: z
+      .string()
+      .trim()
+      .default('semgrep,gitleaks,trivy,osv')
+      .refine(
+        (raw) => {
+          const parsed = parseEnabledScannersList(raw);
+          return (
+            parsed.length > 0 && parsed.every((name) => SUPPORTED_SCANNER_NAMES.includes(name))
+          );
+        },
+        {
+          message:
+            'SCANNER_ENABLED_SCANNERS must be a non-empty comma-separated subset of semgrep,gitleaks,trivy,osv.',
+        }
+      ),
     // Optional sibling env vars accepted strictly for cross-secret collision checks and never retained on WorkerConfig.
     JWT_ACCESS_SECRET: z.string().optional(),
     GITHUB_CLIENT_SECRET: z.string().optional(),
@@ -296,6 +424,17 @@ export interface WorkerConfig {
   workspaceParentDir?: string;
   internalApiBaseUrl?: string;
   readonly internalWorkerAuthSecret?: string;
+  scannerExecutionMode?: ScannerExecutionMode;
+  scannerTimeoutMs?: number;
+  scannerMaxOutputBytes?: number;
+  scannerContainerMemory?: string;
+  scannerContainerCpus?: string;
+  scannerContainerPidsLimit?: number;
+  scannerImages?: Record<SupportedScannerName, string>;
+  scannerSemgrepRuleset?: string;
+  scannerTrivyCacheDir?: string;
+  scannerOsvLocalDbDir?: string;
+  enabledScanners?: SupportedScannerName[];
 }
 
 /**
@@ -332,6 +471,26 @@ export function loadWorkerConfig(
     ...(parsed.INTERNAL_API_BASE_URL !== undefined
       ? { internalApiBaseUrl: parsed.INTERNAL_API_BASE_URL }
       : {}),
+    scannerExecutionMode: parsed.SCANNER_EXECUTION_MODE,
+    scannerTimeoutMs: parsed.SCANNER_TIMEOUT_MS,
+    scannerMaxOutputBytes: parsed.SCANNER_MAX_OUTPUT_BYTES,
+    scannerContainerMemory: parsed.SCANNER_CONTAINER_MEMORY,
+    scannerContainerCpus: parsed.SCANNER_CONTAINER_CPUS,
+    scannerContainerPidsLimit: parsed.SCANNER_CONTAINER_PIDS_LIMIT,
+    scannerImages: {
+      semgrep: parsed.SCANNER_SEMGREP_IMAGE,
+      gitleaks: parsed.SCANNER_GITLEAKS_IMAGE,
+      trivy: parsed.SCANNER_TRIVY_IMAGE,
+      osv: parsed.SCANNER_OSV_IMAGE,
+    },
+    scannerSemgrepRuleset: parsed.SCANNER_SEMGREP_RULESET,
+    ...(parsed.SCANNER_TRIVY_CACHE_DIR !== undefined
+      ? { scannerTrivyCacheDir: parsed.SCANNER_TRIVY_CACHE_DIR }
+      : {}),
+    ...(parsed.SCANNER_OSV_LOCAL_DB_DIR !== undefined
+      ? { scannerOsvLocalDbDir: parsed.SCANNER_OSV_LOCAL_DB_DIR }
+      : {}),
+    enabledScanners: parseEnabledScannersList(parsed.SCANNER_ENABLED_SCANNERS),
   };
 
   if (parsed.INTERNAL_WORKER_AUTH_SECRET !== undefined) {
