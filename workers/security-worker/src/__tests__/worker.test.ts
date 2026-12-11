@@ -184,7 +184,7 @@ describe('@vibeshield/security-worker Unit Tests', () => {
           trivy: 'aquasec/trivy:0.58.1',
           osv: 'ghcr.io/google/osv-scanner:v1.9.1',
         },
-        scannerSemgrepRuleset: 'p/default',
+        scannerSemgrepRuleset: '/semgrep-rules',
         enabledScanners: ['semgrep', 'gitleaks', 'trivy', 'osv'],
       });
     });

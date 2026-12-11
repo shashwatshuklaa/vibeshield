@@ -85,8 +85,27 @@ pnpm run test:integration
 
 # Real Docker Redis integration tests (from repo root)
 pnpm run test:integration:redis
+
+# Provision pinned scanner images, offline Trivy/OSV DBs, and local Semgrep ruleset
+pnpm run scanners:provision
+
+# Run secret-free scanner runtime diagnostics
+pnpm run scanners:diagnose
+
+# Run opt-in real-container smoke tests against controlled fixtures
+pnpm run scanners:smoke
 ```
 
-## Scope Note
+## Scanner Runtime Provisioning, Diagnostics & Security Model
 
-This workspace currently implements worker runtime/lifecycle coordination, MongoDB lease fencing, BullMQ job consumption, the internal API HTTP archive acquisition client (`createInternalAcquisitionClient()`), and defensive archive extraction into isolated worker workspaces (`extractRepositoryArchive()`). Static security scanner execution (`Semgrep`, `Gitleaks`, `Trivy`), restricted scanner container sandboxes, scan orchestration wiring, webhook triggers, and AI remediation remain unimplemented for upcoming tasks.
+1. **Pinned Scanner Images (No `:latest`)**:
+   - `SCANNER_SEMGREP_IMAGE` (`returntocorp/semgrep:1.99.0`), `SCANNER_GITLEAKS_IMAGE` (`zricethezav/gitleaks:v8.21.2`), `SCANNER_TRIVY_IMAGE` (`aquasec/trivy:0.58.1`), and `SCANNER_OSV_IMAGE` (`ghcr.io/google/osv-scanner:v1.9.1`) must specify an explicit version tag or immutable `@sha256:` digest.
+   - `pnpm run scanners:provision` pulls the pinned images, downloads the offline Trivy DB (`db/trivy.db` + `db/metadata.json`), downloads offline OSV ecosystem bundles (`npm/all.zip`), installs the versioned local Semgrep baseline ruleset (`scripts/scanners/semgrep-baseline-rules.yml`), and writes `provision-manifest.json`.
+2. **Offline-First & Fail-Closed**:
+   - All scanner containers run with `--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--user=65532:65532`, PID/CPU/memory limits, scrubbed environment variables, and read-only `:ro` mounts for `/workspace`, `/trivy-cache`, `/osv-db`, and `/semgrep-rules`.
+   - Repository scans **never** download vulnerability databases or online rulesets (`p/default`) at scan time; missing or corrupt offline artifacts fail explicitly (`SCANNER_DB_UNAVAILABLE`, `SCANNER_RULESET_UNAVAILABLE`).
+3. **Docker Daemon Privilege Boundary & Deployment Prerequisites**:
+   - In `docker` mode, `@vibeshield/security-worker` invokes the Docker CLI to launch isolated scanner containers; granting Docker daemon access to the worker host is a high-privilege boundary (root-equivalent on the host).
+   - **Never** mount the Docker socket into `apps/api` or inside any untrusted scanner container. In production, isolate the worker onto dedicated single-purpose runner nodes or use rootless Docker / Sysbox / microVM isolation.
+4. **Safe Database & Ruleset Updates**:
+   - Re-run `pnpm run scanners:provision` (or an out-of-band maintenance job) on a scheduled cadence, verify with `pnpm run scanners:diagnose`, and atomically swap or update the read-only cache directories outside active scan windows.

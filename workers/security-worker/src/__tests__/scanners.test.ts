@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -9,15 +10,20 @@ import {
   createWorkerLogger,
   defaultScannerCommandExecutor,
   gitleaksAdapter,
+  isPinnedContainerImageReference,
   osvAdapter,
   parseGitleaksReport,
   parseOsvReport,
   parseSemgrepReport,
   parseTrivyReport,
   runScannerPipeline,
+  runScannerRuntimeDiagnostics,
   ScannerExecutionError,
   semgrepAdapter,
   trivyAdapter,
+  verifyOsvOfflineDb,
+  verifySemgrepLocalRules,
+  verifyTrivyOfflineDb,
   type ScannerCommandExecutor,
   type WorkerConfig,
 } from '../index.js';
@@ -54,7 +60,8 @@ function makeConfig(overrides: Partial<WorkerConfig> = {}): WorkerConfig {
       trivy: 'aquasec/trivy:0.58.1',
       osv: 'ghcr.io/google/osv-scanner:v1.9.1',
     },
-    scannerSemgrepRuleset: 'p/default',
+    scannerSemgrepRulesDir: '/var/cache/vibeshield/semgrep-rules',
+    scannerSemgrepRuleset: '/semgrep-rules',
     scannerTrivyCacheDir: '/var/cache/vibeshield/trivy',
     scannerOsvLocalDbDir: '/var/cache/vibeshield/osv',
     enabledScanners: ['semgrep', 'gitleaks', 'trivy', 'osv'],
@@ -431,5 +438,115 @@ describe('Security Scanner Isolation & Adapters', () => {
       ['osv', 'SKIPPED', 'PRIOR_STAGE_FAILED'],
     ]);
     expect(recordedStages.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('validates pinned container images and rejects :latest or untagged references', () => {
+    expect(isPinnedContainerImageReference('aquasec/trivy:0.58.1')).toBe(true);
+    expect(isPinnedContainerImageReference(`aquasec/trivy@sha256:${'a'.repeat(64)}`)).toBe(true);
+    expect(isPinnedContainerImageReference('aquasec/trivy:latest')).toBe(false);
+    expect(isPinnedContainerImageReference('aquasec/trivy')).toBe(false);
+    expect(isPinnedContainerImageReference('localhost:5000/trivy')).toBe(false);
+  });
+
+  it('verifies offline Trivy DB, OSV DB, and local Semgrep rulesets accurately', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'vs-diag-test-'));
+    try {
+      const trivyDir = path.join(tmp, 'trivy');
+      await mkdir(path.join(trivyDir, 'db'), { recursive: true });
+      await writeFile(path.join(trivyDir, 'db', 'trivy.db'), 'sqlite-stub');
+      await writeFile(
+        path.join(trivyDir, 'db', 'metadata.json'),
+        JSON.stringify({ Version: 2, UpdatedAt: '2026-12-01T00:00:00Z' })
+      );
+      expect((await verifyTrivyOfflineDb(trivyDir)).ok).toBe(true);
+      expect((await verifyTrivyOfflineDb(path.join(tmp, 'missing'))).ok).toBe(false);
+
+      const osvDir = path.join(tmp, 'osv');
+      await mkdir(path.join(osvDir, 'npm'), { recursive: true });
+      await writeFile(path.join(osvDir, 'npm', 'all.zip'), 'PK\x03\x04stub');
+      expect((await verifyOsvOfflineDb(osvDir)).ok).toBe(true);
+      expect((await verifyOsvOfflineDb(tmp)).ok).toBe(false);
+
+      const rulesDir = path.join(tmp, 'rules');
+      await mkdir(rulesDir, { recursive: true });
+      await writeFile(path.join(rulesDir, 'baseline.yml'), 'rules: []\n');
+      expect((await verifySemgrepLocalRules(rulesDir)).ok).toBe(true);
+      expect((await verifySemgrepLocalRules(path.join(tmp, 'no-rules'))).ok).toBe(false);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('fails Semgrep in docker mode when local rules directory is not configured', async () => {
+    const logger = createWorkerLogger('silent');
+    const ac = new AbortController();
+    const executor: ScannerCommandExecutor = vi.fn();
+
+    await expect(
+      semgrepAdapter.run({
+        workspacePath: WORKSPACE_PATH,
+        config: makeConfig({ scannerSemgrepRulesDir: undefined }),
+        signal: ac.signal,
+        logger,
+        executor,
+      })
+    ).rejects.toMatchObject({ code: 'SCANNER_RULESET_UNAVAILABLE' });
+    expect(executor).not.toHaveBeenCalled();
+  });
+
+  it('runs runtime diagnostics and reports READY or NOT_READY without leaking secrets', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'vs-runtime-diag-'));
+    try {
+      const trivyDir = path.join(tmp, 'trivy');
+      await mkdir(path.join(trivyDir, 'db'), { recursive: true });
+      await writeFile(path.join(trivyDir, 'db', 'trivy.db'), 'db');
+      await writeFile(path.join(trivyDir, 'db', 'metadata.json'), '{"Version":2}');
+
+      const osvDir = path.join(tmp, 'osv');
+      await mkdir(path.join(osvDir, 'npm'), { recursive: true });
+      await writeFile(path.join(osvDir, 'npm', 'all.zip'), 'zip');
+
+      const rulesDir = path.join(tmp, 'rules');
+      await mkdir(rulesDir, { recursive: true });
+      await writeFile(path.join(rulesDir, 'baseline.yml'), 'rules: []');
+
+      const readyReport = await runScannerRuntimeDiagnostics({
+        config: makeConfig({
+          scannerTrivyCacheDir: trivyDir,
+          scannerOsvLocalDbDir: osvDir,
+          scannerSemgrepRulesDir: rulesDir,
+        }),
+        commandRunner: async (_cmd, args) => {
+          if (args[0] === 'info') {
+            return { exitCode: 0, stdout: '29.10.1', stderr: '' };
+          }
+          return {
+            exitCode: 0,
+            stdout: 'sha256:123456|repo/img@sha256:abcdef',
+            stderr: '',
+          };
+        },
+      });
+      expect(readyReport.overallStatus).toBe('READY');
+      expect(readyReport.images).toHaveLength(4);
+
+      const missingReport = await runScannerRuntimeDiagnostics({
+        config: makeConfig({
+          scannerTrivyCacheDir: trivyDir,
+          scannerOsvLocalDbDir: osvDir,
+          scannerSemgrepRulesDir: rulesDir,
+        }),
+        commandRunner: async (_cmd, args) => {
+          if (args[0] === 'info') {
+            return { exitCode: 0, stdout: '29.10.1', stderr: '' };
+          }
+          return { exitCode: 1, stdout: '', stderr: 'No such image' };
+        },
+      });
+      expect(missingReport.overallStatus).toBe('NOT_READY');
+      expect(missingReport.checks.some((c) => c.status === 'FAIL')).toBe(true);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
   });
 });

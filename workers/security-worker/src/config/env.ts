@@ -109,6 +109,32 @@ const DOCKER_CPU_LIMIT_REGEX = /^(?:0\.[1-9]\d*|[1-9]\d*(?:\.\d+)?)$/;
 const SAFE_DOCKER_IMAGE_REGEX = /^[a-z0-9][a-z0-9._/:@-]{1,254}$/i;
 const SAFE_SEMGREP_CONFIG_REGEX = /^[a-zA-Z0-9._:/-]{1,200}$/;
 
+/**
+ * Validates that a container image reference is pinned to a specific version tag or immutable
+ * `@sha256:` digest and never uses `:latest` or an untagged mutable reference.
+ */
+export function isPinnedContainerImageReference(image: string): boolean {
+  if (typeof image !== 'string') {
+    return false;
+  }
+  const trimmed = image.trim();
+  if (!SAFE_DOCKER_IMAGE_REGEX.test(trimmed)) {
+    return false;
+  }
+  const atIndex = trimmed.indexOf('@');
+  if (atIndex !== -1) {
+    const digest = trimmed.slice(atIndex + 1);
+    return /^sha256:[a-f0-9]{64}$/.test(digest);
+  }
+  const lastSlash = trimmed.lastIndexOf('/');
+  const lastColon = trimmed.lastIndexOf(':');
+  if (lastColon <= lastSlash) {
+    return false;
+  }
+  const tag = trimmed.slice(lastColon + 1).toLowerCase();
+  return tag.length > 0 && tag !== 'latest';
+}
+
 function parseEnabledScannersList(raw: string): SupportedScannerName[] {
   const parts = raw
     .split(',')
@@ -255,40 +281,49 @@ const workerEnvSchema = baseEnvSchema
     SCANNER_SEMGREP_IMAGE: z
       .string()
       .trim()
-      .regex(
-        SAFE_DOCKER_IMAGE_REGEX,
-        'SCANNER_SEMGREP_IMAGE must be a valid container image reference.'
-      )
+      .refine(isPinnedContainerImageReference, {
+        message:
+          'SCANNER_SEMGREP_IMAGE must be a pinned container image reference (no :latest or untagged images).',
+      })
       .default(DEFAULT_SCANNER_IMAGES.semgrep),
     SCANNER_GITLEAKS_IMAGE: z
       .string()
       .trim()
-      .regex(
-        SAFE_DOCKER_IMAGE_REGEX,
-        'SCANNER_GITLEAKS_IMAGE must be a valid container image reference.'
-      )
+      .refine(isPinnedContainerImageReference, {
+        message:
+          'SCANNER_GITLEAKS_IMAGE must be a pinned container image reference (no :latest or untagged images).',
+      })
       .default(DEFAULT_SCANNER_IMAGES.gitleaks),
     SCANNER_TRIVY_IMAGE: z
       .string()
       .trim()
-      .regex(
-        SAFE_DOCKER_IMAGE_REGEX,
-        'SCANNER_TRIVY_IMAGE must be a valid container image reference.'
-      )
+      .refine(isPinnedContainerImageReference, {
+        message:
+          'SCANNER_TRIVY_IMAGE must be a pinned container image reference (no :latest or untagged images).',
+      })
       .default(DEFAULT_SCANNER_IMAGES.trivy),
     SCANNER_OSV_IMAGE: z
       .string()
       .trim()
-      .regex(
-        SAFE_DOCKER_IMAGE_REGEX,
-        'SCANNER_OSV_IMAGE must be a valid container image reference.'
-      )
+      .refine(isPinnedContainerImageReference, {
+        message:
+          'SCANNER_OSV_IMAGE must be a pinned container image reference (no :latest or untagged images).',
+      })
       .default(DEFAULT_SCANNER_IMAGES.osv),
+    SCANNER_SEMGREP_RULES_DIR: z
+      .string()
+      .trim()
+      .refine(isValidWorkspaceParentDir, {
+        message:
+          'SCANNER_SEMGREP_RULES_DIR must be an absolute non-root directory or file path without NUL bytes.',
+      })
+      .transform((value) => path.resolve(value))
+      .optional(),
     SCANNER_SEMGREP_RULESET: z
       .string()
       .trim()
       .regex(SAFE_SEMGREP_CONFIG_REGEX, 'SCANNER_SEMGREP_RULESET contains invalid characters.')
-      .default('p/default'),
+      .default('/semgrep-rules'),
     SCANNER_TRIVY_CACHE_DIR: z
       .string()
       .trim()
@@ -431,6 +466,7 @@ export interface WorkerConfig {
   scannerContainerCpus?: string;
   scannerContainerPidsLimit?: number;
   scannerImages?: Record<SupportedScannerName, string>;
+  scannerSemgrepRulesDir?: string;
   scannerSemgrepRuleset?: string;
   scannerTrivyCacheDir?: string;
   scannerOsvLocalDbDir?: string;
@@ -483,6 +519,9 @@ export function loadWorkerConfig(
       trivy: parsed.SCANNER_TRIVY_IMAGE,
       osv: parsed.SCANNER_OSV_IMAGE,
     },
+    ...(parsed.SCANNER_SEMGREP_RULES_DIR !== undefined
+      ? { scannerSemgrepRulesDir: parsed.SCANNER_SEMGREP_RULES_DIR }
+      : {}),
     scannerSemgrepRuleset: parsed.SCANNER_SEMGREP_RULESET,
     ...(parsed.SCANNER_TRIVY_CACHE_DIR !== undefined
       ? { scannerTrivyCacheDir: parsed.SCANNER_TRIVY_CACHE_DIR }

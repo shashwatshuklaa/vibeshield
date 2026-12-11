@@ -4,7 +4,8 @@ import {
   Severity,
   type NormalizedFindingPersistenceInput,
 } from '@vibeshield/types';
-import { buildIsolatedDockerRunArgs } from './scanner-runner.js';
+import { verifyTrivyOfflineDb } from './diagnostics.js';
+import { buildIsolatedDockerRunArgs, defaultScannerCommandExecutor } from './scanner-runner.js';
 import {
   boundDescription,
   boundRuleId,
@@ -281,6 +282,17 @@ export const trivyAdapter: ScannerAdapter = {
         'SCANNER_DB_UNAVAILABLE',
         'Offline Trivy vulnerability cache directory (SCANNER_TRIVY_CACHE_DIR) is not configured.'
       );
+    }
+
+    if (context.executor === defaultScannerCommandExecutor) {
+      const dbCheck = await verifyTrivyOfflineDb(context.config.scannerTrivyCacheDir);
+      if (!dbCheck.ok) {
+        throw new ScannerExecutionError(
+          'trivy',
+          'SCANNER_DB_UNAVAILABLE',
+          dbCheck.reason ?? 'Trivy offline vulnerability database verification failed.'
+        );
+      }
     }
 
     const mode = context.config.scannerExecutionMode ?? 'docker';

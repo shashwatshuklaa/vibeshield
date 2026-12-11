@@ -4,7 +4,8 @@ import {
   Severity,
   type NormalizedFindingPersistenceInput,
 } from '@vibeshield/types';
-import { buildIsolatedDockerRunArgs } from './scanner-runner.js';
+import { verifyOsvOfflineDb } from './diagnostics.js';
+import { buildIsolatedDockerRunArgs, defaultScannerCommandExecutor } from './scanner-runner.js';
 import {
   boundDescription,
   boundRuleId,
@@ -215,6 +216,17 @@ export const osvAdapter: ScannerAdapter = {
         'SCANNER_DB_UNAVAILABLE',
         'Offline OSV vulnerability database directory (SCANNER_OSV_LOCAL_DB_DIR) is not configured.'
       );
+    }
+
+    if (context.executor === defaultScannerCommandExecutor) {
+      const dbCheck = await verifyOsvOfflineDb(context.config.scannerOsvLocalDbDir);
+      if (!dbCheck.ok) {
+        throw new ScannerExecutionError(
+          'osv',
+          'SCANNER_DB_UNAVAILABLE',
+          dbCheck.reason ?? 'OSV offline vulnerability database verification failed.'
+        );
+      }
     }
 
     const mode = context.config.scannerExecutionMode ?? 'docker';

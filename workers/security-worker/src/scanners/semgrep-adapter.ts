@@ -5,7 +5,8 @@ import {
   type FindingConfidence,
   type NormalizedFindingPersistenceInput,
 } from '@vibeshield/types';
-import { buildIsolatedDockerRunArgs } from './scanner-runner.js';
+import { verifySemgrepLocalRules } from './diagnostics.js';
+import { buildIsolatedDockerRunArgs, defaultScannerCommandExecutor } from './scanner-runner.js';
 import {
   boundDescription,
   boundRuleId,
@@ -189,10 +190,38 @@ export const semgrepAdapter: ScannerAdapter = {
   async run(context: ScannerRunContext): Promise<ScannerStageExecutionResult> {
     const now = context.now ?? (() => new Date());
     const startedAt = now();
-    const ruleset = context.config.scannerSemgrepRuleset ?? 'p/default';
     const mode = context.config.scannerExecutionMode ?? 'docker';
     const timeoutMs = context.config.scannerTimeoutMs ?? 180_000;
     const maxOutputBytes = context.config.scannerMaxOutputBytes ?? 16_777_216;
+
+    if (mode === 'docker' && !context.config.scannerSemgrepRulesDir) {
+      throw new ScannerExecutionError(
+        'semgrep',
+        'SCANNER_RULESET_UNAVAILABLE',
+        'Local Semgrep rules directory (SCANNER_SEMGREP_RULES_DIR) is not configured for offline docker execution.'
+      );
+    }
+
+    if (
+      context.config.scannerSemgrepRulesDir &&
+      context.executor === defaultScannerCommandExecutor
+    ) {
+      const check = await verifySemgrepLocalRules(context.config.scannerSemgrepRulesDir);
+      if (!check.ok) {
+        throw new ScannerExecutionError(
+          'semgrep',
+          'SCANNER_RULESET_UNAVAILABLE',
+          check.reason ?? 'Local Semgrep ruleset verification failed.'
+        );
+      }
+    }
+
+    const ruleset =
+      mode === 'docker'
+        ? '/semgrep-rules'
+        : (context.config.scannerSemgrepRulesDir ??
+          context.config.scannerSemgrepRuleset ??
+          '/semgrep-rules');
 
     const targetPath = mode === 'docker' ? '/workspace' : context.workspacePath;
     const semgrepArgs = [
@@ -215,6 +244,12 @@ export const semgrepAdapter: ScannerAdapter = {
             memory: context.config.scannerContainerMemory ?? '1024m',
             cpus: context.config.scannerContainerCpus ?? '1.0',
             pidsLimit: context.config.scannerContainerPidsLimit ?? 128,
+            extraReadOnlyMounts: [
+              {
+                source: context.config.scannerSemgrepRulesDir!,
+                target: '/semgrep-rules',
+              },
+            ],
             containerArgs: ['semgrep', ...semgrepArgs],
             envVars: {
               SEMGREP_SEND_METRICS: 'off',

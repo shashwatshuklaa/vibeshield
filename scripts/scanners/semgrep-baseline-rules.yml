@@ -1,0 +1,39 @@
+rules:
+  - id: vibeshield.js.security.audit.eval-injection
+    patterns:
+      - pattern: eval($ARG)
+    message: Dynamic code evaluation via eval() can lead to arbitrary code execution.
+    languages: [javascript, typescript]
+    severity: ERROR
+    metadata:
+      confidence: HIGH
+      cwe:
+        - 'CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code'
+      references:
+        - https://owasp.org/www-community/attacks/Code_Injection
+
+  - id: vibeshield.js.security.audit.child-process-exec
+    patterns:
+      - pattern: exec($CMD, ...)
+    message: Unsanitized shell command execution via exec() may allow command injection.
+    languages: [javascript, typescript]
+    severity: ERROR
+    metadata:
+      confidence: MEDIUM
+      cwe:
+        - 'CWE-78: Improper Neutralization of Special Elements used in an OS Command'
+      references:
+        - https://owasp.org/www-community/attacks/Command_Injection
+
+  - id: vibeshield.js.security.audit.sql-string-concat
+    patterns:
+      - pattern: $DB.query("..." + $INPUT)
+    message: SQL query constructed via string concatenation may be vulnerable to SQL injection.
+    languages: [javascript, typescript]
+    severity: ERROR
+    metadata:
+      confidence: HIGH
+      cwe:
+        - 'CWE-89: Improper Neutralization of Special Elements used in an SQL Command'
+      references:
+        - https://owasp.org/www-community/attacks/SQL_Injection

@@ -196,6 +196,7 @@ describe.skipIf(!REPLICA_URI)(
           INTERNAL_WORKER_AUTH_SECRET: 'InternalWorkerSecret_AtLeast32CharactersLong!',
           SCANNER_TRIVY_CACHE_DIR: '/var/cache/vibeshield/trivy',
           SCANNER_OSV_LOCAL_DB_DIR: '/var/cache/vibeshield/osv',
+          SCANNER_SEMGREP_RULES_DIR: '/var/cache/vibeshield/semgrep-rules',
         }),
         workspaceParentDir: tempRoot,
         heartbeatIntervalMs: 500,
