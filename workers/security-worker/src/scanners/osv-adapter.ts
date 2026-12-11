@@ -4,7 +4,7 @@ import {
   Severity,
   type NormalizedFindingPersistenceInput,
 } from '@vibeshield/types';
-import { verifyOsvOfflineDb } from './diagnostics.js';
+import { verifyOsvOfflineDb, verifyProvisionedScannerImage } from './diagnostics.js';
 import { buildIsolatedDockerRunArgs, defaultScannerCommandExecutor } from './scanner-runner.js';
 import {
   boundDescription,
@@ -233,24 +233,37 @@ export const osvAdapter: ScannerAdapter = {
     const timeoutMs = context.config.scannerTimeoutMs ?? 180_000;
     const maxOutputBytes = context.config.scannerMaxOutputBytes ?? 16_777_216;
     const targetPath = mode === 'docker' ? '/workspace' : context.workspacePath;
-    const dbPath = mode === 'docker' ? CONTAINER_OSV_DB_DIR : context.config.scannerOsvLocalDbDir;
 
     const osvArgs = [
       'scan',
       '--format',
       'json',
-      '--offline',
-      '--local-db-path',
-      dbPath,
+      '--experimental-offline-vulnerabilities',
       '-r',
       targetPath,
     ];
+
+    const configuredImage =
+      context.config.scannerImages?.osv ?? 'ghcr.io/google/osv-scanner:v1.9.1';
+    let dockerImageRef = configuredImage;
+    if (
+      mode === 'docker' &&
+      (context.executor === defaultScannerCommandExecutor ||
+        context.config.scannerProvisionManifestPath !== undefined)
+    ) {
+      const verified = await verifyProvisionedScannerImage({
+        scannerName: 'osv',
+        configuredImage,
+        manifestPath: context.config.scannerProvisionManifestPath,
+      });
+      dockerImageRef = verified.verifiedImageRef;
+    }
 
     const command = mode === 'docker' ? 'docker' : 'osv-scanner';
     const args =
       mode === 'docker'
         ? buildIsolatedDockerRunArgs({
-            image: context.config.scannerImages?.osv ?? 'ghcr.io/google/osv-scanner:v1.9.1',
+            image: dockerImageRef,
             workspacePath: context.workspacePath,
             memory: context.config.scannerContainerMemory ?? '1024m',
             cpus: context.config.scannerContainerCpus ?? '1.0',
@@ -258,9 +271,13 @@ export const osvAdapter: ScannerAdapter = {
             extraReadOnlyMounts: [
               {
                 source: context.config.scannerOsvLocalDbDir,
-                target: CONTAINER_OSV_DB_DIR,
+                target: `${CONTAINER_OSV_DB_DIR}/osv-scanner`,
               },
             ],
+            envVars: {
+              HOME: '/tmp',
+              XDG_CACHE_HOME: CONTAINER_OSV_DB_DIR,
+            },
             containerArgs: osvArgs,
           })
         : osvArgs;

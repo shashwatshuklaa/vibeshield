@@ -27,6 +27,9 @@ const report = await runScannerRuntimeDiagnostics({
     scannerOsvLocalDbDir: process.env.SCANNER_OSV_LOCAL_DB_DIR || path.join(defaultCache, 'osv-db'),
     scannerSemgrepRulesDir:
       process.env.SCANNER_SEMGREP_RULES_DIR || path.join(defaultCache, 'semgrep-rules'),
+    scannerProvisionManifestPath:
+      process.env.SCANNER_PROVISION_MANIFEST_PATH ||
+      path.join(defaultCache, 'provision-manifest.json'),
     scannerSemgrepRuleset: process.env.SCANNER_SEMGREP_RULESET || '/semgrep-rules',
     workspaceParentDir: process.env.WORKER_WORKSPACE_DIR,
   },

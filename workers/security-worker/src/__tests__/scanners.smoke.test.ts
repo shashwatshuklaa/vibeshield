@@ -56,6 +56,9 @@ function buildSmokeConfig(): WorkerConfig {
     },
     scannerSemgrepRulesDir:
       process.env.SCANNER_SEMGREP_RULES_DIR || path.join(DEFAULT_CACHE_DIR, 'semgrep-rules'),
+    scannerProvisionManifestPath:
+      process.env.SCANNER_PROVISION_MANIFEST_PATH ||
+      path.join(DEFAULT_CACHE_DIR, 'provision-manifest.json'),
     scannerSemgrepRuleset: '/semgrep-rules',
     scannerTrivyCacheDir:
       process.env.SCANNER_TRIVY_CACHE_DIR || path.join(DEFAULT_CACHE_DIR, 'trivy-cache'),
@@ -124,9 +127,7 @@ describe.skipIf(!SMOKE_ENABLED)('Real Scanner Container Smoke Tests', () => {
       expect(isSafeRepositoryRelativePath(f.location.filePath)).toBe(true);
       expect(f.fingerprint).toMatch(/^[a-f0-9]{64}$/);
       if (f.evidence?.redactedExcerpt) {
-        expect(f.evidence.redactedExcerpt).not.toContain(
-          'ghp_000000000000000000000000000000000000'
-        );
+        expect(f.evidence.redactedExcerpt).not.toContain('AKIAIOSFODNN7VBSLD99');
         const expectedDigest = createHash('sha256')
           .update(f.evidence.redactedExcerpt, 'utf8')
           .digest('hex');

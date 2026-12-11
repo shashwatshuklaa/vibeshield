@@ -22,6 +22,7 @@ import {
   semgrepAdapter,
   trivyAdapter,
   verifyOsvOfflineDb,
+  verifyProvisionedScannerImage,
   verifySemgrepLocalRules,
   verifyTrivyOfflineDb,
   type ScannerCommandExecutor,
@@ -85,7 +86,7 @@ describe('Security Scanner Isolation & Adapters', () => {
     expect(args).toContain('--read-only');
     expect(args).toContain('--cap-drop=ALL');
     expect(args).toContain('--security-opt=no-new-privileges:true');
-    expect(args).toContain('--user=65532:65532');
+    expect(args.some((a) => /^--user=(?!0:0)\d+:\d+$/.test(a))).toBe(true);
     expect(args).toContain('--pids-limit=64');
     expect(args).toContain('--memory=512m');
     expect(args).toContain('--cpus=1.0');
@@ -545,6 +546,83 @@ describe('Security Scanner Isolation & Adapters', () => {
       });
       expect(missingReport.overallStatus).toBe('NOT_READY');
       expect(missingReport.checks.some((c) => c.status === 'FAIL')).toBe(true);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces provisioned image identity and fails closed on missing manifest or digest mismatch', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'vs-img-verify-'));
+    const validDigest = `sha256:${'a'.repeat(64)}`;
+    const wrongDigest = `sha256:${'b'.repeat(64)}`;
+    const manifestPath = path.join(tmp, 'provision-manifest.json');
+
+    try {
+      await expect(
+        verifyProvisionedScannerImage({
+          scannerName: 'trivy',
+          configuredImage: 'aquasec/trivy:0.58.1',
+          manifestPath: undefined,
+        })
+      ).rejects.toMatchObject({ code: 'SCANNER_IMAGE_INTEGRITY_ERROR' });
+
+      await expect(
+        verifyProvisionedScannerImage({
+          scannerName: 'trivy',
+          configuredImage: 'aquasec/trivy:0.58.1',
+          manifestPath: path.join(tmp, 'nonexistent.json'),
+        })
+      ).rejects.toMatchObject({ code: 'SCANNER_IMAGE_INTEGRITY_ERROR' });
+
+      await writeFile(
+        manifestPath,
+        JSON.stringify({
+          images: {
+            trivy: {
+              image: 'aquasec/trivy:0.58.1',
+              id: validDigest,
+              repoDigests: [`aquasec/trivy@${validDigest}`],
+            },
+          },
+        })
+      );
+
+      // Configured image differs from manifest
+      await expect(
+        verifyProvisionedScannerImage({
+          scannerName: 'trivy',
+          configuredImage: 'aquasec/trivy:0.59.0',
+          manifestPath,
+        })
+      ).rejects.toMatchObject({ code: 'SCANNER_IMAGE_INTEGRITY_ERROR' });
+
+      // Digest mismatch from Docker daemon
+      await expect(
+        verifyProvisionedScannerImage({
+          scannerName: 'trivy',
+          configuredImage: 'aquasec/trivy:0.58.1',
+          manifestPath,
+          commandRunner: async () => ({
+            exitCode: 0,
+            stdout: `${wrongDigest}|aquasec/trivy@${wrongDigest}`,
+            stderr: '',
+          }),
+        })
+      ).rejects.toMatchObject({ code: 'SCANNER_IMAGE_INTEGRITY_ERROR' });
+
+      // Exact match resolves to immutable repoDigest
+      const verified = await verifyProvisionedScannerImage({
+        scannerName: 'trivy',
+        configuredImage: 'aquasec/trivy:0.58.1',
+        manifestPath,
+        commandRunner: async () => ({
+          exitCode: 0,
+          stdout: `${validDigest}|aquasec/trivy@${validDigest}`,
+          stderr: '',
+        }),
+      });
+      expect(verified.verifiedImageRef).toBe(`aquasec/trivy@${validDigest}`);
+      expect(verified.imageId).toBe(validDigest);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

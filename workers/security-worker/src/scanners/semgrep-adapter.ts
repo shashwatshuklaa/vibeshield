@@ -5,7 +5,7 @@ import {
   type FindingConfidence,
   type NormalizedFindingPersistenceInput,
 } from '@vibeshield/types';
-import { verifySemgrepLocalRules } from './diagnostics.js';
+import { verifyProvisionedScannerImage, verifySemgrepLocalRules } from './diagnostics.js';
 import { buildIsolatedDockerRunArgs, defaultScannerCommandExecutor } from './scanner-runner.js';
 import {
   boundDescription,
@@ -227,6 +227,7 @@ export const semgrepAdapter: ScannerAdapter = {
     const semgrepArgs = [
       'scan',
       '--json',
+      '--quiet',
       '--no-git-ignore',
       '--disable-version-check',
       '--metrics=off',
@@ -235,11 +236,26 @@ export const semgrepAdapter: ScannerAdapter = {
       targetPath,
     ];
 
+    const configuredImage = context.config.scannerImages?.semgrep ?? 'returntocorp/semgrep:1.99.0';
+    let dockerImageRef = configuredImage;
+    if (
+      mode === 'docker' &&
+      (context.executor === defaultScannerCommandExecutor ||
+        context.config.scannerProvisionManifestPath !== undefined)
+    ) {
+      const verified = await verifyProvisionedScannerImage({
+        scannerName: 'semgrep',
+        configuredImage,
+        manifestPath: context.config.scannerProvisionManifestPath,
+      });
+      dockerImageRef = verified.verifiedImageRef;
+    }
+
     const command = mode === 'docker' ? 'docker' : 'semgrep';
     const args =
       mode === 'docker'
         ? buildIsolatedDockerRunArgs({
-            image: context.config.scannerImages?.semgrep ?? 'returntocorp/semgrep:1.99.0',
+            image: dockerImageRef,
             workspacePath: context.workspacePath,
             memory: context.config.scannerContainerMemory ?? '1024m',
             cpus: context.config.scannerContainerCpus ?? '1.0',
@@ -252,6 +268,7 @@ export const semgrepAdapter: ScannerAdapter = {
             ],
             containerArgs: ['semgrep', ...semgrepArgs],
             envVars: {
+              HOME: '/tmp',
               SEMGREP_SEND_METRICS: 'off',
               SEMGREP_ENABLE_VERSION_CHECK: '0',
             },

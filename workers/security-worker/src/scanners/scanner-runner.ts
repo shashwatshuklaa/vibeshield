@@ -25,6 +25,10 @@ export interface IsolatedDockerRunOptions {
  * untrusted-repository scanners in an isolated container sandbox.
  */
 export function buildIsolatedDockerRunArgs(options: IsolatedDockerRunOptions): string[] {
+  const hostUid = typeof process.getuid === 'function' ? process.getuid() : 65532;
+  const hostGid = typeof process.getgid === 'function' ? process.getgid() : 65532;
+  const containerUser = hostUid !== 0 ? `${hostUid}:${hostGid}` : '65532:65532';
+
   const args: string[] = [
     'run',
     '--rm',
@@ -36,7 +40,7 @@ export function buildIsolatedDockerRunArgs(options: IsolatedDockerRunOptions): s
     `--pids-limit=${options.pidsLimit}`,
     `--memory=${options.memory}`,
     `--cpus=${options.cpus}`,
-    '--user=65532:65532',
+    `--user=${containerUser}`,
     '--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m',
     '--workdir=/workspace',
     `--mount=type=bind,src=${options.workspacePath},dst=/workspace,readonly`,

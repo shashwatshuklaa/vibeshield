@@ -4,7 +4,8 @@ import {
   Severity,
   type NormalizedFindingPersistenceInput,
 } from '@vibeshield/types';
-import { buildIsolatedDockerRunArgs } from './scanner-runner.js';
+import { verifyProvisionedScannerImage } from './diagnostics.js';
+import { buildIsolatedDockerRunArgs, defaultScannerCommandExecutor } from './scanner-runner.js';
 import {
   boundDescription,
   boundRuleId,
@@ -181,17 +182,35 @@ export const gitleaksAdapter: ScannerAdapter = {
       '--report-format',
       'json',
       '--report-path',
-      '-',
+      '/dev/stdout',
+      '--log-level',
+      'error',
       '--redact',
       '--exit-code',
       '1',
     ];
 
+    const configuredImage =
+      context.config.scannerImages?.gitleaks ?? 'zricethezav/gitleaks:v8.21.2';
+    let dockerImageRef = configuredImage;
+    if (
+      mode === 'docker' &&
+      (context.executor === defaultScannerCommandExecutor ||
+        context.config.scannerProvisionManifestPath !== undefined)
+    ) {
+      const verified = await verifyProvisionedScannerImage({
+        scannerName: 'gitleaks',
+        configuredImage,
+        manifestPath: context.config.scannerProvisionManifestPath,
+      });
+      dockerImageRef = verified.verifiedImageRef;
+    }
+
     const command = mode === 'docker' ? 'docker' : 'gitleaks';
     const args =
       mode === 'docker'
         ? buildIsolatedDockerRunArgs({
-            image: context.config.scannerImages?.gitleaks ?? 'zricethezav/gitleaks:v8.21.2',
+            image: dockerImageRef,
             workspacePath: context.workspacePath,
             memory: context.config.scannerContainerMemory ?? '1024m',
             cpus: context.config.scannerContainerCpus ?? '1.0',

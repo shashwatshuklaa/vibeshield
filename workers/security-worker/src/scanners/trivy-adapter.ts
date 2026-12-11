@@ -4,7 +4,7 @@ import {
   Severity,
   type NormalizedFindingPersistenceInput,
 } from '@vibeshield/types';
-import { verifyTrivyOfflineDb } from './diagnostics.js';
+import { verifyProvisionedScannerImage, verifyTrivyOfflineDb } from './diagnostics.js';
 import { buildIsolatedDockerRunArgs, defaultScannerCommandExecutor } from './scanner-runner.js';
 import {
   boundDescription,
@@ -319,11 +319,26 @@ export const trivyAdapter: ScannerAdapter = {
       targetPath,
     ];
 
+    const configuredImage = context.config.scannerImages?.trivy ?? 'aquasec/trivy:0.58.1';
+    let dockerImageRef = configuredImage;
+    if (
+      mode === 'docker' &&
+      (context.executor === defaultScannerCommandExecutor ||
+        context.config.scannerProvisionManifestPath !== undefined)
+    ) {
+      const verified = await verifyProvisionedScannerImage({
+        scannerName: 'trivy',
+        configuredImage,
+        manifestPath: context.config.scannerProvisionManifestPath,
+      });
+      dockerImageRef = verified.verifiedImageRef;
+    }
+
     const command = mode === 'docker' ? 'docker' : 'trivy';
     const args =
       mode === 'docker'
         ? buildIsolatedDockerRunArgs({
-            image: context.config.scannerImages?.trivy ?? 'aquasec/trivy:0.58.1',
+            image: dockerImageRef,
             workspacePath: context.workspacePath,
             memory: context.config.scannerContainerMemory ?? '1024m',
             cpus: context.config.scannerContainerCpus ?? '1.0',
@@ -334,6 +349,9 @@ export const trivyAdapter: ScannerAdapter = {
                 target: CONTAINER_TRIVY_CACHE_DIR,
               },
             ],
+            envVars: {
+              HOME: '/tmp',
+            },
             containerArgs: trivyArgs,
           })
         : trivyArgs;

@@ -319,6 +319,15 @@ const workerEnvSchema = baseEnvSchema
       })
       .transform((value) => path.resolve(value))
       .optional(),
+    SCANNER_PROVISION_MANIFEST_PATH: z
+      .string()
+      .trim()
+      .refine(isValidWorkspaceParentDir, {
+        message:
+          'SCANNER_PROVISION_MANIFEST_PATH must be an absolute non-root file path without NUL bytes.',
+      })
+      .transform((value) => path.resolve(value))
+      .optional(),
     SCANNER_SEMGREP_RULESET: z
       .string()
       .trim()
@@ -467,6 +476,7 @@ export interface WorkerConfig {
   scannerContainerPidsLimit?: number;
   scannerImages?: Record<SupportedScannerName, string>;
   scannerSemgrepRulesDir?: string;
+  scannerProvisionManifestPath?: string;
   scannerSemgrepRuleset?: string;
   scannerTrivyCacheDir?: string;
   scannerOsvLocalDbDir?: string;
@@ -521,6 +531,9 @@ export function loadWorkerConfig(
     },
     ...(parsed.SCANNER_SEMGREP_RULES_DIR !== undefined
       ? { scannerSemgrepRulesDir: parsed.SCANNER_SEMGREP_RULES_DIR }
+      : {}),
+    ...(parsed.SCANNER_PROVISION_MANIFEST_PATH !== undefined
+      ? { scannerProvisionManifestPath: parsed.SCANNER_PROVISION_MANIFEST_PATH }
       : {}),
     scannerSemgrepRuleset: parsed.SCANNER_SEMGREP_RULESET,
     ...(parsed.SCANNER_TRIVY_CACHE_DIR !== undefined

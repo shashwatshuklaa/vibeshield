@@ -8,6 +8,7 @@ import {
   type WorkerConfig,
 } from '../config/env.js';
 import { createScrubbedScannerEnv } from './scanner-runner.js';
+import { ScannerExecutionError } from './types.js';
 
 export type DiagnosticCheckStatus = 'PASS' | 'FAIL' | 'WARN' | 'SKIP';
 
@@ -24,7 +25,134 @@ export interface ScannerImageDiagnostic {
   present: boolean;
   imageId: string | null;
   repoDigests: string[];
+  manifestVerified?: boolean | null;
   error: string | null;
+}
+
+const SHA256_IMAGE_ID_REGEX = /^sha256:[a-f0-9]{64}$/;
+
+interface ProvisionManifestImageEntry {
+  image?: unknown;
+  id?: unknown;
+  repoDigests?: unknown;
+}
+
+interface ProvisionManifestFile {
+  images?: Record<string, ProvisionManifestImageEntry | undefined>;
+}
+
+/**
+ * Verifies that the locally installed Docker image for `scannerName` matches the exact
+ * provisioned image reference and SHA-256 ID recorded in `manifestPath`, failing closed on any
+ * missing manifest, invalid digest, or image mismatch.
+ */
+export async function verifyProvisionedScannerImage(options: {
+  scannerName: SupportedScannerName;
+  configuredImage: string;
+  manifestPath: string | undefined;
+  commandRunner?: DiagnosticCommandRunner;
+}): Promise<{
+  verifiedImageRef: string;
+  imageId: string;
+  repoDigests: string[];
+}> {
+  const { scannerName, configuredImage, manifestPath } = options;
+  const runCmd = options.commandRunner ?? defaultDiagnosticCommandRunner;
+
+  if (!manifestPath) {
+    throw new ScannerExecutionError(
+      scannerName,
+      'SCANNER_IMAGE_INTEGRITY_ERROR',
+      `Provisioning manifest path (SCANNER_PROVISION_MANIFEST_PATH) is not configured for ${scannerName}.`
+    );
+  }
+
+  let parsedManifest: ProvisionManifestFile;
+  try {
+    const raw = await readFile(manifestPath, 'utf8');
+    parsedManifest = JSON.parse(raw) as ProvisionManifestFile;
+  } catch {
+    throw new ScannerExecutionError(
+      scannerName,
+      'SCANNER_IMAGE_INTEGRITY_ERROR',
+      `Provisioning manifest is missing or unreadable for ${scannerName}.`
+    );
+  }
+
+  const entry = parsedManifest?.images?.[scannerName];
+  if (!entry || typeof entry !== 'object') {
+    throw new ScannerExecutionError(
+      scannerName,
+      'SCANNER_IMAGE_INTEGRITY_ERROR',
+      `Provisioning manifest has no entry for scanner "${scannerName}".`
+    );
+  }
+
+  const expectedImage = typeof entry.image === 'string' ? entry.image.trim() : '';
+  const expectedId = typeof entry.id === 'string' ? entry.id.trim() : '';
+  if (!expectedImage || !SHA256_IMAGE_ID_REGEX.test(expectedId)) {
+    throw new ScannerExecutionError(
+      scannerName,
+      'SCANNER_IMAGE_INTEGRITY_ERROR',
+      `Provisioning manifest entry for "${scannerName}" has an invalid image or SHA-256 digest.`
+    );
+  }
+
+  const expectedRepoDigests = Array.isArray(entry.repoDigests)
+    ? entry.repoDigests.filter((d): d is string => typeof d === 'string' && d.includes('@sha256:'))
+    : [];
+
+  const matchesConfigured =
+    expectedImage === configuredImage || expectedRepoDigests.includes(configuredImage);
+  if (!matchesConfigured) {
+    throw new ScannerExecutionError(
+      scannerName,
+      'SCANNER_IMAGE_INTEGRITY_ERROR',
+      `Configured image "${configuredImage}" does not match provisioned image "${expectedImage}".`
+    );
+  }
+
+  const inspectRes = await runCmd('docker', [
+    'image',
+    'inspect',
+    '--format',
+    '{{.Id}}|{{join .RepoDigests ","}}',
+    configuredImage,
+  ]);
+
+  if (inspectRes.exitCode !== 0 || inspectRes.stdout.length === 0) {
+    throw new ScannerExecutionError(
+      scannerName,
+      'SCANNER_IMAGE_INTEGRITY_ERROR',
+      `Provisioned Docker image "${configuredImage}" is missing locally.`
+    );
+  }
+
+  const [actualIdRaw, actualDigestsRaw] = inspectRes.stdout.split('|');
+  const actualId = actualIdRaw?.trim() || '';
+  if (actualId !== expectedId) {
+    throw new ScannerExecutionError(
+      scannerName,
+      'SCANNER_IMAGE_INTEGRITY_ERROR',
+      `Docker image digest mismatch for "${scannerName}": expected ${expectedId}, got ${actualId || 'unknown'}.`
+    );
+  }
+
+  const actualRepoDigests = (actualDigestsRaw ?? '')
+    .split(',')
+    .map((d) => d.trim())
+    .filter((d) => d.length > 0);
+
+  const immutableRef =
+    expectedRepoDigests.find((d) => actualRepoDigests.includes(d)) ??
+    actualRepoDigests.find((d) => d.includes('@sha256:')) ??
+    configuredImage;
+
+  return {
+    verifiedImageRef: immutableRef,
+    imageId: actualId,
+    repoDigests: actualRepoDigests,
+  };
 }
 
 export interface OfflineArtifactCheckResult {
@@ -252,6 +380,7 @@ export async function runScannerRuntimeDiagnostics(options: {
     | 'scannerTrivyCacheDir'
     | 'scannerOsvLocalDbDir'
     | 'scannerSemgrepRulesDir'
+    | 'scannerProvisionManifestPath'
     | 'scannerSemgrepRuleset'
     | 'workspaceParentDir'
   >;
@@ -334,6 +463,24 @@ export async function runScannerRuntimeDiagnostics(options: {
           .split(',')
           .map((d) => d.trim())
           .filter((d) => d.length > 0);
+        let manifestVerified: boolean | null = null;
+        let manifestError: string | null = null;
+        if (config.scannerProvisionManifestPath) {
+          try {
+            await verifyProvisionedScannerImage({
+              scannerName,
+              configuredImage: image,
+              manifestPath: config.scannerProvisionManifestPath,
+              commandRunner: runCmd,
+            });
+            manifestVerified = true;
+          } catch (err) {
+            manifestVerified = false;
+            manifestError =
+              err instanceof Error ? err.message : 'Image manifest verification failed.';
+          }
+        }
+
         images.push({
           scannerName,
           image,
@@ -341,12 +488,18 @@ export async function runScannerRuntimeDiagnostics(options: {
           present: true,
           imageId,
           repoDigests,
-          error: null,
+          manifestVerified,
+          error: manifestError,
         });
         checks.push({
           id: `image-${scannerName}`,
-          status: 'PASS',
-          summary: `${scannerName} image present (${image}).`,
+          status: manifestVerified === false ? 'FAIL' : 'PASS',
+          summary:
+            manifestVerified === false
+              ? manifestError!
+              : manifestVerified === true
+                ? `${scannerName} image present and manifest-verified (${image}).`
+                : `${scannerName} image present (${image}).`,
         });
       } else {
         images.push({
