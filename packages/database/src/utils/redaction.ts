@@ -34,14 +34,14 @@ const SENSITIVE_URL_QUERY_PARAM_PATTERN =
   /([?&#](?:access_token|refresh_token|id_token|api_?key|client_secret|password|passwd|pwd|webhook_secret|signing_secret|secret|token|auth(?:orization)?|sig(?:nature)?|x-amz-signature|x-amz-credential|x-amz-security-token|sas)=)([^&\s'"`<>#]+)/gi;
 
 const BEARER_BASIC_HEADER_PATTERN = new RegExp(
-  `\\b(Bearer|Basic)${HWS}+(\\[REDACTED[^\\s\\r\\n'"\`;\\\\]*|[A-Za-z0-9._~+/=-]{6,})`,
+  `\\b(Bearer|Basic)(?:${HWS}+|\\n[ \\t]+)(\\[REDACTED[^\\s\\r\\n'"\`;\\\\]*|[A-Za-z0-9._~+/=-]{6,})`,
   'gi'
 );
 
 const AUTH_HEADER_PREFIX_PATTERN = new RegExp(`\\b((?:Proxy-)?Authorization${HWS}*:${HWS}*)`, 'gi');
 
 const API_KEY_HEADER_PATTERN = new RegExp(
-  `\\b(X-Api-Key|X-Auth-Token|Private-Token)${HWS}*:${HWS}*([^\\s\\r\\n'"\`;]{4,})`,
+  `\\b(X-Api-Key|X-Auth-Token|Private-Token)${HWS}*:(?:${HWS}*|\\n[ \\t]+)([^\\s\\r\\n'"\`;]{4,})`,
   'gi'
 );
 
@@ -545,10 +545,74 @@ function scanAuthMultiParamEnd(text: string, scheme: string): number {
 }
 
 /**
- * Parses and redacts unquoted, quoted, JSON-escaped quoted, single-character, and multi-parameter
- * (e.g. HTTP Digest / AWS SigV4 with `;`-delimited `SignedHeaders`) `Authorization` and
- * `Proxy-Authorization` header values across ASCII and Unicode horizontal whitespace without
- * consuming adjacent headers or truncating auth scheme keywords.
+ * Computes the logical end offset of an HTTP `Authorization` / `Proxy-Authorization` header value,
+ * safely unfolding RFC 7230 `obs-fold` continuation lines (`\n[ \t]+`) while stopping cleanly
+ * before blank lines, non-indented headers, JSON structural lines, or unrelated indented prose.
+ */
+function findLogicalAuthHeaderEnd(input: string, valStart: number, firstLineEnd: number): number {
+  let curEnd = firstLineEnd;
+  const firstSegment = input.slice(valStart, firstLineEnd).trim();
+  const isMultiParamScheme = /^(?:Digest|AWS4-[A-Za-z0-9-]+|OAuth|MAC)\b/i.test(firstSegment);
+  const isSchemeOnly = /^(?:Bearer|Basic|Digest|Token|ApiKey|OAuth|AWS4-[A-Za-z0-9-]+)$/i.test(
+    firstSegment
+  );
+
+  while (curEnd < input.length && input[curEnd] === '\n') {
+    const nextStart = curEnd + 1;
+    if (nextStart >= input.length || (input[nextStart] !== ' ' && input[nextStart] !== '\t')) {
+      break;
+    }
+
+    let nextEnd = input.length;
+    for (let i = nextStart; i < input.length; i += 1) {
+      const ch = input[i];
+      if (ch === '\r' || ch === '\n' || ch === '\u0085' || ch === '\u2028' || ch === '\u2029') {
+        nextEnd = i;
+        break;
+      }
+    }
+
+    const nextLine = input.slice(nextStart, nextEnd);
+    const trimmedNext = nextLine.trim();
+    if (trimmedNext.length === 0) {
+      break;
+    }
+    if (
+      /^[}\]]/.test(trimmedNext) ||
+      /^"[^"]+"[ \t]*:/.test(trimmedNext) ||
+      AUTH_ADJACENT_HEADER_REGEX.test(trimmedNext)
+    ) {
+      break;
+    }
+
+    const prevTrimmed = input.slice(valStart, curEnd).trimEnd();
+    const prevEndsWithContinuation =
+      prevTrimmed.length === 0 || prevTrimmed.endsWith(',') || prevTrimmed.endsWith(';');
+    const nextLooksLikeAuthParam =
+      AUTH_MULTI_PARAM_KEY_REGEX.test(trimmedNext) ||
+      AUTH_MALFORMED_PARAM_KEY_REGEX.test(trimmedNext) ||
+      /^(?:Bearer|Basic|Digest|Token|ApiKey|OAuth|AWS4-[A-Za-z0-9-]+)\b/i.test(trimmedNext);
+
+    if (
+      prevEndsWithContinuation ||
+      isSchemeOnly ||
+      (isMultiParamScheme && nextLooksLikeAuthParam)
+    ) {
+      curEnd = nextEnd;
+      continue;
+    }
+
+    break;
+  }
+
+  return curEnd;
+}
+
+/**
+ * Parses and redacts unquoted, quoted, JSON-escaped quoted, single-character, folded (`obs-fold`),
+ * and multi-parameter (e.g. HTTP Digest / AWS SigV4 with `;`-delimited `SignedHeaders`)
+ * `Authorization` and `Proxy-Authorization` header values across ASCII and Unicode horizontal
+ * whitespace without consuming adjacent headers or truncating auth scheme keywords.
  */
 function redactAuthorizationHeaders(input: string): string {
   AUTH_HEADER_PREFIX_PATTERN.lastIndex = 0;
@@ -586,7 +650,37 @@ function redactAuthorizationHeaders(input: string): string {
         break;
       }
     }
-    if (valStart >= lineEnd) {
+
+    const logicalEnd = findLogicalAuthHeaderEnd(input, valStart, lineEnd);
+    if (valStart >= logicalEnd) {
+      continue;
+    }
+
+    if (logicalEnd > lineEnd) {
+      // Unfold `obs-fold` continuation lines (`\n[ \t]+`) and redact the logical header;
+      // fail closed on ambiguous folded headers by redacting the entire folded value.
+      const unfolded = input
+        .slice(valStart, logicalEnd)
+        .replace(/\n[ \t]+/g, ' ')
+        .trimStart();
+      const singleLineSynthetic = `Authorization: ${unfolded}`;
+      const redactedSingle = redactAuthorizationHeaders(singleLineSynthetic);
+      const redactedVal = redactedSingle.startsWith('Authorization: ')
+        ? redactedSingle.slice('Authorization: '.length)
+        : '[REDACTED]';
+      const firstLineTrimmed = input.slice(valStart, lineEnd).trim();
+      const isCleanlyRedacted =
+        isAlreadyRedactedOrSafePlaceholder(redactedVal) ||
+        /^[A-Za-z0-9_-]+\s+\[REDACTED(?:_[A-Z0-9_]+)?\]$/.test(redactedVal);
+      const foldedReplacement = !isCleanlyRedacted
+        ? /^(?:Bearer|Basic|Digest|Token|ApiKey|OAuth|AWS4-[A-Za-z0-9-]+)\b/i.test(firstLineTrimmed)
+          ? `${firstLineTrimmed.split(/\s+/)[0]} [REDACTED]`
+          : '[REDACTED]'
+        : redactedVal;
+      const wsBefore = !/[ \t]$/.test(prefix) ? ' ' : '';
+      result += input.slice(cursor, valStart) + wsBefore + foldedReplacement;
+      cursor = logicalEnd;
+      AUTH_HEADER_PREFIX_PATTERN.lastIndex = cursor;
       continue;
     }
 
@@ -706,7 +800,7 @@ function redactAuthorizationHeaders(input: string): string {
 }
 
 const API_KEY_HEADER_PREFIX_PATTERN = new RegExp(
-  `\\b(X-Api-Key|X-Auth-Token|Private-Token)${HWS}*:${HWS}*`,
+  `\\b(X-Api-Key|X-Auth-Token|Private-Token)${HWS}*:(?:${HWS}*|\\n[ \\t]+)`,
   'gi'
 );
 
@@ -883,47 +977,33 @@ const ANSI_STICKY_PATTERN = new RegExp(
   'y'
 );
 
-const AUTH_SCHEME_KEYWORD_BOUNDARY_REGEX =
-  /(?:^|[^A-Za-z0-9_-])(?:Bearer|Basic|Digest|Token|ApiKey|OAuth|AWS4-HMAC-SHA256)$/i;
-const SENSITIVE_KEY_ASSIGNMENT_LOOKAHEAD_REGEX = new RegExp(
-  `^(?:${SENSITIVE_ASSIGNMENT_KEY_LIST}|AccountKey|SharedAccessKey|SharedAccessSignature|Signature)[ \\t]*[:=]`,
-  'i'
-);
-const HYPHENATED_HEADER_LOOKAHEAD_REGEX = /^[A-Za-z0-9]+-[A-Za-z0-9-]+[ \t]*:/;
-const AUTH_SCHEME_LOOKAHEAD_REGEX = new RegExp(
-  `^(?:Bearer|Basic|Digest|Token|ApiKey|OAuth|AWS4-HMAC-SHA256)(?:${HWS}+|["'\\\\])`,
-  'i'
-);
-const URI_SCHEME_LOOKAHEAD_REGEX =
-  /^(?:mongodb(?:\+srv)?|rediss?|postgres(?:ql)?|mysql|mariadb|amqps?|mssql|sqlserver|cockroachdb|clickhouse|neo4j(?:\+s)?|oracle|s?ftps?|https?):\/\//i;
-const SECRET_PREFIX_LOOKAHEAD_REGEX =
-  /^(?:gh[pousr]_|github_pat_|whsec_|eyJ|(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AIPA|ANPA|ANVA|APKA|AROA|ASCA)[A-Z0-9]{16}|xox[baprs]-|(?:sk|rk)_(?:live|test)_|sk-(?:proj-|svcacct-|admin-)?|AIza|ya29\.|glpat-|npm_|pypi-|SG\.|hf_|hvs\.|dop_v1_)/;
-
-function shouldPreserveBoundarySpace(before: string, after: string): boolean {
-  if (AUTH_SCHEME_KEYWORD_BOUNDARY_REGEX.test(before) && /^[A-Za-z0-9_"'\\]/.test(after)) {
-    return true;
-  }
-  if (/[A-Za-z0-9_]$/.test(before)) {
-    return (
-      SENSITIVE_KEY_ASSIGNMENT_LOOKAHEAD_REGEX.test(after) ||
-      HYPHENATED_HEADER_LOOKAHEAD_REGEX.test(after) ||
-      AUTH_SCHEME_LOOKAHEAD_REGEX.test(after) ||
-      URI_SCHEME_LOOKAHEAD_REGEX.test(after) ||
-      SECRET_PREFIX_LOOKAHEAD_REGEX.test(after)
-    );
-  }
-  return false;
+interface NormalizedWithMap {
+  text: string;
+  origStarts: number[];
+  origEnds: number[];
 }
 
-function normalizeControlAndAnsiBoundaries(input: string, allowNewlinesAndTabs: boolean): string {
-  const lineNormalized = allowNewlinesAndTabs
+function normalizeLineEndings(input: string, allowNewlinesAndTabs: boolean): string {
+  return allowNewlinesAndTabs
     ? input.replace(/\r\n|\r|\u0085|\u2028|\u2029/g, '\n')
     : input.replace(/\r\n|[\r\n\u0085\u2028\u2029]/g, ' ');
+}
 
-  let out = '';
+const AUTH_SCHEME_KEYWORD_BOUNDARY_REGEX =
+  /(?:^|[^A-Za-z0-9_-])(?:Bearer|Basic|Digest|Token|ApiKey|OAuth|AWS4-HMAC-SHA256)$/i;
+
+function normalizeControlAndAnsiWithMap(
+  lineNormalized: string,
+  allowNewlinesAndTabs: boolean,
+  mode: 'collapsed' | 'scheme-collapsed' | 'spaced' | 'word-spaced'
+): NormalizedWithMap {
+  let text = '';
+  const origStarts: number[] = [];
+  const origEnds: number[] = [];
   let i = 0;
 
   while (i < lineNormalized.length) {
+    const runStart = i;
     let sawBareControl = false;
     let sawAnsiOrInvisible = false;
 
@@ -963,26 +1043,41 @@ function normalizeControlAndAnsiBoundaries(input: string, allowNewlinesAndTabs: 
       break;
     }
 
-    if (sawBareControl) {
-      out += ' ';
+    if (
+      sawBareControl ||
+      (sawAnsiOrInvisible &&
+        (mode === 'spaced' ||
+          (mode === 'word-spaced' &&
+            /[A-Za-z0-9_]$/.test(text) &&
+            (lineNormalized.startsWith('[REDACTED', i) ||
+              /^[A-Za-z0-9_+-]+:\/\//.test(lineNormalized.slice(i)) ||
+              /^[A-Za-z0-9_-]+[ \t]*[:=][ \t]*["'\\]*\[REDACTED/.test(lineNormalized.slice(i)))) ||
+          (mode === 'scheme-collapsed' &&
+            AUTH_SCHEME_KEYWORD_BOUNDARY_REGEX.test(text) &&
+            /^[A-Za-z0-9_"'\\]/.test(lineNormalized.slice(i)))))
+    ) {
+      text += ' ';
+      origStarts.push(runStart);
+      origEnds.push(i);
       continue;
     }
 
     if (sawAnsiOrInvisible) {
-      const after = lineNormalized.slice(i);
-      if (shouldPreserveBoundarySpace(out, after)) {
-        out += ' ';
-      }
       continue;
     }
 
     const cp = lineNormalized.codePointAt(i)!;
     const step = cp > 0xffff ? 2 : 1;
-    out += lineNormalized.slice(i, i + step);
+    const ch = lineNormalized.slice(i, i + step);
+    text += ch;
+    for (let u = 0; u < step; u += 1) {
+      origStarts.push(i);
+      origEnds.push(i + step);
+    }
     i += step;
   }
 
-  return out;
+  return { text, origStarts, origEnds };
 }
 
 /**
@@ -998,13 +1093,18 @@ export function stripAnsiSequences(input: string): string {
 /**
  * Strips ANSI CSI/OSC/ESC terminal escape sequences and unsafe C0/C1 control characters.
  * Preserves `\n` and `\t` when `allowNewlinesAndTabs` is true, and strips Unicode bidi/zero-width
- * formatting characters while preserving auth-scheme and assignment-key token boundaries.
+ * formatting characters without disturbing legitimate international text.
  */
 export function stripAnsiAndUnsafeControls(
   input: string,
   options: { allowNewlinesAndTabs?: boolean } = {}
 ): string {
-  return normalizeControlAndAnsiBoundaries(input, options.allowNewlinesAndTabs === true);
+  const allowNewlinesAndTabs = options.allowNewlinesAndTabs === true;
+  return normalizeControlAndAnsiWithMap(
+    normalizeLineEndings(input, allowNewlinesAndTabs),
+    allowNewlinesAndTabs,
+    'collapsed'
+  ).text;
 }
 
 /**
@@ -1028,11 +1128,60 @@ export function sliceUtf16Safely(input: string, maxLength: number): string {
 const NON_ASCII_SPACE_SPLIT_SECRET_PATTERN =
   /(?<![A-Za-z0-9])(gh[pousr]_|github_pat_|whsec_|(?:sk|rk)_(?:live|test)_|sk-(?:proj-|svcacct-|admin-)?|glpat-|npm_|pypi-|hf_|dop_v1_)[\u00a0\u2000-\u200a\u202f\u205f\u3000]+([A-Za-z0-9_-]{8,})/g;
 
-function normalizeForSecretMatching(input: string): string {
-  return normalizeControlAndAnsiBoundaries(input, true).replace(
-    NON_ASCII_SPACE_SPLIT_SECRET_PATTERN,
-    '$1$2'
-  );
+interface OrigSpanEdit {
+  start: number;
+  end: number;
+  replacement: string;
+}
+
+function extractMappedEdits(mapRes: NormalizedWithMap, redacted: string): OrigSpanEdit[] {
+  const src = mapRes.text;
+  const edits: OrigSpanEdit[] = [];
+  let si = 0;
+  let di = 0;
+
+  while (si < src.length && di < redacted.length) {
+    if (src[si] === redacted[di]) {
+      si += 1;
+      di += 1;
+      continue;
+    }
+
+    // Sync to the next matching anchor after the `[REDACTED...]` replacement.
+    const rStart = di;
+    let rEnd = di;
+    if (redacted.startsWith('[REDACTED', di)) {
+      const closeBracket = redacted.indexOf(']', di);
+      rEnd = closeBracket !== -1 ? closeBracket + 1 : redacted.length;
+    } else {
+      const nextRedacted = redacted.indexOf('[REDACTED', di);
+      if (nextRedacted !== -1) {
+        const closeBracket = redacted.indexOf(']', nextRedacted);
+        rEnd = closeBracket !== -1 ? closeBracket + 1 : redacted.length;
+      } else {
+        rEnd = redacted.length;
+      }
+    }
+
+    const anchor = redacted.slice(rEnd, Math.min(redacted.length, rEnd + 8));
+    let nextSi = src.length;
+    if (anchor.length > 0) {
+      const found = src.indexOf(anchor, si);
+      if (found !== -1) {
+        nextSi = found;
+      }
+    }
+
+    if (si < nextSi && si < mapRes.origStarts.length) {
+      const origStart = mapRes.origStarts[si]!;
+      const origEnd = mapRes.origEnds[Math.min(nextSi - 1, mapRes.origEnds.length - 1)]!;
+      edits.push({ start: origStart, end: origEnd, replacement: redacted.slice(rStart, rEnd) });
+    }
+    si = nextSi;
+    di = rEnd;
+  }
+
+  return edits;
 }
 
 const CONTEXTUAL_SIGNATURE_ASSIGNMENT_PATTERN =
@@ -1075,23 +1224,12 @@ function redactContextualSignatureAssignments(input: string): string {
   );
 }
 
-/**
- * Redacts GitHub token prefixes, authorization/API-key headers, PEM private-key blocks
- * (complete and truncated), JWTs, webhook secrets, AWS/cloud tokens, credentialed database/HTTP
- * URLs, sensitive URL query parameters, structured JSON/YAML/quoted key-value credential
- * assignments, and explicit secret values from strings, logs, or excerpts. ANSI terminal escape
- * sequences, zero-width invisibles, and bidi obfuscation are stripped prior to matching so split
- * tokens cannot evade redaction.
- */
-export function redactGitHubSecrets(
-  input: string,
-  extraSecrets: ReadonlyArray<string | undefined | null> = []
+function redactNormalizedCore(
+  normalized: string,
+  extraSecrets: ReadonlyArray<string | undefined | null>
 ): string {
-  if (typeof input !== 'string' || input.length === 0) {
-    return input;
-  }
-
-  let sanitized = normalizeForSecretMatching(input)
+  let sanitized = normalized
+    .replace(NON_ASCII_SPACE_SPLIT_SECRET_PATTERN, '$1$2')
     .replace(COMPLETE_PEM_PRIVATE_KEY_PATTERN, '[REDACTED_PEM_PRIVATE_KEY]')
     .replace(TRUNCATED_PEM_PRIVATE_KEY_PATTERN, '[REDACTED_PEM_PRIVATE_KEY]');
 
@@ -1125,6 +1263,94 @@ export function redactGitHubSecrets(
 }
 
 /**
+ * Redacts GitHub token prefixes, authorization/API-key headers, PEM private-key blocks
+ * (complete and truncated), JWTs, webhook secrets, AWS/cloud tokens, credentialed database/HTTP
+ * URLs, sensitive URL query parameters, structured JSON/YAML/quoted key-value credential
+ * assignments, and explicit secret values from strings, logs, or excerpts. Uses both
+ * boundary-spaced and collapsed representations when ANSI/invisible characters are present so
+ * neither token fusion nor split secrets can evade redaction without relying on allowlists.
+ */
+export function redactGitHubSecrets(
+  input: string,
+  extraSecrets: ReadonlyArray<string | undefined | null> = []
+): string {
+  if (typeof input !== 'string' || input.length === 0) {
+    return input;
+  }
+
+  const lineNormalized = normalizeLineEndings(input, true);
+  const spacedMap = normalizeControlAndAnsiWithMap(lineNormalized, true, 'spaced');
+  const schemeCollapsedMap = normalizeControlAndAnsiWithMap(
+    lineNormalized,
+    true,
+    'scheme-collapsed'
+  );
+  const collapsedMap = normalizeControlAndAnsiWithMap(lineNormalized, true, 'collapsed');
+
+  if (spacedMap.text === collapsedMap.text) {
+    return redactNormalizedCore(collapsedMap.text, extraSecrets);
+  }
+
+  const redactedSpaced = redactNormalizedCore(spacedMap.text, extraSecrets);
+  const redactedSchemeCollapsed =
+    schemeCollapsedMap.text === collapsedMap.text
+      ? undefined
+      : redactNormalizedCore(schemeCollapsedMap.text, extraSecrets);
+  const redactedCollapsed = redactNormalizedCore(collapsedMap.text, extraSecrets);
+
+  const spacedChanged = redactedSpaced !== spacedMap.text;
+  const schemeChanged =
+    redactedSchemeCollapsed !== undefined && redactedSchemeCollapsed !== schemeCollapsedMap.text;
+  const collapsedChanged = redactedCollapsed !== collapsedMap.text;
+
+  if (!spacedChanged && !schemeChanged && !collapsedChanged) {
+    return collapsedMap.text;
+  }
+  if (spacedChanged && !schemeChanged && !collapsedChanged) {
+    return redactedSpaced;
+  }
+  if (schemeChanged && !spacedChanged && !collapsedChanged) {
+    return redactedSchemeCollapsed!;
+  }
+  if (collapsedChanged && !spacedChanged && !schemeChanged) {
+    return redactedCollapsed;
+  }
+
+  const edits: OrigSpanEdit[] = [];
+  if (spacedChanged) {
+    edits.push(...extractMappedEdits(spacedMap, redactedSpaced));
+  }
+  if (schemeChanged) {
+    edits.push(...extractMappedEdits(schemeCollapsedMap, redactedSchemeCollapsed!));
+  }
+  if (collapsedChanged) {
+    edits.push(...extractMappedEdits(collapsedMap, redactedCollapsed));
+  }
+
+  const allEdits = edits.sort((a, b) => a.start - b.start || b.end - a.end);
+
+  const merged: OrigSpanEdit[] = [];
+  for (const edit of allEdits) {
+    const prev = merged[merged.length - 1];
+    if (!prev || edit.start >= prev.end) {
+      merged.push(edit);
+    } else if (edit.end - edit.start > prev.end - prev.start) {
+      merged[merged.length - 1] = edit;
+    }
+  }
+
+  let rebuilt = '';
+  let origCursor = 0;
+  for (const edit of merged) {
+    rebuilt += lineNormalized.slice(origCursor, edit.start) + edit.replacement;
+    origCursor = edit.end;
+  }
+  rebuilt += lineNormalized.slice(origCursor);
+
+  return normalizeControlAndAnsiWithMap(rebuilt, true, 'word-spaced').text;
+}
+
+/**
  * Redacts full input BEFORE safely bounding to `maxLength` so secrets spanning a truncation
  * boundary are replaced rather than left as partial secret fragments.
  */
@@ -1139,14 +1365,12 @@ export function redactAndBoundText(
 
 /**
  * Actively sanitizes and redacts a finding evidence excerpt:
- * - Strips ANSI CSI/OSC/ESC sequences, unsafe C0/C1 controls (preserving `\n` and `\t`),
- *   Unicode bidi controls, and zero-width invisibles.
- * - Redacts all recognized secret formats BEFORE bounding length.
+ * - Redacts all recognized secret formats across raw ANSI/invisible/control boundaries BEFORE
+ *   stripping controls or bounding length.
  * - Safely bounds to `maxLength` without splitting UTF-16 surrogate pairs.
  */
 export function sanitizeEvidenceExcerpt(input: string, maxLength: number): string {
-  const controlSanitized = stripAnsiAndUnsafeControls(input, { allowNewlinesAndTabs: true });
-  return redactAndBoundText(controlSanitized, maxLength);
+  return redactAndBoundText(input, maxLength);
 }
 
 const SENSITIVE_PATTERN_CHECKS: readonly RegExp[] = [
@@ -1158,36 +1382,57 @@ const SENSITIVE_PATTERN_CHECKS: readonly RegExp[] = [
   KNOWN_PROVIDER_SECRET_PATTERN,
 ];
 
-/**
- * Checks whether an arbitrary string contains any unredacted plaintext secret pattern
- * (stripping ANSI/zero-width/bidi obfuscation prior to evaluation).
- */
-export function containsSensitiveSecretPattern(value: unknown): boolean {
-  if (typeof value !== 'string' || value.length === 0) {
-    return false;
-  }
-  const normalized = normalizeForSecretMatching(value);
+function hasSensitivePatternInNormalized(normalized: string): boolean {
+  const spaceNormalized = normalized.replace(NON_ASCII_SPACE_SPLIT_SECRET_PATTERN, '$1$2');
   for (const pattern of SENSITIVE_PATTERN_CHECKS) {
     pattern.lastIndex = 0;
-    if (pattern.test(normalized)) {
+    if (pattern.test(spaceNormalized)) {
       pattern.lastIndex = 0;
       return true;
     }
     pattern.lastIndex = 0;
   }
   if (
-    redactXAccessTokenUrls(normalized) !== normalized ||
-    redactDatabaseCredentialUris(normalized) !== normalized ||
-    redactHttpUrlUserinfo(normalized) !== normalized ||
-    redactSensitiveUrlQueryParams(normalized) !== normalized ||
-    redactBearerBasicHeaders(normalized) !== normalized ||
-    redactAuthorizationHeaders(normalized) !== normalized ||
-    redactApiKeyHeaders(normalized) !== normalized ||
-    redactAzureConnectionSecrets(normalized) !== normalized ||
-    redactCurlUserFlags(normalized) !== normalized ||
-    redactStructuredSecretAssignments(normalized) !== normalized ||
-    redactContextualSignatureAssignments(normalized) !== normalized
+    redactXAccessTokenUrls(spaceNormalized) !== spaceNormalized ||
+    redactDatabaseCredentialUris(spaceNormalized) !== spaceNormalized ||
+    redactHttpUrlUserinfo(spaceNormalized) !== spaceNormalized ||
+    redactSensitiveUrlQueryParams(spaceNormalized) !== spaceNormalized ||
+    redactBearerBasicHeaders(spaceNormalized) !== spaceNormalized ||
+    redactAuthorizationHeaders(spaceNormalized) !== spaceNormalized ||
+    redactApiKeyHeaders(spaceNormalized) !== spaceNormalized ||
+    redactAzureConnectionSecrets(spaceNormalized) !== spaceNormalized ||
+    redactCurlUserFlags(spaceNormalized) !== spaceNormalized ||
+    redactStructuredSecretAssignments(spaceNormalized) !== spaceNormalized ||
+    redactContextualSignatureAssignments(spaceNormalized) !== spaceNormalized
   ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether an arbitrary string contains any unredacted plaintext secret pattern
+ * across both boundary-spaced and collapsed ANSI/zero-width/bidi representations.
+ */
+export function containsSensitiveSecretPattern(value: unknown): boolean {
+  if (typeof value !== 'string' || value.length === 0) {
+    return false;
+  }
+  const lineNormalized = normalizeLineEndings(value, true);
+  const collapsed = normalizeControlAndAnsiWithMap(lineNormalized, true, 'collapsed').text;
+  if (hasSensitivePatternInNormalized(collapsed)) {
+    return true;
+  }
+  const schemeCollapsed = normalizeControlAndAnsiWithMap(
+    lineNormalized,
+    true,
+    'scheme-collapsed'
+  ).text;
+  if (schemeCollapsed !== collapsed && hasSensitivePatternInNormalized(schemeCollapsed)) {
+    return true;
+  }
+  const spaced = normalizeControlAndAnsiWithMap(lineNormalized, true, 'spaced').text;
+  if (spaced !== collapsed && hasSensitivePatternInNormalized(spaced)) {
     return true;
   }
   return false;

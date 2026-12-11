@@ -3028,6 +3028,77 @@ describe.skipIf(!REPLICA_URI)(
       expect(vf9?.evidence?.redactedExcerpt).toContain(
         'X-Custom: foo; Signature=[REDACTED_SECRET]'
       );
+
+      // Task 1.7.3.7.6.4.21 persistence-boundary verification (allowlist-free boundaries & obs-fold):
+      const hardeningFp = 'a'.repeat(32) + 'b'.repeat(32);
+      const hardeningExcerpt = [
+        'customlabel\x1b[31mghp_1234567890abcdef',
+        'mytag\u{E0001}postgres://admin:s3cr3t@db.internal:5432/prod',
+        'Authorization: Digest username="Mufasa",\r\n\tresponse="6629fae"',
+        'X-Api-Key:\r\n apikey_secret_123',
+        'Host: safe.example.com',
+      ].join('\n');
+      const hardeningCallerDigest = createHash('sha256')
+        .update(hardeningExcerpt, 'utf8')
+        .digest('hex');
+
+      const hardeningRes = await persistScanFindingsWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken,
+        findings: [
+          makeFindingInput({
+            fingerprint: hardeningFp,
+            evidence: {
+              redactedExcerpt: hardeningExcerpt,
+              digestSha256: hardeningCallerDigest,
+            },
+          }),
+        ] as never,
+        now: t0,
+      });
+      expect(hardeningRes.status).toBe('PERSISTED');
+
+      const [vfHardening, occHardening] = await Promise.all([
+        VulnerabilityFindingModel.findOne({
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: hardeningFp,
+        }).lean(),
+        ScanFindingOccurrenceModel.findOne({
+          organizationId: orgA,
+          scanId: scan.id,
+          fingerprint: hardeningFp,
+        }).lean(),
+      ]);
+
+      expect(vfHardening).not.toBeNull();
+      expect(occHardening).not.toBeNull();
+      expect(vfHardening?.evidence?.redactedExcerpt).toBe(occHardening?.evidence?.redactedExcerpt);
+      expect(vfHardening?.evidence?.digestSha256).toBe(occHardening?.evidence?.digestSha256);
+      expect(vfHardening?.evidence?.digestSha256).not.toBe(hardeningCallerDigest);
+      expect(vfHardening?.evidence?.digestSha256).toBe(
+        createHash('sha256').update(vfHardening!.evidence!.redactedExcerpt!, 'utf8').digest('hex')
+      );
+
+      for (const secretFragment of [
+        '1234567890abcdef',
+        's3cr3t',
+        'Mufasa',
+        '6629fae',
+        'apikey_secret_123',
+      ]) {
+        expect(vfHardening?.evidence?.redactedExcerpt).not.toContain(secretFragment);
+        expect(occHardening?.evidence?.redactedExcerpt).not.toContain(secretFragment);
+      }
+      expect(vfHardening?.evidence?.redactedExcerpt).toContain(
+        'customlabel [REDACTED_GITHUB_TOKEN]'
+      );
+      expect(vfHardening?.evidence?.redactedExcerpt).toContain('Authorization: Digest [REDACTED]');
+      expect(vfHardening?.evidence?.redactedExcerpt).toContain('X-Api-Key: [REDACTED]');
+      expect(vfHardening?.evidence?.redactedExcerpt).toContain('Host: safe.example.com');
     });
   }
 );

@@ -2395,5 +2395,160 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
       expect(containsSensitiveSecretPattern(safeProse)).toBe(false);
       expect(redactGitHubSecrets(safeProse)).toBe(safeProse);
     });
+
+    it('hardens allowlist-free boundary preservation and multi-line obs-fold header continuations (Task 1.7.3.7.6.4.21)', () => {
+      interface HardeningCase {
+        raw: string;
+        expected: string;
+        leakedFragments: string[];
+        preservedFragments?: string[];
+      }
+
+      const hardeningCases: HardeningCase[] = [
+        // 1. Unknown custom non-hyphenated labels + ANSI / C0 / C1 / Cf / variation selectors / Tags
+        {
+          raw: 'customlabel\x1b[31mghp_1234567890abcdef',
+          expected: 'customlabel [REDACTED_GITHUB_TOKEN]',
+          leakedFragments: ['ghp_1234567890abcdef', '1234567890abcdef'],
+          preservedFragments: ['customlabel'],
+        },
+        {
+          raw: 'mytag\u200bBearer secret_tok123',
+          expected: 'mytag Bearer [REDACTED]',
+          leakedFragments: ['secret_tok123'],
+          preservedFragments: ['mytag'],
+        },
+        {
+          raw: 'mytag\u{E0001}postgres://admin:s3cr3t@db.internal:5432/prod',
+          expected: 'mytag postgres://[REDACTED_CREDENTIALS]@db.internal:5432/prod',
+          leakedFragments: ['admin', 's3cr3t'],
+          preservedFragments: ['mytag', 'db.internal:5432/prod'],
+        },
+        {
+          raw: 'customprefix\x1b[31mX-Api-Key: apikey_secret_123',
+          expected: 'customprefix X-Api-Key: [REDACTED]',
+          leakedFragments: ['apikey_secret_123'],
+          preservedFragments: ['customprefix'],
+        },
+        {
+          raw: 'customprefix\ufe0fAccountKey=supersecretkey123',
+          expected: 'customprefix AccountKey=[REDACTED_SECRET]',
+          leakedFragments: ['supersecretkey123'],
+          preservedFragments: ['customprefix'],
+        },
+        {
+          raw: 'customlabel\x1b[31mAccountKey=supersecret123; ghp_\x1b[38:2:255:0:0m\u{E0001}1234567890abcdef',
+          expected: 'customlabel AccountKey=[REDACTED_SECRET]; [REDACTED_GITHUB_TOKEN]',
+          leakedFragments: ['supersecret123', '1234567890abcdef'],
+          preservedFragments: ['customlabel'],
+        },
+        // 2. Multi-line CRLF + spaces/tabs (obs-fold) header continuations
+        {
+          raw: 'Authorization:\r\n Bearer secret_tok123',
+          expected: 'Authorization: Bearer [REDACTED]',
+          leakedFragments: ['secret_tok123'],
+        },
+        {
+          raw: 'Authorization: Bearer\r\n\tsecret_tok123',
+          expected: 'Authorization: Bearer [REDACTED]',
+          leakedFragments: ['secret_tok123'],
+        },
+        {
+          raw: 'Authorization:\r\n secret_123456',
+          expected: 'Authorization: [REDACTED]',
+          leakedFragments: ['secret_123456'],
+        },
+        {
+          raw: 'Authorization: Digest username="Mufasa",\r\n realm="testrealm@host.com",\r\n\tresponse="6629fae"\r\nHost: example.com',
+          expected: 'Authorization: Digest [REDACTED]\nHost: example.com',
+          leakedFragments: ['Mufasa', 'testrealm@host.com', '6629fae'],
+          preservedFragments: ['Host: example.com'],
+        },
+        {
+          raw: 'Authorization: AWS4-HMAC-SHA256\r\n Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/s3/aws4_request,\r\n SignedHeaders=host;x-amz-date,\r\n Signature=abcdef1234567890\r\nOrdinary prose remains intact.',
+          expected: 'Authorization: AWS4-HMAC-SHA256 [REDACTED]\nOrdinary prose remains intact.',
+          leakedFragments: ['AKIAIOSFODNN7EXAMPLE', 'x-amz-date', 'abcdef1234567890'],
+          preservedFragments: ['Ordinary prose remains intact.'],
+        },
+        {
+          raw: 'Proxy-Authorization: Basic\r\n dXNlcjpwYXNz',
+          expected: 'Proxy-Authorization: Basic [REDACTED]',
+          leakedFragments: ['dXNlcjpwYXNz'],
+        },
+        {
+          raw: 'X-Api-Key:\r\n apikey_secret_123\r\nHost: api.example.com',
+          expected: 'X-Api-Key: [REDACTED]\nHost: api.example.com',
+          leakedFragments: ['apikey_secret_123'],
+          preservedFragments: ['Host: api.example.com'],
+        },
+        {
+          raw: 'Authorization: Digest\r\n  malformed_garbage\r\n  more_secret_data\r\nHost: safe.example.com',
+          expected: 'Authorization: Digest [REDACTED]\nHost: safe.example.com',
+          leakedFragments: ['malformed_garbage', 'more_secret_data'],
+          preservedFragments: ['Host: safe.example.com'],
+        },
+      ];
+
+      for (const { raw, expected, leakedFragments, preservedFragments } of hardeningCases) {
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        expect(containsPlaintextSecretPattern(raw)).toBe(true);
+
+        let cur = raw;
+        for (let pass = 0; pass < 5; pass += 1) {
+          cur = redactGitHubSecrets(cur);
+          expect(cur).toBe(expected);
+          expect(containsSensitiveSecretPattern(cur)).toBe(false);
+          expect(containsPlaintextSecretPattern(cur)).toBe(false);
+        }
+
+        const excerpt = sanitizeEvidenceExcerpt(raw, MAX_EVIDENCE_EXCERPT_LENGTH);
+        expect(excerpt).toBe(expected);
+        expect(containsSensitiveSecretPattern(excerpt)).toBe(false);
+        expect(containsPlaintextSecretPattern(excerpt)).toBe(false);
+
+        const safeErr = formatSafeError(new Error(raw));
+        expect(containsSensitiveSecretPattern(safeErr)).toBe(false);
+        expect(containsPlaintextSecretPattern(safeErr)).toBe(false);
+
+        const lifecycleErr = new ScanLifecycleError(
+          formatSafeError(new Error(raw)),
+          'INVALID_FINDING_INPUT'
+        );
+        expect(containsSensitiveSecretPattern(lifecycleErr.message)).toBe(false);
+
+        const digest = createHash('sha256').update(excerpt, 'utf8').digest('hex');
+        const vfDoc = new VulnerabilityFindingModel(
+          makeValidFindingDoc({ evidence: { redactedExcerpt: excerpt, digestSha256: digest } })
+        );
+        const occDoc = new ScanFindingOccurrenceModel(
+          makeValidOccurrenceDoc({ evidence: { redactedExcerpt: excerpt, digestSha256: digest } })
+        );
+        expect(vfDoc.validateSync()).toBeUndefined();
+        expect(occDoc.validateSync()).toBeUndefined();
+
+        for (const frag of leakedFragments) {
+          expect(cur).not.toContain(frag);
+          expect(excerpt).not.toContain(frag);
+          expect(safeErr).not.toContain(frag);
+        }
+        for (const safePart of preservedFragments ?? []) {
+          expect(cur).toContain(safePart);
+          expect(excerpt).toContain(safePart);
+        }
+      }
+
+      // Extra-secrets boundary preservation with unknown custom label
+      const customSecret = 'super_custom_extra_secret';
+      const customSecretInput = `customlabel\x1b[31m${customSecret}`;
+      const customRedacted = redactGitHubSecrets(customSecretInput, [customSecret]);
+      expect(customRedacted).toBe('customlabel [REDACTED_SECRET]');
+      expect(customRedacted).not.toContain(customSecret);
+
+      // Ordinary international text & unrelated headers remain intact
+      const intl = 'café 日本語 🔒\nHost: example.com\nUser-Agent: vibeshield-test';
+      expect(containsSensitiveSecretPattern(intl)).toBe(false);
+      expect(redactGitHubSecrets(intl)).toBe(intl);
+      expect(sanitizeEvidenceExcerpt(intl, MAX_EVIDENCE_EXCERPT_LENGTH)).toBe(intl);
+    });
   });
 });

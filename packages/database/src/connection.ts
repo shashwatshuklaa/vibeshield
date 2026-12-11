@@ -53,14 +53,12 @@ export function redactMongoUri(input: string): string {
  */
 export function formatSafeError(error: unknown): string {
   if (error instanceof Error) {
-    const clean = stripAnsiAndUnsafeControls(error.message || error.name, {
-      allowNewlinesAndTabs: false,
-    });
-    return redactGitHubSecrets(redactMongoUri(clean));
+    const redacted = redactMongoUri(redactGitHubSecrets(error.message || error.name));
+    return stripAnsiAndUnsafeControls(redacted, { allowNewlinesAndTabs: false });
   }
   if (typeof error === 'string') {
-    const clean = stripAnsiAndUnsafeControls(error, { allowNewlinesAndTabs: false });
-    return redactGitHubSecrets(redactMongoUri(clean));
+    const redacted = redactMongoUri(redactGitHubSecrets(error));
+    return stripAnsiAndUnsafeControls(redacted, { allowNewlinesAndTabs: false });
   }
   return 'Unknown database error';
 }
