@@ -4,11 +4,16 @@ import { createScanCreationRateLimiter } from '../../middlewares/scan-rate-limit
 import { OrganizationPermission } from '../organizations/organization.permissions.js';
 import { createScanController } from './scan.controller.js';
 import { createScanService, type ScanService } from './scan.service.js';
+import {
+  createScanFindingRouter,
+  type FindingRouterDependencies,
+} from '../findings/finding.routes.js';
 
 export interface ScanRouterDependencies {
   requireOrgMembership: RequestHandler;
   scanService?: ScanService;
   scanCreateRateLimiter?: RequestHandler;
+  findingService?: FindingRouterDependencies['findingService'];
 }
 
 /**
@@ -66,6 +71,15 @@ export function createScanRouter(dependencies: ScanRouterDependencies): Router {
     requireOrgMembership,
     requireOrganizationPermission(OrganizationPermission.SCAN_CANCEL),
     controller.cancel
+  );
+
+  // GET /:projectId/scans/:scanId/findings — list scan occurrences
+  router.use(
+    '/:scanId/findings',
+    createScanFindingRouter({
+      requireOrgMembership,
+      findingService: dependencies.findingService,
+    })
   );
 
   return router;

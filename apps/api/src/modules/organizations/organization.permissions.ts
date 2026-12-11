@@ -31,6 +31,13 @@ export const OrganizationPermission = {
   SCAN_READ: 'SCAN_READ',
   SCAN_CREATE: 'SCAN_CREATE',
   SCAN_CANCEL: 'SCAN_CANCEL',
+  /**
+   * Finding permissions — least-privilege, organization-scoped.
+   * FINDING_READ:   read project findings and scan occurrences (all roles including VIEWER)
+   * FINDING_TRIAGE: update finding triage status (OWNER, ADMIN, MEMBER only)
+   */
+  FINDING_READ: 'FINDING_READ',
+  FINDING_TRIAGE: 'FINDING_TRIAGE',
 } as const;
 
 export type OrganizationPermissionType =
@@ -119,6 +126,18 @@ export const ORGANIZATION_PERMISSION_MATRIX: Readonly<
     OrganizationRoleValue.MEMBER,
   ]),
   [OrganizationPermission.SCAN_CANCEL]: new Set<OrganizationRole>([
+    OrganizationRoleValue.OWNER,
+    OrganizationRoleValue.ADMIN,
+    OrganizationRoleValue.MEMBER,
+  ]),
+  // Finding permissions — least privilege
+  [OrganizationPermission.FINDING_READ]: new Set<OrganizationRole>([
+    OrganizationRoleValue.OWNER,
+    OrganizationRoleValue.ADMIN,
+    OrganizationRoleValue.MEMBER,
+    OrganizationRoleValue.VIEWER,
+  ]),
+  [OrganizationPermission.FINDING_TRIAGE]: new Set<OrganizationRole>([
     OrganizationRoleValue.OWNER,
     OrganizationRoleValue.ADMIN,
     OrganizationRoleValue.MEMBER,

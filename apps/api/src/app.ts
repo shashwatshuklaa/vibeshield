@@ -12,6 +12,7 @@ import type { HealthDependencies } from './modules/health/health.controller.js';
 import type { OrganizationRouterDependencies } from './modules/organizations/organization.routes.js';
 import type { ProjectService } from './modules/projects/project.service.js';
 import type { ScanService } from './modules/scans/scan.service.js';
+import type { FindingService } from './modules/findings/finding.service.js';
 import { createApiRouter } from './routes/index.js';
 import { notFoundHandler } from './middlewares/not-found.js';
 import { errorHandler } from './middlewares/error-handler.js';
@@ -33,6 +34,8 @@ export interface CreateAppOptions {
   scanService?: ScanService;
   /** Optional scan creation rate limiter middleware override. */
   scanCreateRateLimiter?: RequestHandler;
+  /** Optional finding service override — primarily for testing. */
+  findingService?: FindingService;
 }
 
 /**
@@ -55,6 +58,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
     githubConfig,
     scanService,
     scanCreateRateLimiter,
+    findingService,
   } = options;
   const app = express();
 
@@ -103,6 +107,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
         ...(scanCreateRateLimiter && !organizations.scanCreateRateLimiter
           ? { scanCreateRateLimiter }
           : {}),
+        ...(findingService && !organizations.findingService ? { findingService } : {}),
       }
     : resolvedAuthDeps ||
         projectService ||
@@ -110,7 +115,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
         repositoryConnectionService ||
         githubConfig !== undefined ||
         scanService ||
-        scanCreateRateLimiter
+        scanCreateRateLimiter ||
+        findingService
       ? {
           authService: resolvedAuthDeps?.authService,
           authConfig: resolvedAuthDeps?.config,
@@ -120,6 +126,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
           githubConfig,
           scanService,
           scanCreateRateLimiter,
+          findingService,
         }
       : undefined;
 

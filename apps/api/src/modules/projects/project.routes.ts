@@ -8,6 +8,7 @@ import {
 } from '../github/github-connection.service.js';
 import { OrganizationPermission } from '../organizations/organization.permissions.js';
 import { createScanRouter, type ScanRouterDependencies } from '../scans/scan.routes.js';
+import { createFindingRouter, type FindingRouterDependencies } from '../findings/finding.routes.js';
 import { createProjectController } from './project.controller.js';
 import { createProjectService, type ProjectService } from './project.service.js';
 
@@ -18,6 +19,7 @@ export interface ProjectRouterDependencies {
   requireOrgMembership: RequestHandler;
   scanService?: ScanRouterDependencies['scanService'];
   scanCreateRateLimiter?: RequestHandler;
+  findingService?: FindingRouterDependencies['findingService'];
 }
 
 /**
@@ -104,6 +106,16 @@ export function createProjectRouter(dependencies: ProjectRouterDependencies): Ro
       requireOrgMembership,
       scanService: dependencies.scanService,
       scanCreateRateLimiter: dependencies.scanCreateRateLimiter,
+      findingService: dependencies.findingService,
+    })
+  );
+
+  // Mount the public findings router under /:projectId/findings
+  router.use(
+    '/:projectId/findings',
+    createFindingRouter({
+      requireOrgMembership,
+      findingService: dependencies.findingService,
     })
   );
 

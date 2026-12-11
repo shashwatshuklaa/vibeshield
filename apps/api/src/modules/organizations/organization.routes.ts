@@ -13,6 +13,7 @@ import type { GitHubRepositoryConnectionService } from '../github/github-connect
 import { createProjectRouter } from '../projects/project.routes.js';
 import type { ProjectService } from '../projects/project.service.js';
 import type { ScanService } from '../scans/scan.service.js';
+import type { FindingService } from '../findings/finding.service.js';
 import type { GitHubRuntimeConfig } from '../../config/env.js';
 import { createOrganizationController } from './organization.controller.js';
 import { OrganizationPermission } from './organization.permissions.js';
@@ -28,6 +29,7 @@ export interface OrganizationRouterDependencies {
   authConfig?: AuthRuntimeConfig;
   scanService?: ScanService;
   scanCreateRateLimiter?: import('express').RequestHandler;
+  findingService?: FindingService;
 }
 
 /**
@@ -109,6 +111,7 @@ export function createOrganizationRouter(
       requireOrgMembership,
       scanService: dependencies.scanService,
       scanCreateRateLimiter: dependencies.scanCreateRateLimiter,
+      findingService: dependencies.findingService,
     })
   );
 

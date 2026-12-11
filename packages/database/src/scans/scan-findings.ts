@@ -23,7 +23,9 @@ import {
   MAX_SCANNER_STAGES_PER_SCAN,
   ScanLifecycleStatusValue,
   Severity,
+  type FindingCategory,
   type FindingConfidence,
+  type FindingStatus,
   type NormalizedFindingPersistenceInput,
   type PublicScanRecord,
   type ScanFindingSummary,
@@ -45,7 +47,7 @@ import { VulnerabilityFindingModel } from '../models/vulnerability-finding.model
 import { isValidObjectId, normalizeBranchKey } from '../utils/normalization.js';
 import { normalizeSafeHttpsReferenceUrl, sanitizeEvidenceExcerpt } from '../utils/redaction.js';
 import { toPublicScanRecord } from './scan-lifecycle.js';
-import { constantTimeTokenMatch, ScanLifecycleError } from './scan-shared.js';
+import { applyOptionalSession, constantTimeTokenMatch, ScanLifecycleError } from './scan-shared.js';
 
 const FULL_COMMIT_SHA_REGEX = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const CWE_ID_REGEX = /^CWE-\d{1,7}$/;
@@ -1152,4 +1154,430 @@ export async function updateScanScannerStagesWithLease(input: {
   }
 
   return { status: 'STALE_OR_CONFLICT', scan: publicScan };
+}
+
+export interface PublicVulnerabilityFindingRecord {
+  id: string;
+  organizationId: string;
+  projectId: string;
+  branchKey: string;
+  fingerprint: string;
+  scanner: ScannerIdentityAttributes;
+  ruleId: string;
+  category: FindingCategory;
+  severity: Severity;
+  confidence: FindingConfidence | null;
+  title: string;
+  description: string;
+  cweIds: string[];
+  cveIds: string[];
+  references: string[];
+  location: FindingLocationAttributes;
+  evidence: FindingEvidenceAttributes | null;
+  firstDetectedScanId: string | null;
+  latestScanId: string | null;
+  firstSeenAt: Date;
+  lastSeenAt: Date;
+  status: FindingStatus;
+  resolvedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface PublicScanFindingOccurrenceRecord {
+  id: string;
+  organizationId: string;
+  projectId: string;
+  scanId: string;
+  findingId: string | null;
+  attemptCount: number;
+  commitSha: string;
+  fingerprint: string;
+  scanner: ScannerIdentityAttributes;
+  ruleId: string;
+  category: FindingCategory;
+  severity: Severity;
+  confidence: FindingConfidence | null;
+  title: string;
+  cweIds: string[];
+  cveIds: string[];
+  location: FindingLocationAttributes;
+  evidence: FindingEvidenceAttributes;
+  detectedAt: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export function toPublicVulnerabilityFinding(doc: {
+  _id: Types.ObjectId | string;
+  organizationId: Types.ObjectId | string;
+  projectId: Types.ObjectId | string;
+  branchKey: string;
+  fingerprint: string;
+  scanner: ScannerIdentityAttributes;
+  ruleId: string;
+  category: FindingCategory;
+  severity: Severity;
+  confidence: FindingConfidence | null;
+  title: string;
+  description: string;
+  cweIds: string[];
+  cveIds: string[];
+  references: string[];
+  location: FindingLocationAttributes;
+  evidence: FindingEvidenceAttributes | null;
+  firstDetectedScanId: Types.ObjectId | string | null;
+  latestScanId: Types.ObjectId | string | null;
+  firstSeenAt: Date;
+  lastSeenAt: Date;
+  status: FindingStatus;
+  resolvedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}): PublicVulnerabilityFindingRecord {
+  return {
+    id: String(doc._id),
+    organizationId: String(doc.organizationId),
+    projectId: String(doc.projectId),
+    branchKey: doc.branchKey,
+    fingerprint: doc.fingerprint,
+    scanner: {
+      scannerName: doc.scanner.scannerName,
+      scannerVersion: doc.scanner.scannerVersion ?? null,
+    },
+    ruleId: doc.ruleId,
+    category: doc.category,
+    severity: doc.severity,
+    confidence: doc.confidence ?? null,
+    title: doc.title,
+    description: doc.description,
+    cweIds: [...doc.cweIds],
+    cveIds: [...doc.cveIds],
+    references: [...doc.references],
+    location: {
+      filePath: doc.location.filePath,
+      startLine: doc.location.startLine ?? null,
+      endLine: doc.location.endLine ?? null,
+      startColumn: doc.location.startColumn ?? null,
+      endColumn: doc.location.endColumn ?? null,
+    },
+    evidence: doc.evidence
+      ? {
+          redactedExcerpt: doc.evidence.redactedExcerpt ?? null,
+          digestSha256: doc.evidence.digestSha256 ?? null,
+        }
+      : null,
+    firstDetectedScanId: doc.firstDetectedScanId ? String(doc.firstDetectedScanId) : null,
+    latestScanId: doc.latestScanId ? String(doc.latestScanId) : null,
+    firstSeenAt: doc.firstSeenAt,
+    lastSeenAt: doc.lastSeenAt,
+    status: doc.status,
+    resolvedAt: doc.resolvedAt ?? null,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+  };
+}
+
+export function toPublicScanFindingOccurrence(doc: {
+  _id: Types.ObjectId | string;
+  organizationId: Types.ObjectId | string;
+  projectId: Types.ObjectId | string;
+  scanId: Types.ObjectId | string;
+  findingId: Types.ObjectId | string | null;
+  attemptCount: number;
+  commitSha: string;
+  fingerprint: string;
+  scanner: ScannerIdentityAttributes;
+  ruleId: string;
+  category: FindingCategory;
+  severity: Severity;
+  confidence: FindingConfidence | null;
+  title: string;
+  cweIds: string[];
+  cveIds: string[];
+  location: FindingLocationAttributes;
+  evidence: FindingEvidenceAttributes;
+  detectedAt: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}): PublicScanFindingOccurrenceRecord {
+  return {
+    id: String(doc._id),
+    organizationId: String(doc.organizationId),
+    projectId: String(doc.projectId),
+    scanId: String(doc.scanId),
+    findingId: doc.findingId ? String(doc.findingId) : null,
+    attemptCount: doc.attemptCount,
+    commitSha: doc.commitSha,
+    fingerprint: doc.fingerprint,
+    scanner: {
+      scannerName: doc.scanner.scannerName,
+      scannerVersion: doc.scanner.scannerVersion ?? null,
+    },
+    ruleId: doc.ruleId,
+    category: doc.category,
+    severity: doc.severity,
+    confidence: doc.confidence ?? null,
+    title: doc.title,
+    cweIds: [...doc.cweIds],
+    cveIds: [...doc.cveIds],
+    location: {
+      filePath: doc.location.filePath,
+      startLine: doc.location.startLine ?? null,
+      endLine: doc.location.endLine ?? null,
+      startColumn: doc.location.startColumn ?? null,
+      endColumn: doc.location.endColumn ?? null,
+    },
+    evidence: {
+      redactedExcerpt: doc.evidence.redactedExcerpt ?? null,
+      digestSha256: doc.evidence.digestSha256 ?? null,
+    },
+    detectedAt: doc.detectedAt,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+  };
+}
+
+export interface ListProjectFindingsInput {
+  organizationId: string;
+  projectId: string;
+  branch?: string;
+  status?: FindingStatus;
+  severity?: Severity;
+  category?: FindingCategory;
+  scannerName?: string;
+  page: number;
+  limit: number;
+}
+
+export interface PaginatedProjectFindingsResult {
+  findings: PublicVulnerabilityFindingRecord[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}
+
+/**
+ * Lists organization- and project-scoped vulnerability findings with deterministic pagination
+ * and optional branch, status, severity, category, and scanner filters.
+ */
+export async function listFindingsPagedByProjectInOrganization(
+  input: ListProjectFindingsInput,
+  externalSession?: ClientSession
+): Promise<PaginatedProjectFindingsResult> {
+  if (!isValidObjectId(input.organizationId) || !isValidObjectId(input.projectId)) {
+    throw new ScanLifecycleError(
+      'Invalid organization or project identifier',
+      'INVALID_SCAN_IDENTIFIER'
+    );
+  }
+
+  const page = Math.max(1, Math.floor(input.page));
+  const limit = Math.min(100, Math.max(1, Math.floor(input.limit)));
+  const skip = (page - 1) * limit;
+
+  const filter: Record<string, unknown> = {
+    organizationId: input.organizationId,
+    projectId: input.projectId,
+  };
+  if (input.branch !== undefined) {
+    filter.branchKey = normalizeBranchKey(input.branch);
+  }
+  if (input.status !== undefined) {
+    filter.status = input.status;
+  }
+  if (input.severity !== undefined) {
+    filter.severity = input.severity;
+  }
+  if (input.category !== undefined) {
+    filter.category = input.category;
+  }
+  if (input.scannerName !== undefined) {
+    filter['scanner.scannerName'] = input.scannerName.trim().toLowerCase();
+  }
+
+  const [docs, total] = await Promise.all([
+    applyOptionalSession(
+      VulnerabilityFindingModel.find(filter)
+        .sort({ lastSeenAt: -1, _id: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      externalSession
+    ),
+    applyOptionalSession(VulnerabilityFindingModel.countDocuments(filter), externalSession),
+  ]);
+
+  return {
+    findings: docs.map((doc) => toPublicVulnerabilityFinding(doc)),
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: total === 0 ? 0 : Math.ceil(total / limit),
+    },
+  };
+}
+
+/**
+ * Retrieves a single vulnerability finding strictly scoped to `(organizationId, projectId, findingId)`.
+ */
+export async function findFindingByIdInOrganization(
+  input: { organizationId: string; projectId: string; findingId: string },
+  externalSession?: ClientSession
+): Promise<PublicVulnerabilityFindingRecord | null> {
+  if (
+    !isValidObjectId(input.organizationId) ||
+    !isValidObjectId(input.projectId) ||
+    !isValidObjectId(input.findingId)
+  ) {
+    throw new ScanLifecycleError('Invalid finding identifier', 'INVALID_SCAN_IDENTIFIER');
+  }
+
+  const doc = await applyOptionalSession(
+    VulnerabilityFindingModel.findOne({
+      _id: input.findingId,
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+    }).lean(),
+    externalSession
+  );
+
+  return doc ? toPublicVulnerabilityFinding(doc) : null;
+}
+
+/**
+ * Atomically updates a finding's triage status (`OPEN`, `RESOLVED`, `DISMISSED`, `FALSE_POSITIVE`)
+ * strictly scoped to `(organizationId, projectId, findingId)`, managing `resolvedAt` consistently.
+ */
+export async function updateFindingStatusInOrganization(
+  input: {
+    organizationId: string;
+    projectId: string;
+    findingId: string;
+    status: FindingStatus;
+    now?: Date;
+  },
+  externalSession?: ClientSession
+): Promise<PublicVulnerabilityFindingRecord | null> {
+  if (
+    !isValidObjectId(input.organizationId) ||
+    !isValidObjectId(input.projectId) ||
+    !isValidObjectId(input.findingId)
+  ) {
+    throw new ScanLifecycleError('Invalid finding identifier', 'INVALID_SCAN_IDENTIFIER');
+  }
+
+  const now = input.now ?? new Date();
+  const resolvedAt = input.status === FindingStatusValue.RESOLVED ? now : null;
+
+  const updated = await VulnerabilityFindingModel.findOneAndUpdate(
+    {
+      _id: input.findingId,
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+    },
+    {
+      $set: {
+        status: input.status,
+        resolvedAt,
+      },
+    },
+    {
+      returnDocument: 'after',
+      runValidators: true,
+      ...(externalSession ? { session: externalSession } : {}),
+    }
+  ).lean();
+
+  return updated ? toPublicVulnerabilityFinding(updated) : null;
+}
+
+export interface ListScanOccurrencesInput {
+  organizationId: string;
+  projectId: string;
+  scanId: string;
+  severity?: Severity;
+  category?: FindingCategory;
+  page: number;
+  limit: number;
+}
+
+export interface PaginatedScanOccurrencesResult {
+  occurrences: PublicScanFindingOccurrenceRecord[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}
+
+/**
+ * Lists immutable per-scan finding occurrences strictly scoped to `(organizationId, projectId, scanId)`.
+ * Returns `null` if the scan does not exist in that organization and project.
+ */
+export async function listScanOccurrencesPagedInOrganization(
+  input: ListScanOccurrencesInput,
+  externalSession?: ClientSession
+): Promise<PaginatedScanOccurrencesResult | null> {
+  if (
+    !isValidObjectId(input.organizationId) ||
+    !isValidObjectId(input.projectId) ||
+    !isValidObjectId(input.scanId)
+  ) {
+    throw new ScanLifecycleError('Invalid scan identifier', 'INVALID_SCAN_IDENTIFIER');
+  }
+
+  const scanExists = await applyOptionalSession(
+    ScanModel.findOne({
+      _id: input.scanId,
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+    })
+      .select('_id')
+      .lean(),
+    externalSession
+  );
+
+  if (!scanExists) {
+    return null;
+  }
+
+  const page = Math.max(1, Math.floor(input.page));
+  const limit = Math.min(100, Math.max(1, Math.floor(input.limit)));
+  const skip = (page - 1) * limit;
+
+  const filter: Record<string, unknown> = {
+    organizationId: input.organizationId,
+    projectId: input.projectId,
+    scanId: input.scanId,
+  };
+  if (input.severity !== undefined) {
+    filter.severity = input.severity;
+  }
+  if (input.category !== undefined) {
+    filter.category = input.category;
+  }
+
+  const [docs, total] = await Promise.all([
+    applyOptionalSession(
+      ScanFindingOccurrenceModel.find(filter).sort({ _id: 1 }).skip(skip).limit(limit).lean(),
+      externalSession
+    ),
+    applyOptionalSession(ScanFindingOccurrenceModel.countDocuments(filter), externalSession),
+  ]);
+
+  return {
+    occurrences: docs.map((doc) => toPublicScanFindingOccurrence(doc)),
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: total === 0 ? 0 : Math.ceil(total / limit),
+    },
+  };
 }
