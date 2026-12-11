@@ -25,6 +25,13 @@ export function isValidObjectId(value: string): boolean {
 }
 
 /**
+ * Converts a validated 24-character hex string into a Mongoose ObjectId.
+ */
+export function toObjectId(value: string): Types.ObjectId {
+  return new Types.ObjectId(value);
+}
+
+/**
  * Normalizes an email address for canonical storage and uniqueness matching.
  * Non-string inputs are returned unchanged so Mongoose validation/casting handles them cleanly.
  */

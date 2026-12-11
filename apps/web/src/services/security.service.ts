@@ -10,6 +10,7 @@ import type {
   CompleteGitHubInstallationResponse,
   DiscoverUserInstallationsResponse,
   GitHubInstallationView,
+  OrganizationSecurityPosture,
   OrganizationSummary,
   PaginatedFindingsResponse,
   PaginatedGitHubRepositoriesResponse,
@@ -26,6 +27,15 @@ import type {
 export async function listOrganizations(): Promise<OrganizationSummary[]> {
   const res = await apiRequest<{ organizations: OrganizationSummary[] }>('/organizations');
   return res.organizations;
+}
+
+export async function getOrganizationSecurityPosture(
+  organizationId: string
+): Promise<OrganizationSecurityPosture> {
+  const res = await apiRequest<{ posture: OrganizationSecurityPosture }>(
+    `/organizations/${organizationId}/security-posture`
+  );
+  return res.posture;
 }
 
 export async function listProjects(

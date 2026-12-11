@@ -12,6 +12,7 @@ import {
   createProject,
   disconnectProjectRepository,
   getFinding,
+  getOrganizationSecurityPosture,
   getProject,
   getProjectRepository,
   getScan,
@@ -39,6 +40,21 @@ export function useOrganizationsQuery(enabled = true) {
     queryKey: ['organizations'],
     queryFn: listOrganizations,
     enabled: enabled && Boolean(accessToken),
+  });
+}
+
+export function useOrganizationSecurityPostureQuery(organizationId: string | null) {
+  return useQuery({
+    queryKey: ['organization-security-posture', organizationId],
+    queryFn: () => getOrganizationSecurityPosture(organizationId!),
+    enabled: Boolean(organizationId),
+    refetchInterval: (query) => {
+      const recentScans = query.state.data?.recentScans;
+      if (!recentScans || recentScans.length === 0) return false;
+      return recentScans.some((scan) => !isTerminalScanLifecycleStatus(scan.status))
+        ? 5_000
+        : false;
+    },
   });
 }
 
@@ -151,6 +167,9 @@ export function useUpdateFindingStatusMutation(
       void queryClient.invalidateQueries({
         queryKey: ['finding', organizationId, projectId, variables.findingId],
       });
+      void queryClient.invalidateQueries({
+        queryKey: ['organization-security-posture', organizationId],
+      });
     },
   });
 }
@@ -161,6 +180,9 @@ export function useTriggerScanMutation(organizationId: string | null, projectId:
     mutationFn: (requestedRef: string) => triggerScan(organizationId!, projectId!, requestedRef),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['scans', organizationId, projectId] });
+      void queryClient.invalidateQueries({
+        queryKey: ['organization-security-posture', organizationId],
+      });
     },
   });
 }
@@ -173,6 +195,9 @@ export function useCancelScanMutation(organizationId: string | null, projectId: 
       void queryClient.invalidateQueries({ queryKey: ['scans', organizationId, projectId] });
       void queryClient.invalidateQueries({
         queryKey: ['scan', organizationId, projectId, scanId],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ['organization-security-posture', organizationId],
       });
     },
   });
@@ -201,6 +226,9 @@ export function useCreateProjectMutation(organizationId: string | null) {
       createProject(organizationId!, input),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['projects', organizationId] });
+      void queryClient.invalidateQueries({
+        queryKey: ['organization-security-posture', organizationId],
+      });
     },
   });
 }
@@ -224,6 +252,9 @@ export function useArchiveProjectMutation(organizationId: string | null, project
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['projects', organizationId] });
       void queryClient.invalidateQueries({ queryKey: ['project', organizationId, projectId] });
+      void queryClient.invalidateQueries({
+        queryKey: ['organization-security-posture', organizationId],
+      });
     },
   });
 }
@@ -235,6 +266,9 @@ export function useRestoreProjectMutation(organizationId: string | null, project
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['projects', organizationId] });
       void queryClient.invalidateQueries({ queryKey: ['project', organizationId, projectId] });
+      void queryClient.invalidateQueries({
+        queryKey: ['organization-security-posture', organizationId],
+      });
     },
   });
 }
@@ -278,6 +312,9 @@ export function useConnectProjectRepositoryMutation(
       void queryClient.invalidateQueries({
         queryKey: ['project-repository', organizationId, targetId],
       });
+      void queryClient.invalidateQueries({
+        queryKey: ['organization-security-posture', organizationId],
+      });
     },
   });
 }
@@ -293,6 +330,9 @@ export function useSyncProjectRepositoryMutation(
       void queryClient.invalidateQueries({
         queryKey: ['project-repository', organizationId, projectId],
       });
+      void queryClient.invalidateQueries({
+        queryKey: ['organization-security-posture', organizationId],
+      });
     },
   });
 }
@@ -307,6 +347,9 @@ export function useDisconnectProjectRepositoryMutation(
     onSuccess: () => {
       void queryClient.invalidateQueries({
         queryKey: ['project-repository', organizationId, projectId],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ['organization-security-posture', organizationId],
       });
     },
   });

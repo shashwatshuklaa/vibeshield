@@ -260,6 +260,85 @@ export interface CompleteGitHubInstallationResponse {
   message?: string;
 }
 
+export type OrganizationRiskLevel = 'CRITICAL' | 'HIGH' | 'MODERATE' | 'LOW' | 'CLEAN';
+
+export interface OrganizationRecentScan {
+  id: string;
+  projectId: string;
+  projectName: string;
+  projectSlug: string;
+  requestedRef: string;
+  resolvedCommitSha: string | null;
+  triggerSource: ScanTriggerSource;
+  status: ScanLifecycleStatus;
+  queuedAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  failedAt: string | null;
+  cancelledAt: string | null;
+  failureCode: ScanFailureCode | null;
+  findingSummary: ScanFindingSummary | null;
+}
+
+export interface OrganizationProjectLatestScan {
+  id: string;
+  status: ScanLifecycleStatus;
+  requestedRef: string;
+  triggerSource: ScanTriggerSource;
+  queuedAt: string;
+  completedAt: string | null;
+  failedAt: string | null;
+  cancelledAt: string | null;
+  failureCode: ScanFailureCode | null;
+}
+
+export interface OrganizationProjectPosture {
+  projectId: string;
+  name: string;
+  slug: string;
+  repositoryFullName: string | null;
+  effectiveConnectionStatus: string | null;
+  latestScan: OrganizationProjectLatestScan | null;
+  isScanOutdated: boolean;
+  openFindings: {
+    total: number;
+    critical: number;
+    high: number;
+    medium: number;
+    low: number;
+    info: number;
+  };
+}
+
+export interface OrganizationSecurityPosture {
+  organizationId: string;
+  generatedAt: string;
+  limits: {
+    maxProjectsEvaluated: number;
+    recentScansLimit: number;
+    outdatedScanThresholdDays: number;
+    projectsTruncated: boolean;
+  };
+  summary: {
+    totalActiveProjects: number;
+    connectedRepositoriesCount: number;
+    scannedProjectsCount: number;
+    totalOpenFindings: number;
+    criticalAndHighOpen: number;
+    riskLevel: OrganizationRiskLevel;
+  };
+  openFindingsBySeverity: Record<Severity, number>;
+  openFindingsByCategory: Record<FindingCategory, number>;
+  scanHealth: {
+    latestScan: OrganizationRecentScan | null;
+    projectsWithFailedLatestScan: number;
+    projectsWithOutdatedScan: number;
+    projectsWithNoScans: number;
+  };
+  projects: OrganizationProjectPosture[];
+  recentScans: OrganizationRecentScan[];
+}
+
 export function canTriageFindings(role: OrganizationRole | null | undefined): boolean {
   return role === 'OWNER' || role === 'ADMIN' || role === 'MEMBER';
 }

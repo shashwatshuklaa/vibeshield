@@ -16,11 +16,17 @@ import type { ScanService } from '../scans/scan.service.js';
 import type { FindingService } from '../findings/finding.service.js';
 import type { GitHubRuntimeConfig } from '../../config/env.js';
 import { createOrganizationController } from './organization.controller.js';
+import {
+  createOrganizationPostureService,
+  type SecurityPostureService,
+} from './organization-posture.service.js';
 import { OrganizationPermission } from './organization.permissions.js';
 import { createOrganizationService, type OrganizationService } from './organization.service.js';
+import { OrganizationError } from './organization.types.js';
 
 export interface OrganizationRouterDependencies {
   organizationService?: OrganizationService;
+  securityPostureService?: SecurityPostureService;
   projectService?: ProjectService;
   githubService?: GitHubService;
   repositoryConnectionService?: GitHubRepositoryConnectionService;
@@ -42,6 +48,8 @@ export function createOrganizationRouter(
   const authService =
     dependencies.authService ?? createAuthService({ config: dependencies.authConfig });
   const organizationService = dependencies.organizationService ?? createOrganizationService();
+  const securityPostureService =
+    dependencies.securityPostureService ?? createOrganizationPostureService();
 
   const authenticate = createAuthenticateMiddleware(authService);
   const requireOrgMembership = createRequireOrganizationMembershipMiddleware(organizationService);
@@ -57,6 +65,25 @@ export function createOrganizationRouter(
     requireOrgMembership,
     requireOrganizationPermission(OrganizationPermission.ORG_READ),
     controller.getById
+  );
+  router.get(
+    '/:organizationId/security-posture',
+    requireOrgMembership,
+    requireOrganizationPermission(OrganizationPermission.ORG_READ),
+    async (req, res, next) => {
+      try {
+        if (!req.organizationAuth) {
+          next(new OrganizationError(404, 'ORGANIZATION_NOT_FOUND', 'Organization not found'));
+          return;
+        }
+        const posture = await securityPostureService.getOrganizationSecurityPosture(
+          req.organizationAuth.organization.id
+        );
+        res.status(200).json({ posture });
+      } catch (error) {
+        next(error);
+      }
+    }
   );
   router.patch(
     '/:organizationId',

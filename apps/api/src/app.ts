@@ -10,6 +10,7 @@ import { createGitHubWebhookRouter } from './modules/github/github-webhook.route
 import type { GitHubWebhookService } from './modules/github/github-webhook.service.js';
 import type { HealthDependencies } from './modules/health/health.controller.js';
 import type { OrganizationRouterDependencies } from './modules/organizations/organization.routes.js';
+import type { SecurityPostureService } from './modules/organizations/organization-posture.service.js';
 import type { ProjectService } from './modules/projects/project.service.js';
 import type { ScanService } from './modules/scans/scan.service.js';
 import type { FindingService } from './modules/findings/finding.service.js';
@@ -36,6 +37,8 @@ export interface CreateAppOptions {
   scanCreateRateLimiter?: RequestHandler;
   /** Optional finding service override — primarily for testing. */
   findingService?: FindingService;
+  /** Optional organization security posture service override — primarily for testing. */
+  securityPostureService?: SecurityPostureService;
 }
 
 /**
@@ -59,6 +62,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
     scanService,
     scanCreateRateLimiter,
     findingService,
+    securityPostureService,
   } = options;
   const app = express();
 
@@ -108,6 +112,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
           ? { scanCreateRateLimiter }
           : {}),
         ...(findingService && !organizations.findingService ? { findingService } : {}),
+        ...(securityPostureService && !organizations.securityPostureService
+          ? { securityPostureService }
+          : {}),
       }
     : resolvedAuthDeps ||
         projectService ||
@@ -116,7 +123,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
         githubConfig !== undefined ||
         scanService ||
         scanCreateRateLimiter ||
-        findingService
+        findingService ||
+        securityPostureService
       ? {
           authService: resolvedAuthDeps?.authService,
           authConfig: resolvedAuthDeps?.config,
@@ -127,6 +135,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
           scanService,
           scanCreateRateLimiter,
           findingService,
+          securityPostureService,
         }
       : undefined;
 

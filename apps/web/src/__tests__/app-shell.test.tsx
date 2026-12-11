@@ -63,6 +63,64 @@ function createMockFetch(role: 'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER' = 'MEMBER
       );
     }
 
+    if (url.includes('/organizations/org-1/security-posture')) {
+      return new Response(
+        JSON.stringify({
+          posture: {
+            organizationId: 'org-1',
+            generatedAt: '2026-12-11T00:05:00Z',
+            limits: {
+              maxProjectsEvaluated: 50,
+              recentScansLimit: 10,
+              outdatedScanThresholdDays: 14,
+              projectsTruncated: false,
+            },
+            summary: {
+              totalActiveProjects: 1,
+              connectedRepositoriesCount: 1,
+              scannedProjectsCount: 1,
+              totalOpenFindings: 1,
+              criticalAndHighOpen: 1,
+              riskLevel: 'HIGH',
+            },
+            openFindingsBySeverity: {
+              CRITICAL: 0,
+              HIGH: 1,
+              MEDIUM: 0,
+              LOW: 0,
+              INFO: 0,
+            },
+            openFindingsByCategory: {
+              SAST: 1,
+              SECRET: 0,
+              SCA: 0,
+              IAC: 0,
+            },
+            scanHealth: {
+              latestScan: null,
+              projectsWithFailedLatestScan: 0,
+              projectsWithOutdatedScan: 0,
+              projectsWithNoScans: 0,
+            },
+            projects: [
+              {
+                projectId: 'proj-1',
+                name: 'Web App',
+                slug: 'web-app',
+                repositoryFullName: 'acme/web-app',
+                effectiveConnectionStatus: 'CONNECTED',
+                latestScan: null,
+                isScanOutdated: false,
+                openFindings: { total: 1, critical: 0, high: 1, medium: 0, low: 0, info: 0 },
+              },
+            ],
+            recentScans: [],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
     if (url.includes('/organizations/org-1/projects/proj-1/github')) {
       return new Response(
         JSON.stringify({
@@ -404,8 +462,8 @@ describe('@vibeshield/web Application Shell & Core Routes', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
 
-    expect(await screen.findByText('Security Posture Overview')).toBeInTheDocument();
-    expect(await screen.findByText('SQL Injection')).toBeInTheDocument();
+    expect(await screen.findByText('Organization Security Posture')).toBeInTheDocument();
+    expect(await screen.findByRole('link', { name: 'Web App' })).toBeInTheDocument();
     // Access token must remain in memory only, never persisted to localStorage
     expect(window.localStorage.length).toBe(0);
   });
@@ -465,7 +523,7 @@ describe('@vibeshield/web Application Shell & Core Routes', () => {
       );
 
     renderApp(['/']);
-    await screen.findByText('Security Posture Overview');
+    await screen.findByText('Organization Security Posture');
 
     const collapseBtn = screen.getByRole('button', { name: 'Collapse sidebar' });
     fireEvent.click(collapseBtn);
