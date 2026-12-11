@@ -194,12 +194,67 @@ export interface PaginatedScanOccurrencesResponse {
 
 export interface GitHubInstallationView {
   id: string;
+  organizationId: string;
+  githubInstallationId: number;
+  githubAppId: number;
+  accountId: number;
+  accountLogin: string;
+  accountType: string;
+  repositorySelection: 'all' | 'selected';
+  status: string;
+  suspendedAt: string | null;
+  revokedAt: string | null;
+  lastSyncedAt: string | null;
+}
+
+export interface DiscoveredGitHubInstallation {
   githubInstallationId: number;
   accountLogin: string;
   accountType: string;
-  status: string;
-  isActive: boolean;
-  lastSyncedAt: string | null;
+  repositorySelection: 'all' | 'selected';
+  suspendedAt: string | null;
+}
+
+export interface PublicGitHubRepository {
+  githubRepositoryId: number;
+  name: string;
+  fullName: string;
+  ownerLogin: string;
+  defaultBranch: string;
+  isPrivate: boolean;
+  isArchived: boolean;
+  htmlUrl: string;
+}
+
+export interface PaginatedGitHubRepositoriesResponse {
+  installationId: string;
+  githubInstallationId: number;
+  repositories: PublicGitHubRepository[];
+  pagination: {
+    page: number;
+    perPage: number;
+    total: number;
+    totalPages: number;
+    hasNextPage: boolean;
+  };
+}
+
+export interface StartGitHubInstallationResponse {
+  mode: 'install' | 'authorize';
+  authorizeUrl: string;
+  expiresAt: string;
+}
+
+export interface DiscoverUserInstallationsResponse {
+  installations: DiscoveredGitHubInstallation[];
+  linkState: string;
+  expiresAt: string;
+}
+
+export interface CompleteGitHubInstallationResponse {
+  status: 'CONNECTED' | 'APPROVAL_REQUESTED';
+  installation: GitHubInstallationView | null;
+  message?: string;
 }
 
 export function canTriageFindings(role: OrganizationRole | null | undefined): boolean {
@@ -208,4 +263,16 @@ export function canTriageFindings(role: OrganizationRole | null | undefined): bo
 
 export function canTriggerScans(role: OrganizationRole | null | undefined): boolean {
   return role === 'OWNER' || role === 'ADMIN' || role === 'MEMBER';
+}
+
+export function canManageProjects(role: OrganizationRole | null | undefined): boolean {
+  return role === 'OWNER' || role === 'ADMIN' || role === 'MEMBER';
+}
+
+export function canArchiveProjects(role: OrganizationRole | null | undefined): boolean {
+  return role === 'OWNER' || role === 'ADMIN';
+}
+
+export function canManageGitHubIntegrations(role: OrganizationRole | null | undefined): boolean {
+  return role === 'OWNER' || role === 'ADMIN';
 }

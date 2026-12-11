@@ -1,9 +1,12 @@
 import type { FindingCategory, FindingStatus, Severity } from '@vibeshield/types';
 import { apiRequest } from '@/lib/api-client';
 import type {
+  CompleteGitHubInstallationResponse,
+  DiscoverUserInstallationsResponse,
   GitHubInstallationView,
   OrganizationSummary,
   PaginatedFindingsResponse,
+  PaginatedGitHubRepositoriesResponse,
   PaginatedProjectsResponse,
   PaginatedScanOccurrencesResponse,
   PaginatedScansResponse,
@@ -11,6 +14,7 @@ import type {
   PublicProject,
   PublicScanRecord,
   PublicVulnerabilityFinding,
+  StartGitHubInstallationResponse,
 } from '@/types/api';
 
 export async function listOrganizations(): Promise<OrganizationSummary[]> {
@@ -48,14 +52,102 @@ export async function getProject(
   return res.project;
 }
 
+export async function createProject(
+  organizationId: string,
+  input: { name: string; slug: string; description?: string | null }
+): Promise<PublicProject> {
+  const res = await apiRequest<{ project: PublicProject }>(
+    `/organizations/${organizationId}/projects`,
+    {
+      method: 'POST',
+      body: input,
+    }
+  );
+  return res.project;
+}
+
+export async function updateProject(
+  organizationId: string,
+  projectId: string,
+  input: { name?: string; slug?: string; description?: string | null }
+): Promise<PublicProject> {
+  const res = await apiRequest<{ project: PublicProject }>(
+    `/organizations/${organizationId}/projects/${projectId}`,
+    {
+      method: 'PATCH',
+      body: input,
+    }
+  );
+  return res.project;
+}
+
+export async function archiveProject(
+  organizationId: string,
+  projectId: string
+): Promise<PublicProject> {
+  const res = await apiRequest<{ project: PublicProject }>(
+    `/organizations/${organizationId}/projects/${projectId}/archive`,
+    { method: 'POST' }
+  );
+  return res.project;
+}
+
+export async function restoreProject(
+  organizationId: string,
+  projectId: string
+): Promise<PublicProject> {
+  const res = await apiRequest<{ project: PublicProject }>(
+    `/organizations/${organizationId}/projects/${projectId}/restore`,
+    { method: 'POST' }
+  );
+  return res.project;
+}
+
 export async function getProjectRepository(
   organizationId: string,
   projectId: string
 ): Promise<ProjectRepositoryConnectionView | null> {
-  const res = await apiRequest<{ repository: ProjectRepositoryConnectionView | null }>(
-    `/organizations/${organizationId}/projects/${projectId}/repository`
+  const res = await apiRequest<{ connection: ProjectRepositoryConnectionView | null }>(
+    `/organizations/${organizationId}/projects/${projectId}/github`
   );
-  return res.repository ?? null;
+  return res.connection ?? null;
+}
+
+export async function connectProjectRepository(
+  organizationId: string,
+  projectId: string,
+  input: { installationRecordId: string; githubRepositoryId: number }
+): Promise<ProjectRepositoryConnectionView> {
+  const res = await apiRequest<{ connection: ProjectRepositoryConnectionView }>(
+    `/organizations/${organizationId}/projects/${projectId}/github`,
+    {
+      method: 'POST',
+      body: input,
+    }
+  );
+  return res.connection;
+}
+
+export async function syncProjectRepository(
+  organizationId: string,
+  projectId: string
+): Promise<ProjectRepositoryConnectionView> {
+  const res = await apiRequest<{ connection: ProjectRepositoryConnectionView }>(
+    `/organizations/${organizationId}/projects/${projectId}/github/sync`,
+    { method: 'POST' }
+  );
+  return res.connection;
+}
+
+export async function disconnectProjectRepository(
+  organizationId: string,
+  projectId: string
+): Promise<ProjectRepositoryConnectionView> {
+  const res = await apiRequest<{ connection: ProjectRepositoryConnectionView }>(
+    `/organizations/${organizationId}/projects/${projectId}/github`,
+    { method: 'DELETE' }
+  );
+  return res.connection;
 }
 
 export async function listScans(
@@ -190,4 +282,64 @@ export async function listGitHubInstallations(
     `/organizations/${organizationId}/github/installations`
   );
   return res.installations ?? [];
+}
+
+export async function startGitHubInstallation(
+  organizationId: string,
+  mode: 'install' | 'authorize' = 'install'
+): Promise<StartGitHubInstallationResponse> {
+  return await apiRequest<StartGitHubInstallationResponse>(
+    `/organizations/${organizationId}/github/installations/start`,
+    {
+      method: 'POST',
+      body: { mode },
+    }
+  );
+}
+
+export async function discoverUserGitHubInstallations(
+  organizationId: string,
+  input: { state: string; code: string }
+): Promise<DiscoverUserInstallationsResponse> {
+  return await apiRequest<DiscoverUserInstallationsResponse>(
+    `/organizations/${organizationId}/github/installations/authorize-list`,
+    {
+      method: 'POST',
+      body: input,
+    }
+  );
+}
+
+export async function completeGitHubInstallation(
+  organizationId: string,
+  input: {
+    state: string;
+    code?: string;
+    installationId?: number;
+    setupAction?: 'install' | 'update' | 'request';
+    error?: string;
+    errorDescription?: string;
+  }
+): Promise<CompleteGitHubInstallationResponse> {
+  return await apiRequest<CompleteGitHubInstallationResponse>(
+    `/organizations/${organizationId}/github/installations/complete`,
+    {
+      method: 'POST',
+      body: input,
+    }
+  );
+}
+
+export async function listGitHubRepositories(
+  organizationId: string,
+  params: { installationRecordId?: string; page?: number; perPage?: number } = {}
+): Promise<PaginatedGitHubRepositoriesResponse> {
+  const qs = new URLSearchParams();
+  if (params.installationRecordId) qs.set('installationRecordId', params.installationRecordId);
+  if (params.page !== undefined) qs.set('page', String(params.page));
+  if (params.perPage !== undefined) qs.set('perPage', String(params.perPage));
+  const query = qs.toString();
+  return await apiRequest<PaginatedGitHubRepositoriesResponse>(
+    `/organizations/${organizationId}/github/repositories${query ? `?${query}` : ''}`
+  );
 }

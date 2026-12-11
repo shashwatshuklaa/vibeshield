@@ -1,10 +1,19 @@
-import { GitBranch } from 'lucide-react';
+import * as React from 'react';
+import { GitBranch, Plus, RefreshCw } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { EmptyState, ErrorState, LoadingState } from '@/components/ui/state-panels';
-import { useGitHubInstallationsQuery, useOrganizationsQuery } from '@/hooks/use-security-queries';
-import { formatDateTime } from '@/lib/utils';
+import {
+  useGitHubInstallationsQuery,
+  useOrganizationsQuery,
+  useStartGitHubInstallationMutation,
+} from '@/hooks/use-security-queries';
+import { cn, formatDateTime } from '@/lib/utils';
 import { useAuthStore } from '@/stores/auth-store';
+import { canManageGitHubIntegrations } from '@/types/api';
+
+const GITHUB_OAUTH_CONTEXT_KEY = 'vibeshield_github_oauth_ctx';
 
 export function IntegrationsPage() {
   const selectedOrganizationId = useAuthStore((s) => s.selectedOrganizationId);
@@ -14,18 +23,76 @@ export function IntegrationsPage() {
     orgsQuery.data?.[0] ??
     null;
 
-  const installationsQuery = useGitHubInstallationsQuery(activeOrg?.id ?? null);
+  const allowManage = canManageGitHubIntegrations(activeOrg?.role);
+  const installationsQuery = useGitHubInstallationsQuery(
+    allowManage && activeOrg ? activeOrg.id : null
+  );
+  const startInstallMutation = useStartGitHubInstallationMutation(activeOrg?.id ?? null);
+  const [connectError, setConnectError] = React.useState<string | null>(null);
+
   const installations = installationsQuery.data ?? [];
+
+  const handleConnect = async () => {
+    if (!activeOrg) return;
+    setConnectError(null);
+    try {
+      const result = await startInstallMutation.mutateAsync('install');
+      try {
+        window.sessionStorage.setItem(
+          GITHUB_OAUTH_CONTEXT_KEY,
+          JSON.stringify({
+            organizationId: activeOrg.id,
+            returnTo: '/integrations',
+          })
+        );
+      } catch {
+        // Ignore storage errors.
+      }
+      window.location.assign(result.authorizeUrl);
+    } catch (err) {
+      setConnectError(
+        err instanceof Error ? err.message : 'Unable to start GitHub App installation.'
+      );
+    }
+  };
 
   return (
     <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Integrations</h1>
-        <p className="text-xs text-zinc-400">
-          GitHub App installations and repository access for{' '}
-          {activeOrg?.name ?? 'your organization'}
-        </p>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Integrations</h1>
+          <p className="text-xs text-zinc-400">
+            GitHub App installations and repository access for{' '}
+            {activeOrg?.name ?? 'your organization'}
+          </p>
+        </div>
+        {activeOrg && allowManage ? (
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void installationsQuery.refetch()}
+              disabled={installationsQuery.isFetching}
+            >
+              <RefreshCw
+                className={cn('h-3.5 w-3.5', installationsQuery.isFetching && 'animate-spin')}
+                aria-hidden="true"
+              />
+              Refresh
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => void handleConnect()}
+              disabled={startInstallMutation.isPending}
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              Connect GitHub App
+            </Button>
+          </div>
+        ) : null}
       </div>
+
+      {connectError ? <ErrorState title="GitHub connection failed" message={connectError} /> : null}
 
       <Card>
         <CardHeader>
@@ -40,6 +107,11 @@ export function IntegrationsPage() {
               title="No organization selected"
               description="Select an organization to view GitHub integrations."
             />
+          ) : !allowManage ? (
+            <EmptyState
+              title="Admin or Owner role required"
+              description={`Your role (${activeOrg.role}) does not have permission to view or manage GitHub App installations.`}
+            />
           ) : installationsQuery.isLoading ? (
             <LoadingState label="Loading GitHub installations..." />
           ) : installationsQuery.isError ? (
@@ -50,7 +122,16 @@ export function IntegrationsPage() {
           ) : installations.length === 0 ? (
             <EmptyState
               title="No GitHub installations connected"
-              description="Connect a GitHub App installation through the API onboarding flow to enable repository scanning."
+              description="Connect a GitHub App installation to authorize repository discovery and scanning."
+              action={
+                <Button
+                  size="sm"
+                  onClick={() => void handleConnect()}
+                  disabled={startInstallMutation.isPending}
+                >
+                  Connect GitHub App
+                </Button>
+              }
             />
           ) : (
             <ul className="divide-y divide-zinc-800/70">
@@ -61,12 +142,15 @@ export function IntegrationsPage() {
                     <div>
                       <div className="font-medium text-zinc-100">{inst.accountLogin}</div>
                       <div className="text-[11px] text-zinc-500">
-                        {inst.accountType} · Installation #{inst.githubInstallationId} · Synced{' '}
+                        {inst.accountType} · #{inst.githubInstallationId} ·{' '}
+                        {inst.repositorySelection} repositories · Synced{' '}
                         {formatDateTime(inst.lastSyncedAt)}
                       </div>
                     </div>
                   </div>
-                  <Badge variant={inst.isActive ? 'success' : 'warning'}>{inst.status}</Badge>
+                  <Badge variant={inst.status === 'ACTIVE' ? 'success' : 'warning'}>
+                    {inst.status}
+                  </Badge>
                 </li>
               ))}
             </ul>
@@ -76,12 +160,12 @@ export function IntegrationsPage() {
 
       <Card className="border-dashed border-zinc-800 bg-zinc-900/30">
         <CardHeader>
-          <CardTitle>Additional SCM & Notification Integrations</CardTitle>
+          <CardTitle>Webhook & Alert Destinations</CardTitle>
           <CardDescription>Planned module placeholder</CardDescription>
         </CardHeader>
         <CardContent className="text-xs text-zinc-400">
-          Self-serve GitHub App installation linking, webhook management, and alert destination
-          integrations will be added in an upcoming milestone.
+          Webhook delivery inspection and outbound notification channels (Slack/PagerDuty) will be
+          added in an upcoming milestone.
         </CardContent>
       </Card>
     </div>

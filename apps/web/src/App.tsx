@@ -4,9 +4,12 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppShell } from '@/components/layout/AppShell';
 import { AppErrorBoundary, LoadingState } from '@/components/ui/state-panels';
 import { FindingsPage } from '@/pages/FindingsPage';
+import { GitHubCallbackPage } from '@/pages/GitHubCallbackPage';
 import { IntegrationsPage } from '@/pages/IntegrationsPage';
 import { LoginPage } from '@/pages/LoginPage';
 import { OverviewPage } from '@/pages/OverviewPage';
+import { ProjectCreatePage } from '@/pages/ProjectCreatePage';
+import { ProjectDetailPage } from '@/pages/ProjectDetailPage';
 import { ProjectsPage } from '@/pages/ProjectsPage';
 import { ScanDetailPage } from '@/pages/ScanDetailPage';
 import { ScansPage } from '@/pages/ScansPage';
@@ -66,10 +69,13 @@ export function AppRoutes() {
       >
         <Route index element={<OverviewPage />} />
         <Route path="projects" element={<ProjectsPage />} />
+        <Route path="projects/new" element={<ProjectCreatePage />} />
+        <Route path="projects/:projectId" element={<ProjectDetailPage />} />
         <Route path="scans" element={<ScansPage />} />
         <Route path="scans/:scanId" element={<ScanDetailPage />} />
         <Route path="findings" element={<FindingsPage />} />
         <Route path="integrations" element={<IntegrationsPage />} />
+        <Route path="integrations/github/callback" element={<GitHubCallbackPage />} />
         <Route path="settings" element={<SettingsPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

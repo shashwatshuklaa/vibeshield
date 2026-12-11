@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Activity, FolderGit2, GitBranch, Search, ShieldAlert } from 'lucide-react';
+import { Activity, FolderGit2, GitBranch, Plus, Search, ShieldAlert } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -19,7 +19,7 @@ import {
 } from '@/hooks/use-security-queries';
 import { formatDateTime } from '@/lib/utils';
 import { useAuthStore } from '@/stores/auth-store';
-import type { PublicProject } from '@/types/api';
+import { canManageProjects, type PublicProject } from '@/types/api';
 
 function ProjectRow({
   organizationId,
@@ -39,7 +39,13 @@ function ProjectRow({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <FolderGit2 className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
-            <h2 className="truncate text-sm font-semibold text-zinc-100">{project.name}</h2>
+            <Link
+              to={`/projects/${project.id}`}
+              onClick={() => setSelectedProjectId(project.id)}
+              className="truncate text-sm font-semibold text-zinc-100 hover:text-emerald-300"
+            >
+              {project.name}
+            </Link>
             <span className="font-mono text-xs text-zinc-500">{project.slug}</span>
             {project.archivedAt ? <Badge variant="warning">ARCHIVED</Badge> : null}
           </div>
@@ -81,6 +87,13 @@ function ProjectRow({
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
+          <Link
+            to={`/projects/${project.id}`}
+            onClick={() => setSelectedProjectId(project.id)}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-950 px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+          >
+            Details
+          </Link>
           <Link
             to="/scans"
             onClick={() => setSelectedProjectId(project.id)}
@@ -134,14 +147,26 @@ export function ProjectsPage() {
   }
 
   const projects = projectsQuery.data?.projects ?? [];
+  const allowCreate = canManageProjects(activeOrg.role);
 
   return (
     <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Projects</h1>
-        <p className="text-xs text-zinc-400">
-          Repositories and security baselines scoped to {activeOrg.name}
-        </p>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Projects</h1>
+          <p className="text-xs text-zinc-400">
+            Repositories and security baselines scoped to {activeOrg.name}
+          </p>
+        </div>
+        {allowCreate ? (
+          <Link
+            to="/projects/new"
+            className="inline-flex h-8 w-fit items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-xs font-medium text-zinc-950 hover:bg-emerald-500"
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            Create Project
+          </Link>
+        ) : null}
       </div>
 
       <Card>

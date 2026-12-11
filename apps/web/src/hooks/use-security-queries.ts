@@ -1,18 +1,28 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { FindingCategory, FindingStatus, Severity } from '@vibeshield/types';
 import {
+  archiveProject,
   cancelScan,
+  connectProjectRepository,
+  createProject,
+  disconnectProjectRepository,
   getFinding,
+  getProject,
   getProjectRepository,
   getScan,
   listGitHubInstallations,
+  listGitHubRepositories,
   listOrganizations,
   listProjectFindings,
   listProjects,
   listScanOccurrences,
   listScans,
+  restoreProject,
+  startGitHubInstallation,
+  syncProjectRepository,
   triggerScan,
   updateFindingStatus,
+  updateProject,
   type ListFindingsFilters,
 } from '@/services/security.service';
 import { useAuthStore } from '@/stores/auth-store';
@@ -157,5 +167,131 @@ export function useGitHubInstallationsQuery(organizationId: string | null) {
     queryKey: ['github-installations', organizationId],
     queryFn: () => listGitHubInstallations(organizationId!),
     enabled: Boolean(organizationId),
+  });
+}
+
+export function useProjectDetailQuery(organizationId: string | null, projectId: string | null) {
+  return useQuery({
+    queryKey: ['project', organizationId, projectId],
+    queryFn: () => getProject(organizationId!, projectId!),
+    enabled: Boolean(organizationId && projectId),
+  });
+}
+
+export function useCreateProjectMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { name: string; slug: string; description?: string | null }) =>
+      createProject(organizationId!, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['projects', organizationId] });
+    },
+  });
+}
+
+export function useUpdateProjectMutation(organizationId: string | null, projectId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { name?: string; slug?: string; description?: string | null }) =>
+      updateProject(organizationId!, projectId!, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['projects', organizationId] });
+      void queryClient.invalidateQueries({ queryKey: ['project', organizationId, projectId] });
+    },
+  });
+}
+
+export function useArchiveProjectMutation(organizationId: string | null, projectId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => archiveProject(organizationId!, projectId!),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['projects', organizationId] });
+      void queryClient.invalidateQueries({ queryKey: ['project', organizationId, projectId] });
+    },
+  });
+}
+
+export function useRestoreProjectMutation(organizationId: string | null, projectId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => restoreProject(organizationId!, projectId!),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['projects', organizationId] });
+      void queryClient.invalidateQueries({ queryKey: ['project', organizationId, projectId] });
+    },
+  });
+}
+
+export function useGitHubRepositoriesQuery(
+  organizationId: string | null,
+  params: { installationRecordId?: string; page?: number; perPage?: number }
+) {
+  return useQuery({
+    queryKey: ['github-repositories', organizationId, params],
+    queryFn: () => listGitHubRepositories(organizationId!, params),
+    enabled: Boolean(organizationId && params.installationRecordId),
+    retry: false,
+  });
+}
+
+export function useStartGitHubInstallationMutation(organizationId: string | null) {
+  return useMutation({
+    mutationFn: (mode: 'install' | 'authorize' = 'install') =>
+      startGitHubInstallation(organizationId!, mode),
+  });
+}
+
+export function useConnectProjectRepositoryMutation(
+  organizationId: string | null,
+  projectId?: string | null
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: {
+      targetProjectId?: string;
+      installationRecordId: string;
+      githubRepositoryId: number;
+    }) =>
+      connectProjectRepository(organizationId!, input.targetProjectId ?? projectId!, {
+        installationRecordId: input.installationRecordId,
+        githubRepositoryId: input.githubRepositoryId,
+      }),
+    onSuccess: (_conn, variables) => {
+      const targetId = variables.targetProjectId ?? projectId;
+      void queryClient.invalidateQueries({
+        queryKey: ['project-repository', organizationId, targetId],
+      });
+    },
+  });
+}
+
+export function useSyncProjectRepositoryMutation(
+  organizationId: string | null,
+  projectId: string | null
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => syncProjectRepository(organizationId!, projectId!),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['project-repository', organizationId, projectId],
+      });
+    },
+  });
+}
+
+export function useDisconnectProjectRepositoryMutation(
+  organizationId: string | null,
+  projectId: string | null
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => disconnectProjectRepository(organizationId!, projectId!),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['project-repository', organizationId, projectId],
+      });
+    },
   });
 }

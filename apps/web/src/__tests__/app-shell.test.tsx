@@ -63,10 +63,10 @@ function createMockFetch(role: 'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER' = 'MEMBER
       );
     }
 
-    if (url.includes('/organizations/org-1/projects/proj-1/repository')) {
+    if (url.includes('/organizations/org-1/projects/proj-1/github')) {
       return new Response(
         JSON.stringify({
-          repository: {
+          connection: {
             id: 'repo-1',
             projectId: 'proj-1',
             organizationId: 'org-1',
