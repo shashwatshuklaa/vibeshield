@@ -55,6 +55,9 @@ describe('@vibeshield/types finding contracts & validation helpers', () => {
     expect(hasUnsafeUnicodeOrControl('line1\n\tline2', { allowNewlinesAndTabs: true })).toBe(false);
     expect(hasUnsafeUnicodeOrControl('café 日本語 🔒')).toBe(false);
     expect(stripInvisibleAndBidiChars('ghp_\u200B\u202Eabc\uFEFF')).toBe('ghp_abc');
+    expect(stripInvisibleAndBidiChars('ghp_\uFE0F\u180E\u3164\u{E0001}abc')).toBe('ghp_abc');
+    expect(hasUnsafeUnicodeOrControl('ghp_\u{E0001}abc')).toBe(true);
+    expect(stripInvisibleAndBidiChars('café 日本語 🔒')).toBe('café 日本語 🔒');
   });
 
   it('validates SHA-256 digests, scanner identifiers, and finding enums', () => {

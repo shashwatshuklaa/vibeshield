@@ -2950,6 +2950,84 @@ describe.skipIf(!REPLICA_URI)(
       expect(vf8?.evidence?.redactedExcerpt).toContain(
         '{"h":"Authorization: \\\\\\"Bearer [REDACTED]\\\\\\""}'
       );
+
+      // FIND-REAUDIT9-001 through FIND-REAUDIT9-006 persistence-boundary verification:
+      const reaudit9Fp = '0'.repeat(64);
+      const reaudit9Excerpt = [
+        'val\x1b[31mghp_1234567890abcdef',
+        'log\u200bpostgres://admin:s3cr3t@db.internal:5432/prod',
+        'ghp_\x1b[38:2:255:0:0m\u{E0001}1234567890abcdef',
+        'password=\\"abcd\\\\\\", token=\\"secret123\\"',
+        'Authorization: Digest username="unclosed, response="6629fae"',
+        'Authorization: AWS4-HMAC-SHA256 Credential=AKIA123/aws4_request, Signature=sig1; safe=ok; X-Custom: foo; Signature=sig2',
+      ].join('\n');
+      const reaudit9CallerDigest = createHash('sha256')
+        .update(reaudit9Excerpt, 'utf8')
+        .digest('hex');
+
+      const reaudit9Res = await persistScanFindingsWithLease({
+        scanId: scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken,
+        findings: [
+          makeFindingInput({
+            fingerprint: reaudit9Fp,
+            evidence: {
+              redactedExcerpt: reaudit9Excerpt,
+              digestSha256: reaudit9CallerDigest,
+            },
+          }),
+        ] as never,
+        now: t0,
+      });
+      expect(reaudit9Res.status).toBe('PERSISTED');
+
+      const [vf9, occ9] = await Promise.all([
+        VulnerabilityFindingModel.findOne({
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: reaudit9Fp,
+        }).lean(),
+        ScanFindingOccurrenceModel.findOne({
+          organizationId: orgA,
+          scanId: scan.id,
+          fingerprint: reaudit9Fp,
+        }).lean(),
+      ]);
+
+      expect(vf9).not.toBeNull();
+      expect(occ9).not.toBeNull();
+      expect(vf9?.evidence?.redactedExcerpt).toBe(occ9?.evidence?.redactedExcerpt);
+      expect(vf9?.evidence?.digestSha256).toBe(occ9?.evidence?.digestSha256);
+      expect(vf9?.evidence?.digestSha256).not.toBe(reaudit9CallerDigest);
+      expect(vf9?.evidence?.digestSha256).toBe(
+        createHash('sha256').update(vf9!.evidence!.redactedExcerpt!, 'utf8').digest('hex')
+      );
+
+      for (const secretFragment of [
+        '1234567890abcdef',
+        's3cr3t',
+        'secret123',
+        '6629fae',
+        'AKIA123',
+        'sig1',
+        'sig2',
+      ]) {
+        expect(vf9?.evidence?.redactedExcerpt).not.toContain(secretFragment);
+        expect(occ9?.evidence?.redactedExcerpt).not.toContain(secretFragment);
+      }
+      expect(vf9?.evidence?.redactedExcerpt).toContain('val [REDACTED_GITHUB_TOKEN]');
+      expect(vf9?.evidence?.redactedExcerpt).toContain(
+        'log postgres://[REDACTED_CREDENTIALS]@db.internal:5432/prod'
+      );
+      expect(vf9?.evidence?.redactedExcerpt).toContain(
+        'password=\\"[REDACTED_SECRET]\\", token=\\"[REDACTED_SECRET]\\"'
+      );
+      expect(vf9?.evidence?.redactedExcerpt).toContain(
+        'X-Custom: foo; Signature=[REDACTED_SECRET]'
+      );
     });
   }
 );

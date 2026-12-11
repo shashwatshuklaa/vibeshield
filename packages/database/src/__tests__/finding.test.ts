@@ -2185,5 +2185,215 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
         expect(redactGitHubSecrets(safeInput)).toBe(safeInput);
       }
     });
+
+    it('remediates FIND-REAUDIT9-001 through FIND-REAUDIT9-006: boundary fusion, colon/0-param CSI, Unicode format/invisible chars, structured odd backslash runs, malformed Digest quotes, and AWS4 Signature continuation', () => {
+      interface Reaudit9Case {
+        raw: string;
+        expected: string;
+        leakedFragments: string[];
+        preservedFragments?: string[];
+      }
+
+      const reaudit9Cases: Reaudit9Case[] = [
+        // FIND-REAUDIT9-001: Boundary-fusion bypasses
+        {
+          raw: 'val\x1b[31mghp_1234567890abcdef',
+          expected: 'val [REDACTED_GITHUB_TOKEN]',
+          leakedFragments: ['ghp_1234567890abcdef', '1234567890abcdef'],
+          preservedFragments: ['val '],
+        },
+        {
+          raw: 'hdr\x1b[31mBearer secret_tok123',
+          expected: 'hdr Bearer [REDACTED]',
+          leakedFragments: ['secret_tok123'],
+          preservedFragments: ['hdr Bearer [REDACTED]'],
+        },
+        {
+          raw: 'log\u200bpostgres://admin:s3cr3t@db.internal:5432/prod',
+          expected: 'log postgres://[REDACTED_CREDENTIALS]@db.internal:5432/prod',
+          leakedFragments: ['admin', 's3cr3t'],
+          preservedFragments: ['db.internal:5432/prod'],
+        },
+        {
+          raw: 'conn\x1b[31mAccountKey=supersecretkey123',
+          expected: 'conn AccountKey=[REDACTED_SECRET]',
+          leakedFragments: ['supersecretkey123'],
+          preservedFragments: ['conn AccountKey=[REDACTED_SECRET]'],
+        },
+        // FIND-REAUDIT9-002: Colon-delimited SGR and 0-param ESC [
+        {
+          raw: 'ghp_\x1b[38:2:255:0:0m1234567890abcdef',
+          expected: '[REDACTED_GITHUB_TOKEN]',
+          leakedFragments: ['1234567890abcdef'],
+        },
+        {
+          raw: 'ghp_\x9b38:2:255:0:0m1234567890abcdef',
+          expected: '[REDACTED_GITHUB_TOKEN]',
+          leakedFragments: ['1234567890abcdef'],
+        },
+        {
+          raw: '{"\x1b[password":"hunter2"}',
+          expected: '{"password":"[REDACTED_SECRET]"}',
+          leakedFragments: ['hunter2'],
+        },
+        {
+          raw: '{"t":"\x1b[ghp_1234567890abcdef"}',
+          expected: '{"t":"[REDACTED_GITHUB_TOKEN]"}',
+          leakedFragments: ['ghp_1234567890abcdef', '1234567890abcdef'],
+        },
+        {
+          raw: 'Author\x1b[31mization: Digest username="Mufasa", response="6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['Mufasa', '6629fae'],
+        },
+        {
+          raw: 'pass\x1b[31mword=hunter2',
+          expected: 'password=[REDACTED_SECRET]',
+          leakedFragments: ['hunter2'],
+        },
+        // FIND-REAUDIT9-003: Variation selectors, MVS, Hangul fillers, Unicode Tags, NBSP
+        {
+          raw: 'ghp_\ufe0f1234567890abcdef',
+          expected: '[REDACTED_GITHUB_TOKEN]',
+          leakedFragments: ['1234567890abcdef'],
+        },
+        {
+          raw: 'Bearer\u180esecret_tok123',
+          expected: 'Bearer [REDACTED]',
+          leakedFragments: ['secret_tok123'],
+        },
+        {
+          raw: 'ghp_\u{E0001}1234567890abcdef',
+          expected: '[REDACTED_GITHUB_TOKEN]',
+          leakedFragments: ['1234567890abcdef'],
+        },
+        {
+          raw: 'ghp_\u31641234567890abcdef',
+          expected: '[REDACTED_GITHUB_TOKEN]',
+          leakedFragments: ['1234567890abcdef'],
+        },
+        {
+          raw: 'ghp_\u00a01234567890abcdef',
+          expected: '[REDACTED_GITHUB_TOKEN]',
+          leakedFragments: ['1234567890abcdef'],
+        },
+        // FIND-REAUDIT9-004: Odd backslash runs in structured assignments and API-key headers
+        {
+          raw: 'password=\\"abcd\\\\\\", token=\\"secret123\\"',
+          expected: 'password=\\"[REDACTED_SECRET]\\", token=\\"[REDACTED_SECRET]\\"',
+          leakedFragments: ['abcd', 'secret123'],
+        },
+        {
+          raw: 'X-Api-Key: \\"abcd\\\\\\", X-Auth-Token: \\"secret123\\"',
+          expected: 'X-Api-Key: \\"[REDACTED]\\", X-Auth-Token: \\"[REDACTED]\\"',
+          leakedFragments: ['abcd', 'secret123'],
+        },
+        {
+          raw: '{"password":\\"abcd\\\\\\", "token":"secret123"}',
+          expected: '{"password":\\"[REDACTED_SECRET]\\", "token":"[REDACTED_SECRET]"}',
+          leakedFragments: ['abcd', 'secret123'],
+        },
+        // FIND-REAUDIT9-005: Unclosed / stray quotes in Digest parameters
+        {
+          raw: 'Authorization: Digest username="unclosed, response="6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['6629fae'],
+        },
+        {
+          raw: 'Authorization: Digest username=\\"unclosed, response=\\"6629fae\\"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['6629fae'],
+        },
+        {
+          raw: 'Authorization: Digest realm="foo", username=abc"def, response="6629fae"',
+          expected: 'Authorization: Digest [REDACTED]',
+          leakedFragments: ['6629fae'],
+        },
+        // FIND-REAUDIT9-006: AWS4 Signature continuation past unknown header-like token
+        {
+          raw: 'Authorization: AWS4-HMAC-SHA256 Credential=AKIA123/aws4_request, Signature=sig1; safe=ok; X-Custom: foo; Signature=sig2',
+          expected:
+            'Authorization: AWS4-HMAC-SHA256 [REDACTED]; X-Custom: foo; Signature=[REDACTED_SECRET]',
+          leakedFragments: ['AKIA123', 'sig1', 'sig2'],
+          preservedFragments: ['X-Custom: foo;'],
+        },
+        // Combined multi-finding case
+        {
+          raw: 'log\u200bpostgres://admin:s3cr3t@db.internal:5432/prod; ghp_\x1b[38:2:255:0:0m\u{E0001}1234567890abcdef; password=\\"abcd\\\\\\", token=\\"secret123\\"',
+          expected:
+            'log postgres://[REDACTED_CREDENTIALS]@db.internal:5432/prod; [REDACTED_GITHUB_TOKEN]; password=\\"[REDACTED_SECRET]\\", token=\\"[REDACTED_SECRET]\\"',
+          leakedFragments: ['admin', 's3cr3t', '1234567890abcdef', 'abcd', 'secret123'],
+        },
+      ];
+
+      for (const { raw, expected, leakedFragments, preservedFragments } of reaudit9Cases) {
+        expect(containsSensitiveSecretPattern(raw)).toBe(true);
+        expect(containsPlaintextSecretPattern(raw)).toBe(true);
+
+        let cur = raw;
+        for (let pass = 0; pass < 5; pass += 1) {
+          cur = redactGitHubSecrets(cur);
+          expect(cur).toBe(expected);
+          expect(containsSensitiveSecretPattern(cur)).toBe(false);
+          expect(containsPlaintextSecretPattern(cur)).toBe(false);
+        }
+
+        const excerpt = sanitizeEvidenceExcerpt(raw, MAX_EVIDENCE_EXCERPT_LENGTH);
+        expect(excerpt).toBe(expected);
+        expect(containsSensitiveSecretPattern(excerpt)).toBe(false);
+        expect(containsPlaintextSecretPattern(excerpt)).toBe(false);
+
+        const safeErr = formatSafeError(new Error(raw));
+        expect(containsSensitiveSecretPattern(safeErr)).toBe(false);
+        expect(containsPlaintextSecretPattern(safeErr)).toBe(false);
+
+        const lifecycleErr = new ScanLifecycleError(
+          formatSafeError(new Error(raw)),
+          'INVALID_FINDING_INPUT'
+        );
+        expect(containsSensitiveSecretPattern(lifecycleErr.message)).toBe(false);
+
+        const digest = createHash('sha256').update(excerpt, 'utf8').digest('hex');
+        const vfDoc = new VulnerabilityFindingModel(
+          makeValidFindingDoc({ evidence: { redactedExcerpt: excerpt, digestSha256: digest } })
+        );
+        const occDoc = new ScanFindingOccurrenceModel(
+          makeValidOccurrenceDoc({ evidence: { redactedExcerpt: excerpt, digestSha256: digest } })
+        );
+        expect(vfDoc.validateSync()).toBeUndefined();
+        expect(occDoc.validateSync()).toBeUndefined();
+
+        for (const frag of leakedFragments) {
+          expect(cur).not.toContain(frag);
+          expect(excerpt).not.toContain(frag);
+          expect(safeErr).not.toContain(frag);
+        }
+        for (const safePart of preservedFragments ?? []) {
+          expect(cur).toContain(safePart);
+          expect(excerpt).toContain(safePart);
+        }
+      }
+
+      // FIND-REAUDIT9-004: Sweep odd/even backslash runs (1..31) on structured assignments & API-key headers
+      for (const sep of [',', ';']) {
+        for (let bs = 1; bs <= 31; bs += 1) {
+          const open = '\\'.repeat(bs) + '"';
+          const closeWithLit = bs % 2 === 1 ? '\\'.repeat(bs + 2) + '"' : open;
+          const kv = `password=${open}abcd${closeWithLit}${sep} token=${open}secret123${open}`;
+          const kvRedacted = redactGitHubSecrets(kv);
+          expect(kvRedacted).toBe(
+            `password=${open}[REDACTED_SECRET]${open}${sep} token=${open}[REDACTED_SECRET]${open}`
+          );
+          expect(kvRedacted).not.toContain('secret123');
+          expect(containsSensitiveSecretPattern(kvRedacted)).toBe(false);
+          expect(redactGitHubSecrets(kvRedacted)).toBe(kvRedacted);
+        }
+      }
+
+      // FIND-REAUDIT9-006: Ordinary prose with short non-auth `signature=ok` must not over-redact
+      const safeProse = 'Please confirm signature=ok before merging';
+      expect(containsSensitiveSecretPattern(safeProse)).toBe(false);
+      expect(redactGitHubSecrets(safeProse)).toBe(safeProse);
+    });
   });
 });

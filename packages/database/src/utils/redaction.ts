@@ -86,10 +86,11 @@ const ANSI_OSC_PATTERN = new RegExp(
   `${ESC}\\][^${BEL}${ESC}\\r\\n]*(?:${BEL}|${ESC}\\\\)|${OSC}[^${BEL}${ST}\\r\\n]*(?:${BEL}|${ST})`,
   'g'
 );
-// Match well-formed CSI sequences conservatively so malformed/bare 0x9B or ESC[ cannot consume
-// ordinary JSON/credential characters such as `"`, `:`, or `username`.
+// Match well-formed CSI sequences (including colon-separated SGR like `38:2:255:0:0m`) with a
+// required final byte `[@-~]`, common 0-param CSI sequences not followed by identifier chars,
+// or bare malformed `ESC [` prefixes without consuming adjacent letters (`password`, `ghp_`).
 const ANSI_CSI_PATTERN = new RegExp(
-  `${ESC}\\[(?:[0-9;?]+(?:[ !$]*[@-~])?|[@-~])|${CSI}[0-9;?]+[@-~]`,
+  `(?:${ESC}\\[|${CSI})[0-9;:?]+[ !$]*[@-~]|${ESC}\\[(?:[A-Z@\\\\^_\`~]|m(?![A-Za-z0-9_]))|${ESC}\\[`,
   'g'
 );
 const ANSI_OTHER_ESC_PATTERN = new RegExp(`${ESC}[@-Z\\\\-_]|${ESC}[ -/]+[@-~]`, 'g');
@@ -333,8 +334,10 @@ function scanQuotedSegmentEnd(line: string, startIndex: number): { end: number; 
 function scanJsonEscapedSegmentEnd(
   line: string,
   startIndex: number,
-  options: { stopAtParamDelimiters?: boolean } = {}
+  options: { stopAtParamDelimiters?: boolean; stopAtDelimiters?: 'auth' | 'structural' } = {}
 ): { end: number; closed: boolean } {
+  const delimiterMode =
+    options.stopAtDelimiters ?? (options.stopAtParamDelimiters === true ? 'auth' : undefined);
   let openBs = 0;
   while (startIndex + openBs < line.length && line[startIndex + openBs] === '\\') {
     openBs += 1;
@@ -357,19 +360,19 @@ function scanJsonEscapedSegmentEnd(
           }
           if (bsCount > openBs && bsCount % 2 === 1) {
             // Odd run > openBs (e.g., `\\\"` inside `\"...\"`): escaped literal backslashes +
-            // escaped closing quote. Treat as closing at EOL, outer quote, or (when scanning
-            // auth parameter values) parameter delimiters/whitespace.
+            // escaped closing quote. Treat as closing at EOL, outer quote, or structural/auth
+            // delimiters when scanning parameter or structured assignment values.
             const nextCh = line[afterBsIdx + 1];
             const isBoundary =
               nextCh === undefined ||
               nextCh === '"' ||
               nextCh === "'" ||
-              (options.stopAtParamDelimiters === true &&
+              (delimiterMode !== undefined &&
                 (nextCh === ',' ||
                   nextCh === ';' ||
                   nextCh === '}' ||
                   nextCh === ']' ||
-                  /\s/.test(nextCh)));
+                  (delimiterMode === 'auth' && /\s/.test(nextCh))));
             if (isBoundary) {
               return { end: afterBsIdx + 1, closed: true };
             }
@@ -472,6 +475,20 @@ function scanAuthMultiParamEnd(text: string, scheme: string): number {
     if (keyMatch) {
       pos = readSingleAuthParamValueEnd(text, pos + keyMatch[0].length);
       lastEnd = pos;
+
+      // Recover from malformed/unclosed quotes or stray quotes inside unquoted values that
+      // terminate mid-token (e.g. `username="unclosed, response="6629fae"` or `username=abc"def`).
+      const postVal = text.slice(pos);
+      if (
+        postVal.length > 0 &&
+        !new RegExp(`^(?:${HWS}|[,;]|["'](?:${HWS}*[,;}\\]\\]]|$))`).test(postVal)
+      ) {
+        const gluedMatch = /^[^,;\r\n]+/.exec(postVal);
+        if (gluedMatch) {
+          pos += gluedMatch[0].length;
+          lastEnd = pos;
+        }
+      }
 
       const afterVal = text.slice(pos);
       const sepMatch = AUTH_SEPARATOR_REGEX.exec(afterVal);
@@ -712,7 +729,7 @@ function redactApiKeyHeaders(input: string): string {
       continue;
     }
     const openDelim = bsQuoteMatch[0];
-    const seg = scanJsonEscapedSegmentEnd(input, valStart);
+    const seg = scanJsonEscapedSegmentEnd(input, valStart, { stopAtDelimiters: 'structural' });
     const valEnd = seg.end;
     const inner = seg.closed
       ? input.slice(valStart + openDelim.length, valEnd - openDelim.length)
@@ -800,7 +817,7 @@ function redactStructuredSecretAssignments(input: string): string {
       const bsQuoteMatch = /^(\\+)(["'])/.exec(input.slice(valStart));
       if (bsQuoteMatch) {
         const openDelim = bsQuoteMatch[0];
-        const seg = scanJsonEscapedSegmentEnd(input, valStart);
+        const seg = scanJsonEscapedSegmentEnd(input, valStart, { stopAtDelimiters: 'structural' });
         const valEnd = seg.end;
         const inner = seg.closed
           ? input.slice(valStart + openDelim.length, valEnd - openDelim.length)
@@ -869,9 +886,34 @@ const ANSI_STICKY_PATTERN = new RegExp(
 const AUTH_SCHEME_KEYWORD_BOUNDARY_REGEX =
   /(?:^|[^A-Za-z0-9_-])(?:Bearer|Basic|Digest|Token|ApiKey|OAuth|AWS4-HMAC-SHA256)$/i;
 const SENSITIVE_KEY_ASSIGNMENT_LOOKAHEAD_REGEX = new RegExp(
-  `^(?:${SENSITIVE_ASSIGNMENT_KEY_LIST})[ \\t]*[:=]`,
+  `^(?:${SENSITIVE_ASSIGNMENT_KEY_LIST}|AccountKey|SharedAccessKey|SharedAccessSignature|Signature)[ \\t]*[:=]`,
   'i'
 );
+const HYPHENATED_HEADER_LOOKAHEAD_REGEX = /^[A-Za-z0-9]+-[A-Za-z0-9-]+[ \t]*:/;
+const AUTH_SCHEME_LOOKAHEAD_REGEX = new RegExp(
+  `^(?:Bearer|Basic|Digest|Token|ApiKey|OAuth|AWS4-HMAC-SHA256)(?:${HWS}+|["'\\\\])`,
+  'i'
+);
+const URI_SCHEME_LOOKAHEAD_REGEX =
+  /^(?:mongodb(?:\+srv)?|rediss?|postgres(?:ql)?|mysql|mariadb|amqps?|mssql|sqlserver|cockroachdb|clickhouse|neo4j(?:\+s)?|oracle|s?ftps?|https?):\/\//i;
+const SECRET_PREFIX_LOOKAHEAD_REGEX =
+  /^(?:gh[pousr]_|github_pat_|whsec_|eyJ|(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AIPA|ANPA|ANVA|APKA|AROA|ASCA)[A-Z0-9]{16}|xox[baprs]-|(?:sk|rk)_(?:live|test)_|sk-(?:proj-|svcacct-|admin-)?|AIza|ya29\.|glpat-|npm_|pypi-|SG\.|hf_|hvs\.|dop_v1_)/;
+
+function shouldPreserveBoundarySpace(before: string, after: string): boolean {
+  if (AUTH_SCHEME_KEYWORD_BOUNDARY_REGEX.test(before) && /^[A-Za-z0-9_"'\\]/.test(after)) {
+    return true;
+  }
+  if (/[A-Za-z0-9_]$/.test(before)) {
+    return (
+      SENSITIVE_KEY_ASSIGNMENT_LOOKAHEAD_REGEX.test(after) ||
+      HYPHENATED_HEADER_LOOKAHEAD_REGEX.test(after) ||
+      AUTH_SCHEME_LOOKAHEAD_REGEX.test(after) ||
+      URI_SCHEME_LOOKAHEAD_REGEX.test(after) ||
+      SECRET_PREFIX_LOOKAHEAD_REGEX.test(after)
+    );
+  }
+  return false;
+}
 
 function normalizeControlAndAnsiBoundaries(input: string, allowNewlinesAndTabs: boolean): string {
   const lineNormalized = allowNewlinesAndTabs
@@ -894,9 +936,9 @@ function normalizeControlAndAnsiBoundaries(input: string, allowNewlinesAndTabs: 
         continue;
       }
 
-      const code = lineNormalized.charCodeAt(i);
-      if (code <= 0x1f) {
-        if (allowNewlinesAndTabs && (code === 0x09 || code === 0x0a)) {
+      const codeUnit = lineNormalized.charCodeAt(i);
+      if (codeUnit <= 0x1f) {
+        if (allowNewlinesAndTabs && (codeUnit === 0x09 || codeUnit === 0x0a)) {
           break;
         }
         sawBareControl = true;
@@ -904,15 +946,17 @@ function normalizeControlAndAnsiBoundaries(input: string, allowNewlinesAndTabs: 
         continue;
       }
 
-      if (code >= 0x7f && code <= 0x9f) {
+      if (codeUnit >= 0x7f && codeUnit <= 0x9f) {
         sawBareControl = true;
         i += 1;
         continue;
       }
 
-      if (code > 0x9f && stripInvisibleAndBidiChars(lineNormalized[i]!) === '') {
+      const cp = lineNormalized.codePointAt(i)!;
+      const step = cp > 0xffff ? 2 : 1;
+      if (cp > 0x9f && stripInvisibleAndBidiChars(lineNormalized.slice(i, i + step)) === '') {
         sawAnsiOrInvisible = true;
-        i += 1;
+        i += step;
         continue;
       }
 
@@ -926,17 +970,16 @@ function normalizeControlAndAnsiBoundaries(input: string, allowNewlinesAndTabs: 
 
     if (sawAnsiOrInvisible) {
       const after = lineNormalized.slice(i);
-      if (
-        (AUTH_SCHEME_KEYWORD_BOUNDARY_REGEX.test(out) && /^[A-Za-z0-9_"'\\]/.test(after)) ||
-        (/[A-Za-z0-9_]$/.test(out) && SENSITIVE_KEY_ASSIGNMENT_LOOKAHEAD_REGEX.test(after))
-      ) {
+      if (shouldPreserveBoundarySpace(out, after)) {
         out += ' ';
       }
       continue;
     }
 
-    out += lineNormalized[i];
-    i += 1;
+    const cp = lineNormalized.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    out += lineNormalized.slice(i, i + step);
+    i += step;
   }
 
   return out;
@@ -982,8 +1025,54 @@ export function sliceUtf16Safely(input: string, maxLength: number): string {
   return input.slice(0, end);
 }
 
+const NON_ASCII_SPACE_SPLIT_SECRET_PATTERN =
+  /(?<![A-Za-z0-9])(gh[pousr]_|github_pat_|whsec_|(?:sk|rk)_(?:live|test)_|sk-(?:proj-|svcacct-|admin-)?|glpat-|npm_|pypi-|hf_|dop_v1_)[\u00a0\u2000-\u200a\u202f\u205f\u3000]+([A-Za-z0-9_-]{8,})/g;
+
 function normalizeForSecretMatching(input: string): string {
-  return normalizeControlAndAnsiBoundaries(input, true);
+  return normalizeControlAndAnsiBoundaries(input, true).replace(
+    NON_ASCII_SPACE_SPLIT_SECRET_PATTERN,
+    '$1$2'
+  );
+}
+
+const CONTEXTUAL_SIGNATURE_ASSIGNMENT_PATTERN =
+  /\b(Signature[ \t]*=[ \t]*)(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|(\[[^\s'"`,;}\])\r\n]*\][^\s'"`,;}\])\r\n]*|[^\s'"`,;}\])\r\n]{4,}))/gi;
+const SIGNATURE_AUTH_LINE_CONTEXT_REGEX =
+  /\b(?:AWS4-[A-Za-z0-9-]+|Authorization|Proxy-Authorization|Credential|SignedHeaders)\b|\[REDACTED(?:_[A-Z0-9_]+)?\]/i;
+
+function redactContextualSignatureAssignments(input: string): string {
+  return input.replace(
+    CONTEXTUAL_SIGNATURE_ASSIGNMENT_PATTERN,
+    (
+      fullMatch: string,
+      prefix: string,
+      dqVal: string | undefined,
+      sqVal: string | undefined,
+      unquotedVal: string | undefined,
+      offset: number,
+      source: string
+    ) => {
+      const lineStart = source.lastIndexOf('\n', offset) + 1;
+      const rawLineEnd = source.indexOf('\n', offset);
+      const lineEnd = rawLineEnd === -1 ? source.length : rawLineEnd;
+      const line = source.slice(lineStart, lineEnd);
+      const val = dqVal ?? sqVal ?? unquotedVal ?? '';
+      if (isAlreadyRedactedOrSafePlaceholder(val)) {
+        return fullMatch;
+      }
+      const isLongToken = unquotedVal !== undefined && /^[A-Za-z0-9+/=_-]{16,}$/.test(unquotedVal);
+      if (!isLongToken && !SIGNATURE_AUTH_LINE_CONTEXT_REGEX.test(line)) {
+        return fullMatch;
+      }
+      if (dqVal !== undefined) {
+        return `${prefix}"[REDACTED_SECRET]"`;
+      }
+      if (sqVal !== undefined) {
+        return `${prefix}'[REDACTED_SECRET]'`;
+      }
+      return `${prefix}[REDACTED_SECRET]`;
+    }
+  );
 }
 
 /**
@@ -1030,6 +1119,7 @@ export function redactGitHubSecrets(
   sanitized = redactAzureConnectionSecrets(sanitized);
   sanitized = redactCurlUserFlags(sanitized);
   sanitized = redactStructuredSecretAssignments(sanitized);
+  sanitized = redactContextualSignatureAssignments(sanitized);
 
   return sanitized;
 }
@@ -1095,7 +1185,8 @@ export function containsSensitiveSecretPattern(value: unknown): boolean {
     redactApiKeyHeaders(normalized) !== normalized ||
     redactAzureConnectionSecrets(normalized) !== normalized ||
     redactCurlUserFlags(normalized) !== normalized ||
-    redactStructuredSecretAssignments(normalized) !== normalized
+    redactStructuredSecretAssignments(normalized) !== normalized ||
+    redactContextualSignatureAssignments(normalized) !== normalized
   ) {
     return true;
   }

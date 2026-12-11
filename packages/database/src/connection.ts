@@ -1,5 +1,4 @@
 import mongoose, { type ClientSession, type ConnectOptions } from 'mongoose';
-import { stripInvisibleAndBidiChars } from '@vibeshield/types';
 import type {
   DatabaseConnectOptions,
   DatabaseConnectionState,
@@ -10,11 +9,7 @@ import type {
   TransactionClientLike,
   TransactionSessionLike,
 } from './types.js';
-import {
-  redactGitHubSecrets,
-  stripAnsiAndUnsafeControls,
-  stripAnsiSequences,
-} from './utils/redaction.js';
+import { redactGitHubSecrets, stripAnsiAndUnsafeControls } from './utils/redaction.js';
 
 /**
  * Sensible default connection timeouts and pooling limits for VibeShield services.
@@ -46,7 +41,7 @@ const CREDENTIAL_SEGMENT_PATTERN = /([^\s/:@]+):([^\s/@]+)@/g;
  * so secrets never leak into logs or thrown error messages.
  */
 export function redactMongoUri(input: string): string {
-  const normalized = stripInvisibleAndBidiChars(stripAnsiSequences(input));
+  const normalized = stripAnsiAndUnsafeControls(input, { allowNewlinesAndTabs: true });
   return normalized
     .replace(MONGO_URI_PATTERN, '[REDACTED_MONGODB_URI]')
     .replace(REDIS_URI_PATTERN, '[REDACTED_REDIS_URL]')

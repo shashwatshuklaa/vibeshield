@@ -68,17 +68,31 @@ const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/;
 const SAFE_SCANNER_NAME_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const WINDOWS_DRIVE_PREFIX_REGEX = /^[A-Za-z]:/;
 
+const UNICODE_FORMAT_CHAR_REGEX = /\p{Cf}/u;
+
 function isInvisibleOrBidiCode(code: number): boolean {
   return (
     code === 0x00ad ||
     code === 0x034f ||
     code === 0x061c ||
+    code === 0x115f ||
+    code === 0x1160 ||
+    code === 0x180e ||
     (code >= 0x200b && code <= 0x200f) ||
     (code >= 0x2028 && code <= 0x202e) ||
     (code >= 0x2060 && code <= 0x2064) ||
     (code >= 0x2066 && code <= 0x2069) ||
-    code === 0xfeff
+    code === 0x3164 ||
+    (code >= 0xfe00 && code <= 0xfe0f) ||
+    code === 0xfeff ||
+    code === 0xffa0 ||
+    (code >= 0xe0000 && code <= 0xe007f) ||
+    (code >= 0xe0100 && code <= 0xe01ef)
   );
+}
+
+function isInvisibleOrBidiChar(ch: string, code: number): boolean {
+  return isInvisibleOrBidiCode(code) || UNICODE_FORMAT_CHAR_REGEX.test(ch);
 }
 
 /**
@@ -112,25 +126,30 @@ export function hasUnsafeUnicodeOrControl(
 ): boolean {
   const allowNewlinesAndTabs = options.allowNewlinesAndTabs === true;
   for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
+    const codeUnit = value.charCodeAt(i);
+    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
       const next = value.charCodeAt(i + 1);
       if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        return true;
+      }
+      const cp = value.codePointAt(i)!;
+      const ch = value.slice(i, i + 2);
+      if (isInvisibleOrBidiChar(ch, cp)) {
         return true;
       }
       i += 1;
       continue;
     }
-    if (code >= 0xdc00 && code <= 0xdfff) {
+    if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
       return true;
     }
-    if (code <= 0x1f) {
-      if (allowNewlinesAndTabs && (code === 0x09 || code === 0x0a)) {
+    if (codeUnit <= 0x1f) {
+      if (allowNewlinesAndTabs && (codeUnit === 0x09 || codeUnit === 0x0a)) {
         continue;
       }
       return true;
     }
-    if ((code >= 0x7f && code <= 0x9f) || isInvisibleOrBidiCode(code)) {
+    if ((codeUnit >= 0x7f && codeUnit <= 0x9f) || isInvisibleOrBidiChar(value[i]!, codeUnit)) {
       return true;
     }
   }
@@ -138,16 +157,20 @@ export function hasUnsafeUnicodeOrControl(
 }
 
 /**
- * Strips Unicode bidirectional controls and zero-width/invisible formatting characters while
- * preserving normal international text, ASCII, and valid surrogate pairs.
+ * Strips Unicode bidirectional controls, format characters (`\p{Cf}`), variation selectors,
+ * and zero-width/invisible fillers while preserving normal international text, ASCII, and
+ * valid non-format surrogate pairs.
  */
 export function stripInvisibleAndBidiChars(value: string): string {
   let out = '';
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (!isInvisibleOrBidiCode(code)) {
-      out += value[i];
+  for (let i = 0; i < value.length;) {
+    const cp = value.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = value.slice(i, i + step);
+    if (!isInvisibleOrBidiChar(ch, cp)) {
+      out += ch;
     }
+    i += step;
   }
   return out;
 }
