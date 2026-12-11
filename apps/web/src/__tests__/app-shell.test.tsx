@@ -221,9 +221,12 @@ function createMockFetch(role: 'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER' = 'MEMBER
               cancelledAt: null,
             },
           ],
-          total: 1,
-          limit: 25,
-          offset: 0,
+          pagination: {
+            page: 1,
+            limit: 25,
+            total: 1,
+            totalPages: 1,
+          },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
@@ -316,9 +319,12 @@ function createMockFetch(role: 'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER' = 'MEMBER
               updatedAt: '2026-12-11T00:00:00Z',
             },
           ],
-          total: 1,
-          limit: 25,
-          offset: 0,
+          pagination: {
+            page: 1,
+            limit: 25,
+            total: 1,
+            totalPages: 1,
+          },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );

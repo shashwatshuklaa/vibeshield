@@ -101,9 +101,12 @@ export interface PublicScanRecord {
 
 export interface PaginatedScansResponse {
   scans: PublicScanRecord[];
-  total: number;
-  limit: number;
-  offset: number;
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
 }
 
 export interface PublicVulnerabilityFinding {

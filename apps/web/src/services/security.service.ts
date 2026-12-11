@@ -1,4 +1,10 @@
-import type { FindingCategory, FindingStatus, Severity } from '@vibeshield/types';
+import type {
+  FindingCategory,
+  FindingStatus,
+  ScanLifecycleStatus,
+  ScanTriggerSource,
+  Severity,
+} from '@vibeshield/types';
 import { apiRequest } from '@/lib/api-client';
 import type {
   CompleteGitHubInstallationResponse,
@@ -150,14 +156,23 @@ export async function disconnectProjectRepository(
   return res.connection;
 }
 
+export interface ListScansFilters {
+  page?: number;
+  limit?: number;
+  status?: ScanLifecycleStatus;
+  triggerSource?: ScanTriggerSource;
+}
+
 export async function listScans(
   organizationId: string,
   projectId: string,
-  params: { limit?: number; offset?: number } = {}
+  params: ListScansFilters = {}
 ): Promise<PaginatedScansResponse> {
   const qs = new URLSearchParams();
+  if (params.page !== undefined) qs.set('page', String(params.page));
   if (params.limit !== undefined) qs.set('limit', String(params.limit));
-  if (params.offset !== undefined) qs.set('offset', String(params.offset));
+  if (params.status) qs.set('status', params.status);
+  if (params.triggerSource) qs.set('triggerSource', params.triggerSource);
   const query = qs.toString();
   return await apiRequest<PaginatedScansResponse>(
     `/organizations/${organizationId}/projects/${projectId}/scans${query ? `?${query}` : ''}`

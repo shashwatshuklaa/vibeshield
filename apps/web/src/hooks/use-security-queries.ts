@@ -1,5 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { FindingCategory, FindingStatus, Severity } from '@vibeshield/types';
+import {
+  isTerminalScanLifecycleStatus,
+  type FindingCategory,
+  type FindingStatus,
+  type Severity,
+} from '@vibeshield/types';
 import {
   archiveProject,
   cancelScan,
@@ -24,6 +29,7 @@ import {
   updateFindingStatus,
   updateProject,
   type ListFindingsFilters,
+  type ListScansFilters,
 } from '@/services/security.service';
 import { useAuthStore } from '@/stores/auth-store';
 
@@ -64,12 +70,17 @@ export function useProjectRepositoryQuery(organizationId: string | null, project
 export function useScansQuery(
   organizationId: string | null,
   projectId: string | null,
-  params: { limit?: number; offset?: number } = {}
+  params: ListScansFilters = {}
 ) {
   return useQuery({
     queryKey: ['scans', organizationId, projectId, params],
     queryFn: () => listScans(organizationId!, projectId!, params),
     enabled: Boolean(organizationId && projectId),
+    refetchInterval: (query) => {
+      const scans = query.state.data?.scans;
+      if (!scans || scans.length === 0) return false;
+      return scans.some((scan) => !isTerminalScanLifecycleStatus(scan.status)) ? 4_000 : false;
+    },
   });
 }
 
@@ -82,6 +93,11 @@ export function useScanDetailQuery(
     queryKey: ['scan', organizationId, projectId, scanId],
     queryFn: () => getScan(organizationId!, projectId!, scanId!),
     enabled: Boolean(organizationId && projectId && scanId),
+    refetchInterval: (query) => {
+      const status = query.state.data?.status;
+      if (!status) return false;
+      return !isTerminalScanLifecycleStatus(status) ? 3_000 : false;
+    },
   });
 }
 
@@ -153,7 +169,7 @@ export function useCancelScanMutation(organizationId: string | null, projectId: 
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (scanId: string) => cancelScan(organizationId!, projectId!, scanId),
-    onSuccess: (_scan, scanId) => {
+    onSettled: (_scan, _err, scanId) => {
       void queryClient.invalidateQueries({ queryKey: ['scans', organizationId, projectId] });
       void queryClient.invalidateQueries({
         queryKey: ['scan', organizationId, projectId, scanId],

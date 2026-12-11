@@ -9,7 +9,8 @@ import {
   ShieldAlert,
   Unlink,
 } from 'lucide-react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { TriggerScanForm } from '@/components/scans/TriggerScanForm';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -34,10 +35,12 @@ import {
 } from '@/hooks/use-security-queries';
 import { formatDateTime } from '@/lib/utils';
 import { useAuthStore } from '@/stores/auth-store';
+import { canTriggerScans } from '@/types/api';
 import { canArchiveProjects, canManageGitHubIntegrations, canManageProjects } from '@/types/api';
 
 export function ProjectDetailPage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
+  const navigate = useNavigate();
   const selectedOrganizationId = useAuthStore((s) => s.selectedOrganizationId);
   const setSelectedProjectId = useAuthStore((s) => s.setSelectedProjectId);
 
@@ -83,6 +86,7 @@ export function ProjectDetailPage() {
   const allowEdit = canManageProjects(activeOrg?.role);
   const allowArchive = canArchiveProjects(activeOrg?.role);
   const allowGitHub = canManageGitHubIntegrations(activeOrg?.role);
+  const allowTriggerScan = canTriggerScans(activeOrg?.role);
 
   if (projectQuery.isLoading) {
     return <LoadingState label="Loading project details..." />;
@@ -271,6 +275,15 @@ export function ProjectDetailPage() {
                 {findingsQuery.isLoading ? '—' : (findingsQuery.data?.total ?? 0)}
               </span>
             </div>
+            {allowTriggerScan && activeOrg && !project.archivedAt ? (
+              <div className="border-t border-zinc-800/70 pt-3">
+                <TriggerScanForm
+                  organizationId={activeOrg.id}
+                  projectId={project.id}
+                  onScanCreated={(scan) => navigate(`/scans/${scan.id}`)}
+                />
+              </div>
+            ) : null}
           </CardContent>
         </Card>
       </div>
