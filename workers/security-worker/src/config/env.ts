@@ -268,7 +268,7 @@ const workerEnvSchema = baseEnvSchema
         DOCKER_MEMORY_LIMIT_REGEX,
         'SCANNER_CONTAINER_MEMORY must be a valid Docker size (e.g. 1024m).'
       )
-      .default('1024m'),
+      .default('2048m'),
     SCANNER_CONTAINER_CPUS: z
       .string()
       .trim()

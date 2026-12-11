@@ -36,6 +36,6 @@ const report = await runScannerRuntimeDiagnostics({
 });
 
 console.log(JSON.stringify(report, null, 2));
-if (report.overallStatus !== 'READY') {
+if (report.overallStatus === 'NOT_READY') {
   process.exit(1);
 }

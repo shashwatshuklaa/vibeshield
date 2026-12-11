@@ -175,7 +175,7 @@ describe('@vibeshield/security-worker Unit Tests', () => {
         scannerExecutionMode: 'docker',
         scannerTimeoutMs: 180_000,
         scannerMaxOutputBytes: 16_777_216,
-        scannerContainerMemory: '1024m',
+        scannerContainerMemory: '2048m',
         scannerContainerCpus: '1.0',
         scannerContainerPidsLimit: 128,
         scannerImages: {

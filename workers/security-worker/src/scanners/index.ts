@@ -15,6 +15,7 @@ import {
 export * from './types.js';
 export * from './diagnostics.js';
 export * from './scanner-runner.js';
+export * from './trivy-ephemeral-db.js';
 export * from './semgrep-adapter.js';
 export * from './gitleaks-adapter.js';
 export * from './trivy-adapter.js';

@@ -17,6 +17,10 @@ export interface IsolatedDockerRunOptions {
   pidsLimit: number;
   containerArgs: readonly string[];
   extraReadOnlyMounts?: readonly { source: string; target: string }[];
+  /**
+   * Ephemeral per-execution writable bind mounts (never used for shared host DBs or workspaces).
+   */
+  extraWritableMounts?: readonly { source: string; target: string }[];
   envVars?: Record<string, string>;
 }
 
@@ -49,6 +53,12 @@ export function buildIsolatedDockerRunArgs(options: IsolatedDockerRunOptions): s
   if (options.extraReadOnlyMounts) {
     for (const mount of options.extraReadOnlyMounts) {
       args.push(`--mount=type=bind,src=${mount.source},dst=${mount.target},readonly`);
+    }
+  }
+
+  if (options.extraWritableMounts) {
+    for (const mount of options.extraWritableMounts) {
+      args.push(`--mount=type=bind,src=${mount.source},dst=${mount.target}`);
     }
   }
 

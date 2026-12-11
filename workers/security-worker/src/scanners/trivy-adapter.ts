@@ -6,6 +6,7 @@ import {
 } from '@vibeshield/types';
 import { verifyProvisionedScannerImage, verifyTrivyOfflineDb } from './diagnostics.js';
 import { buildIsolatedDockerRunArgs, defaultScannerCommandExecutor } from './scanner-runner.js';
+import { prepareEphemeralTrivyDbCopy, type EphemeralTrivyDbHandle } from './trivy-ephemeral-db.js';
 import {
   boundDescription,
   boundRuleId,
@@ -321,6 +322,7 @@ export const trivyAdapter: ScannerAdapter = {
 
     const configuredImage = context.config.scannerImages?.trivy ?? 'aquasec/trivy:0.58.1';
     let dockerImageRef = configuredImage;
+    let ephemeralDb: EphemeralTrivyDbHandle | null = null;
     if (
       mode === 'docker' &&
       (context.executor === defaultScannerCommandExecutor ||
@@ -334,6 +336,13 @@ export const trivyAdapter: ScannerAdapter = {
       dockerImageRef = verified.verifiedImageRef;
     }
 
+    if (mode === 'docker' && context.executor === defaultScannerCommandExecutor) {
+      ephemeralDb = await prepareEphemeralTrivyDbCopy({
+        sourceCacheDir: context.config.scannerTrivyCacheDir,
+        tempParentDir: context.config.workspaceParentDir,
+      });
+    }
+
     const command = mode === 'docker' ? 'docker' : 'trivy';
     const args =
       mode === 'docker'
@@ -343,12 +352,23 @@ export const trivyAdapter: ScannerAdapter = {
             memory: context.config.scannerContainerMemory ?? '1024m',
             cpus: context.config.scannerContainerCpus ?? '1.0',
             pidsLimit: context.config.scannerContainerPidsLimit ?? 128,
-            extraReadOnlyMounts: [
-              {
-                source: context.config.scannerTrivyCacheDir,
-                target: CONTAINER_TRIVY_CACHE_DIR,
-              },
-            ],
+            ...(ephemeralDb
+              ? {
+                  extraWritableMounts: [
+                    {
+                      source: ephemeralDb.tempCacheDir,
+                      target: CONTAINER_TRIVY_CACHE_DIR,
+                    },
+                  ],
+                }
+              : {
+                  extraReadOnlyMounts: [
+                    {
+                      source: context.config.scannerTrivyCacheDir,
+                      target: CONTAINER_TRIVY_CACHE_DIR,
+                    },
+                  ],
+                }),
             envVars: {
               HOME: '/tmp',
             },
@@ -356,15 +376,22 @@ export const trivyAdapter: ScannerAdapter = {
           })
         : trivyArgs;
 
-    const result = await context.executor({
-      scannerName: 'trivy',
-      command,
-      args,
-      cwd: context.workspacePath,
-      timeoutMs,
-      maxOutputBytes,
-      signal: context.signal,
-    });
+    let result;
+    try {
+      result = await context.executor({
+        scannerName: 'trivy',
+        command,
+        args,
+        cwd: context.workspacePath,
+        timeoutMs,
+        maxOutputBytes,
+        signal: context.signal,
+      });
+    } finally {
+      if (ephemeralDb) {
+        await ephemeralDb.cleanup();
+      }
+    }
 
     if (result.aborted) {
       throw new ScannerExecutionError('trivy', 'SCANNER_ABORTED', 'Trivy execution aborted.');

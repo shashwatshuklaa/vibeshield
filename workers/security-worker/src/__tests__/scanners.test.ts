@@ -528,8 +528,63 @@ describe('Security Scanner Isolation & Adapters', () => {
           };
         },
       });
-      expect(readyReport.overallStatus).toBe('READY');
+      expect(readyReport.provisioningStatus).toBe('READY');
+      expect(readyReport.configurationStatus).toBe('READY');
+      expect(readyReport.executionVerificationStatus).toBe('NOT_VERIFIED');
+      expect(readyReport.overallStatus).toBe('PROVISIONED_NOT_VERIFIED');
       expect(readyReport.images).toHaveLength(4);
+
+      const verifiedReport = await runScannerRuntimeDiagnostics({
+        config: makeConfig({
+          scannerTrivyCacheDir: trivyDir,
+          scannerOsvLocalDbDir: osvDir,
+          scannerSemgrepRulesDir: rulesDir,
+        }),
+        commandRunner: async (_cmd, args) => {
+          if (args[0] === 'info') {
+            return { exitCode: 0, stdout: '29.10.1', stderr: '' };
+          }
+          return {
+            exitCode: 0,
+            stdout: 'sha256:123456|repo/img@sha256:abcdef',
+            stderr: '',
+          };
+        },
+        executionVerification: {
+          semgrep: 'PASS',
+          gitleaks: 'PASS',
+          trivy: 'PASS',
+          osv: 'PASS',
+        },
+      });
+      expect(verifiedReport.overallStatus).toBe('READY');
+      expect(verifiedReport.executionVerificationStatus).toBe('VERIFIED');
+
+      const failedExecReport = await runScannerRuntimeDiagnostics({
+        config: makeConfig({
+          scannerTrivyCacheDir: trivyDir,
+          scannerOsvLocalDbDir: osvDir,
+          scannerSemgrepRulesDir: rulesDir,
+        }),
+        commandRunner: async (_cmd, args) => {
+          if (args[0] === 'info') {
+            return { exitCode: 0, stdout: '29.10.1', stderr: '' };
+          }
+          return {
+            exitCode: 0,
+            stdout: 'sha256:123456|repo/img@sha256:abcdef',
+            stderr: '',
+          };
+        },
+        executionVerification: {
+          semgrep: 'PASS',
+          gitleaks: 'PASS',
+          trivy: 'FAIL',
+          osv: 'PASS',
+        },
+      });
+      expect(failedExecReport.overallStatus).toBe('NOT_READY');
+      expect(failedExecReport.executionVerificationStatus).toBe('FAILED');
 
       const missingReport = await runScannerRuntimeDiagnostics({
         config: makeConfig({

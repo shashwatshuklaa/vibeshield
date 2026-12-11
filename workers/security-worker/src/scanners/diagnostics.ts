@@ -161,8 +161,13 @@ export interface OfflineArtifactCheckResult {
   metadata?: Record<string, string | number | null>;
 }
 
+export type ExecutionVerificationStatus = 'VERIFIED' | 'NOT_VERIFIED' | 'FAILED';
+
 export interface ScannerDiagnosticsReport {
-  overallStatus: 'READY' | 'DEGRADED' | 'NOT_READY';
+  overallStatus: 'READY' | 'PROVISIONED_NOT_VERIFIED' | 'DEGRADED' | 'NOT_READY';
+  provisioningStatus: 'READY' | 'NOT_READY';
+  configurationStatus: 'READY' | 'NOT_READY';
+  executionVerificationStatus: ExecutionVerificationStatus;
   executionMode: 'docker' | 'local';
   enabledScanners: SupportedScannerName[];
   dockerAvailable: boolean;
@@ -385,6 +390,7 @@ export async function runScannerRuntimeDiagnostics(options: {
     | 'workspaceParentDir'
   >;
   commandRunner?: DiagnosticCommandRunner;
+  executionVerification?: Partial<Record<SupportedScannerName, 'PASS' | 'FAIL' | 'NOT_RUN'>>;
 }): Promise<ScannerDiagnosticsReport> {
   const { config } = options;
   const runCmd = options.commandRunner ?? defaultDiagnosticCommandRunner;
@@ -570,11 +576,61 @@ export async function runScannerRuntimeDiagnostics(options: {
     });
   }
 
-  const hasFail = checks.some((c) => c.status === 'FAIL');
+  const configCheckIds = new Set(['docker-daemon', 'workspace-parent-dir']);
+  const configurationStatus = checks.some((c) => configCheckIds.has(c.id) && c.status === 'FAIL')
+    ? 'NOT_READY'
+    : 'READY';
+  const provisioningStatus = checks.some((c) => !configCheckIds.has(c.id) && c.status === 'FAIL')
+    ? 'NOT_READY'
+    : 'READY';
+
+  let executionVerificationStatus: ExecutionVerificationStatus = 'NOT_VERIFIED';
+  if (options.executionVerification) {
+    const statuses = enabledScanners.map(
+      (name) => options.executionVerification?.[name] ?? 'NOT_RUN'
+    );
+    if (statuses.includes('FAIL')) {
+      executionVerificationStatus = 'FAILED';
+    } else if (statuses.every((s) => s === 'PASS')) {
+      executionVerificationStatus = 'VERIFIED';
+    }
+  }
+
+  checks.push({
+    id: 'execution-verification',
+    status:
+      executionVerificationStatus === 'VERIFIED'
+        ? 'PASS'
+        : executionVerificationStatus === 'FAILED'
+          ? 'FAIL'
+          : 'WARN',
+    summary:
+      executionVerificationStatus === 'VERIFIED'
+        ? 'All enabled scanners passed real-container execution verification.'
+        : executionVerificationStatus === 'FAILED'
+          ? 'One or more enabled scanners failed real-container execution verification.'
+          : 'NOT_VERIFIED: real scanner container execution has not been verified in this diagnostic run (run scanners:smoke).',
+  });
+
+  const hasFail =
+    provisioningStatus === 'NOT_READY' ||
+    configurationStatus === 'NOT_READY' ||
+    executionVerificationStatus === 'FAILED';
   const hasWarn = checks.some((c) => c.status === 'WARN');
 
+  const overallStatus = hasFail
+    ? 'NOT_READY'
+    : executionVerificationStatus === 'NOT_VERIFIED'
+      ? 'PROVISIONED_NOT_VERIFIED'
+      : hasWarn
+        ? 'DEGRADED'
+        : 'READY';
+
   return {
-    overallStatus: hasFail ? 'NOT_READY' : hasWarn ? 'DEGRADED' : 'READY',
+    overallStatus,
+    provisioningStatus,
+    configurationStatus,
+    executionVerificationStatus,
     executionMode,
     enabledScanners: [...enabledScanners],
     dockerAvailable,

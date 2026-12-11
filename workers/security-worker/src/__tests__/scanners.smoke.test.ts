@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
-import { cp, mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdtemp, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { isSafeRepositoryRelativePath } from '@vibeshield/types';
+import { FindingCategoryValue, isSafeRepositoryRelativePath } from '@vibeshield/types';
 import {
   createWorkerLogger,
   defaultScannerCommandExecutor,
@@ -45,7 +45,7 @@ function buildSmokeConfig(): WorkerConfig {
     scannerExecutionMode: 'docker',
     scannerTimeoutMs: 120_000,
     scannerMaxOutputBytes: 16_777_216,
-    scannerContainerMemory: '1024m',
+    scannerContainerMemory: '2048m',
     scannerContainerCpus: '1.0',
     scannerContainerPidsLimit: 128,
     scannerImages: {
@@ -135,6 +135,12 @@ describe.skipIf(!SMOKE_ENABLED)('Real Scanner Container Smoke Tests', () => {
       }
     }
 
+    if (adapter.scannerName === 'trivy') {
+      const categories = new Set(res.findings.map((f) => f.category));
+      expect(categories.has(FindingCategoryValue.SCA)).toBe(true);
+      expect(categories.has(FindingCategoryValue.IAC)).toBe(true);
+    }
+
     console.info(
       `[SMOKE] ${adapter.scannerName}: PASS (findings=${res.findings.length}, version=${res.stage.scannerVersion ?? 'n/a'})`
     );
@@ -148,8 +154,10 @@ describe.skipIf(!SMOKE_ENABLED)('Real Scanner Container Smoke Tests', () => {
     await runRealSmokeForAdapter(gitleaksAdapter);
   }, 120_000);
 
-  it('executes real Trivy container against controlled fixture', async () => {
+  it('executes real Trivy container against controlled fixture (vuln + misconfig) and cleans up temp DB', async () => {
     await runRealSmokeForAdapter(trivyAdapter, 'trivy-offline-db');
+    const tmpEntries = await readdir(os.tmpdir());
+    expect(tmpEntries.filter((e) => e.startsWith('vs-trivy-db-'))).toEqual([]);
   }, 120_000);
 
   it('executes real OSV-Scanner container against controlled fixture', async () => {
