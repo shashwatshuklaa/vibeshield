@@ -19,7 +19,9 @@ import type {
   PaginatedScansResponse,
   ProjectRepositoryConnectionView,
   PublicProject,
+  PublicRemediationSuggestion,
   PublicScanRecord,
+  PublicVulnerabilityAnalysis,
   PublicVulnerabilityFinding,
   StartGitHubInstallationResponse,
 } from '@/types/api';
@@ -367,4 +369,75 @@ export async function listGitHubRepositories(
   return await apiRequest<PaginatedGitHubRepositoriesResponse>(
     `/organizations/${organizationId}/github/repositories${query ? `?${query}` : ''}`
   );
+}
+
+export async function getLatestFindingAnalysis(
+  organizationId: string,
+  projectId: string,
+  findingId: string
+): Promise<PublicVulnerabilityAnalysis | null> {
+  const res = await apiRequest<{ analysis: PublicVulnerabilityAnalysis | null }>(
+    `/organizations/${organizationId}/projects/${projectId}/findings/${findingId}/ai/analysis/latest`
+  );
+  return res.analysis ?? null;
+}
+
+export async function analyzeFindingWithAi(
+  organizationId: string,
+  projectId: string,
+  findingId: string,
+  additionalContext?: string
+): Promise<PublicVulnerabilityAnalysis> {
+  const res = await apiRequest<{ analysis: PublicVulnerabilityAnalysis }>(
+    `/organizations/${organizationId}/projects/${projectId}/findings/${findingId}/ai/analysis`,
+    {
+      method: 'POST',
+      body: additionalContext ? { additionalContext } : {},
+    }
+  );
+  return res.analysis;
+}
+
+export async function listFindingSuggestions(
+  organizationId: string,
+  projectId: string,
+  findingId: string
+): Promise<PublicRemediationSuggestion[]> {
+  const res = await apiRequest<{ suggestions: PublicRemediationSuggestion[] }>(
+    `/organizations/${organizationId}/projects/${projectId}/findings/${findingId}/ai/suggestions`
+  );
+  return res.suggestions;
+}
+
+export async function generateFindingSuggestion(
+  organizationId: string,
+  projectId: string,
+  findingId: string,
+  input: { analysisId?: string; additionalContext?: string } = {}
+): Promise<PublicRemediationSuggestion> {
+  const res = await apiRequest<{ suggestion: PublicRemediationSuggestion }>(
+    `/organizations/${organizationId}/projects/${projectId}/findings/${findingId}/ai/suggestions`,
+    {
+      method: 'POST',
+      body: input,
+    }
+  );
+  return res.suggestion;
+}
+
+export async function decideFindingSuggestion(
+  organizationId: string,
+  projectId: string,
+  findingId: string,
+  suggestionId: string,
+  input: { decision: 'APPROVED' | 'REJECTED'; note?: string }
+): Promise<PublicRemediationSuggestion> {
+  const res = await apiRequest<{ suggestion: PublicRemediationSuggestion }>(
+    `/organizations/${organizationId}/projects/${projectId}/findings/${findingId}/ai/suggestions/${suggestionId}/decision`,
+    {
+      method: 'POST',
+      body: input,
+    }
+  );
+  return res.suggestion;
 }

@@ -339,6 +339,61 @@ export interface OrganizationSecurityPosture {
   recentScans: OrganizationRecentScan[];
 }
 
+export type AiConfidenceLevel = 'HIGH' | 'MEDIUM' | 'LOW';
+export type RemediationSuggestionStatus = 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED';
+
+export interface PublicVulnerabilityAnalysis {
+  id: string;
+  organizationId: string;
+  projectId: string;
+  findingId: string;
+  requestedByUserId: string;
+  provider: string;
+  model: string;
+  plainLanguageExplanation: string;
+  whyItMatters: string;
+  impactAndAttackScenario: string;
+  rootCause: string;
+  affectedLocation: string | null;
+  recommendedSteps: string[];
+  validationSteps: string[];
+  confidence: AiConfidenceLevel;
+  confidenceExplanation: string;
+  missingEvidence: string[];
+  confirmedFacts: string[];
+  aiHypotheses: string[];
+  evidenceReferences: string[];
+  redactionApplied: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicRemediationSuggestion {
+  id: string;
+  organizationId: string;
+  projectId: string;
+  findingId: string;
+  analysisId: string | null;
+  requestedByUserId: string;
+  provider: string;
+  model: string;
+  status: RemediationSuggestionStatus;
+  title: string;
+  explanation: string;
+  proposedChanges: string | null;
+  affectedFiles: string[];
+  validationInstructions: string[];
+  evidenceReferences: string[];
+  missingEvidence: string[];
+  confidence: AiConfidenceLevel;
+  confidenceExplanation: string;
+  reviewedByUserId: string | null;
+  reviewedAt: string | null;
+  reviewNote: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export function canTriageFindings(role: OrganizationRole | null | undefined): boolean {
   return role === 'OWNER' || role === 'ADMIN' || role === 'MEMBER';
 }

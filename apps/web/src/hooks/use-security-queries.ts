@@ -6,16 +6,21 @@ import {
   type Severity,
 } from '@vibeshield/types';
 import {
+  analyzeFindingWithAi,
   archiveProject,
   cancelScan,
   connectProjectRepository,
   createProject,
+  decideFindingSuggestion,
   disconnectProjectRepository,
+  generateFindingSuggestion,
   getFinding,
+  getLatestFindingAnalysis,
   getOrganizationSecurityPosture,
   getProject,
   getProjectRepository,
   getScan,
+  listFindingSuggestions,
   listGitHubInstallations,
   listGitHubRepositories,
   listOrganizations,
@@ -350,6 +355,92 @@ export function useDisconnectProjectRepositoryMutation(
       });
       void queryClient.invalidateQueries({
         queryKey: ['organization-security-posture', organizationId],
+      });
+    },
+  });
+}
+
+export function useFindingAnalysisQuery(
+  organizationId: string | null,
+  projectId: string | null,
+  findingId: string | null
+) {
+  return useQuery({
+    queryKey: ['finding-ai-analysis', organizationId, projectId, findingId],
+    queryFn: () => getLatestFindingAnalysis(organizationId!, projectId!, findingId!),
+    enabled: Boolean(organizationId && projectId && findingId),
+  });
+}
+
+export function useAnalyzeFindingMutation(
+  organizationId: string | null,
+  projectId: string | null,
+  findingId: string | null
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (additionalContext?: string) =>
+      analyzeFindingWithAi(organizationId!, projectId!, findingId!, additionalContext),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['finding-ai-analysis', organizationId, projectId, findingId],
+      });
+    },
+  });
+}
+
+export function useFindingSuggestionsQuery(
+  organizationId: string | null,
+  projectId: string | null,
+  findingId: string | null
+) {
+  return useQuery({
+    queryKey: ['finding-ai-suggestions', organizationId, projectId, findingId],
+    queryFn: () => listFindingSuggestions(organizationId!, projectId!, findingId!),
+    enabled: Boolean(organizationId && projectId && findingId),
+  });
+}
+
+export function useGenerateSuggestionMutation(
+  organizationId: string | null,
+  projectId: string | null,
+  findingId: string | null
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { analysisId?: string; additionalContext?: string } = {}) =>
+      generateFindingSuggestion(organizationId!, projectId!, findingId!, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['finding-ai-suggestions', organizationId, projectId, findingId],
+      });
+    },
+  });
+}
+
+export function useDecideSuggestionMutation(
+  organizationId: string | null,
+  projectId: string | null,
+  findingId: string | null
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      suggestionId,
+      decision,
+      note,
+    }: {
+      suggestionId: string;
+      decision: 'APPROVED' | 'REJECTED';
+      note?: string;
+    }) =>
+      decideFindingSuggestion(organizationId!, projectId!, findingId!, suggestionId, {
+        decision,
+        note,
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['finding-ai-suggestions', organizationId, projectId, findingId],
       });
     },
   });

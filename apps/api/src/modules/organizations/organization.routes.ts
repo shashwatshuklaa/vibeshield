@@ -36,6 +36,8 @@ export interface OrganizationRouterDependencies {
   scanService?: ScanService;
   scanCreateRateLimiter?: import('express').RequestHandler;
   findingService?: FindingService;
+  aiRemediationService?: import('../ai/ai-remediation.service.js').AiRemediationService;
+  aiConfig?: import('../../config/env.js').AiRuntimeConfig | null;
 }
 
 /**
@@ -139,6 +141,8 @@ export function createOrganizationRouter(
       scanService: dependencies.scanService,
       scanCreateRateLimiter: dependencies.scanCreateRateLimiter,
       findingService: dependencies.findingService,
+      aiRemediationService: dependencies.aiRemediationService,
+      aiConfig: dependencies.aiConfig,
     })
   );
 

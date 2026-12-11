@@ -1,0 +1,380 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  FindingCategoryValue,
+  FindingConfidenceValue,
+  FindingStatusValue,
+  Severity,
+} from '@vibeshield/types';
+import { AppRoutes } from '@/App';
+import { useAuthStore } from '@/stores/auth-store';
+import type {
+  OrganizationRole,
+  PublicRemediationSuggestion,
+  PublicVulnerabilityAnalysis,
+} from '@/types/api';
+
+if (typeof globalThis.ResizeObserver === 'undefined') {
+  globalThis.ResizeObserver = class ResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
+
+function makeAnalysis(): PublicVulnerabilityAnalysis {
+  return {
+    id: 'ana-1',
+    organizationId: 'org-1',
+    projectId: 'proj-1',
+    findingId: 'find-1',
+    requestedByUserId: 'u1',
+    provider: 'openai',
+    model: 'gpt-4o-mini',
+    plainLanguageExplanation: 'User-controlled input reaches SQL query.',
+    whyItMatters: 'Allows unauthorized database access.',
+    impactAndAttackScenario: 'Attacker injects SQL predicates.',
+    rootCause: 'String concatenation in db.query.',
+    affectedLocation: 'src/db.ts:12',
+    recommendedSteps: ['Use parameterized queries.'],
+    validationSteps: ['Run SQLi regression suite.'],
+    confidence: 'HIGH',
+    confidenceExplanation: 'Scanner evidence directly shows concatenation.',
+    missingEvidence: ['Full function body not provided'],
+    confirmedFacts: ['Triggered rule sql-injection'],
+    aiHypotheses: ['Parameter id comes from HTTP query'],
+    evidenceReferences: ['src/db.ts:12'],
+    redactionApplied: true,
+    createdAt: '2026-12-11T00:05:00Z',
+    updatedAt: '2026-12-11T00:05:00Z',
+  };
+}
+
+function makeSuggestion(
+  overrides: Partial<PublicRemediationSuggestion> = {}
+): PublicRemediationSuggestion {
+  return {
+    id: 'sug-1',
+    organizationId: 'org-1',
+    projectId: 'proj-1',
+    findingId: 'find-1',
+    analysisId: 'ana-1',
+    requestedByUserId: 'u1',
+    provider: 'openai',
+    model: 'gpt-4o-mini',
+    status: 'PENDING_REVIEW',
+    title: 'Use parameterized query',
+    explanation: 'Bind user ID as a query parameter.',
+    proposedChanges:
+      '- db.query("SELECT * FROM users WHERE id = " + id)\n+ db.query("SELECT * FROM users WHERE id = $1", [id])',
+    affectedFiles: ['src/db.ts'],
+    validationInstructions: ['Run unit tests.'],
+    evidenceReferences: ['src/db.ts:12'],
+    missingEvidence: [],
+    confidence: 'HIGH',
+    confidenceExplanation: 'Direct evidence in excerpt.',
+    reviewedByUserId: null,
+    reviewedAt: null,
+    reviewNote: null,
+    createdAt: '2026-12-11T00:06:00Z',
+    updatedAt: '2026-12-11T00:06:00Z',
+    ...overrides,
+  };
+}
+
+function createFindingsAiMockFetch(options: {
+  role?: OrganizationRole;
+  initialAnalysis?: PublicVulnerabilityAnalysis | null;
+  initialSuggestions?: PublicRemediationSuggestion[];
+  failAnalyze?: boolean;
+}) {
+  const {
+    role = 'MEMBER',
+    initialAnalysis = null,
+    initialSuggestions = [],
+    failAnalyze = false,
+  } = options;
+  let savedAnalysis = initialAnalysis;
+  let savedSuggestions = [...initialSuggestions];
+
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method ?? 'GET';
+
+    if (url.endsWith('/organizations')) {
+      return new Response(
+        JSON.stringify({
+          organizations: [
+            {
+              id: 'org-1',
+              name: 'Acme Security',
+              slug: 'acme-security',
+              role,
+              createdBy: 'u1',
+              createdAt: '2026-12-01T00:00:00Z',
+              updatedAt: '2026-12-01T00:00:00Z',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('/organizations/org-1/projects/proj-1/findings/find-1/ai/analysis/latest')) {
+      return new Response(JSON.stringify({ analysis: savedAnalysis }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (
+      url.includes('/organizations/org-1/projects/proj-1/findings/find-1/ai/analysis') &&
+      method === 'POST'
+    ) {
+      if (failAnalyze) {
+        return new Response(
+          JSON.stringify({
+            error: { code: 'AI_PROVIDER_ERROR', message: 'AI provider unavailable' },
+          }),
+          { status: 502, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      savedAnalysis = makeAnalysis();
+      return new Response(JSON.stringify({ analysis: savedAnalysis }), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (
+      url.includes(
+        '/organizations/org-1/projects/proj-1/findings/find-1/ai/suggestions/sug-1/decision'
+      ) &&
+      method === 'POST'
+    ) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        decision: 'APPROVED' | 'REJECTED';
+        note?: string;
+      };
+      savedSuggestions = savedSuggestions.map((s) =>
+        s.id === 'sug-1'
+          ? {
+              ...s,
+              status: body.decision,
+              reviewNote: body.note ?? null,
+              reviewedByUserId: 'u1',
+              reviewedAt: '2026-12-11T00:07:00Z',
+            }
+          : s
+      );
+      return new Response(JSON.stringify({ suggestion: savedSuggestions[0] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (
+      url.includes('/organizations/org-1/projects/proj-1/findings/find-1/ai/suggestions') &&
+      method === 'POST'
+    ) {
+      const created = makeSuggestion();
+      savedSuggestions = [created, ...savedSuggestions];
+      return new Response(JSON.stringify({ suggestion: created }), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (
+      url.includes('/organizations/org-1/projects/proj-1/findings/find-1/ai/suggestions') &&
+      method === 'GET'
+    ) {
+      return new Response(JSON.stringify({ suggestions: savedSuggestions }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (url.includes('/organizations/org-1/projects/proj-1/findings')) {
+      return new Response(
+        JSON.stringify({
+          findings: [
+            {
+              id: 'find-1',
+              organizationId: 'org-1',
+              projectId: 'proj-1',
+              fingerprint: 'a'.repeat(64),
+              scannerName: 'semgrep',
+              scannerVersion: '1.99.0',
+              ruleId: 'sql-injection',
+              category: FindingCategoryValue.SAST,
+              severity: Severity.CRITICAL,
+              confidence: FindingConfidenceValue.HIGH,
+              status: FindingStatusValue.OPEN,
+              branchKey: 'main',
+              title: 'SQL Injection',
+              description: 'Unsanitized input reaches SQL query.',
+              cweIds: ['CWE-89'],
+              cveIds: [],
+              references: [],
+              location: {
+                filePath: 'src/db.ts',
+                startLine: 12,
+                endLine: 14,
+                startColumn: 1,
+                endColumn: 40,
+              },
+              evidence: {
+                redactedExcerpt: 'db.query(userInput)',
+                digestSha256: 'b'.repeat(64),
+              },
+              firstDetectedScanId: 'scan-1',
+              lastDetectedScanId: 'scan-1',
+              firstDetectedAt: '2026-12-11T00:00:00Z',
+              lastDetectedAt: '2026-12-11T00:00:00Z',
+              resolvedAt: null,
+              createdAt: '2026-12-11T00:00:00Z',
+              updatedAt: '2026-12-11T00:00:00Z',
+            },
+          ],
+          pagination: { page: 1, limit: 25, total: 1, totalPages: 1 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('/organizations/org-1/projects')) {
+      return new Response(
+        JSON.stringify({
+          projects: [
+            {
+              id: 'proj-1',
+              organizationId: 'org-1',
+              name: 'Checkout API',
+              slug: 'checkout-api',
+              description: 'Payments',
+              createdBy: 'u1',
+              archivedAt: null,
+              createdAt: '2026-12-01T00:00:00Z',
+              updatedAt: '2026-12-01T00:00:00Z',
+            },
+          ],
+          pagination: { page: 1, limit: 50, total: 1, totalPages: 1 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return new Response(JSON.stringify({ message: `Unhandled URL: ${url}` }), { status: 404 });
+  });
+}
+
+function renderFindings() {
+  useAuthStore
+    .getState()
+    .setSession(
+      { id: 'u1', email: 'alex@vibeshield.dev', displayName: 'Alex Rivera' },
+      'in-memory-token'
+    );
+  useAuthStore.getState().setSelectedOrganizationId('org-1');
+  useAuthStore.getState().setSelectedProjectId('proj-1');
+
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  });
+
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={['/findings']}>
+        <AppRoutes />
+      </MemoryRouter>
+    </QueryClientProvider>
+  );
+}
+
+describe('AI-Assisted Vulnerability Analysis & Remediation UI (Task 109)', () => {
+  beforeEach(() => {
+    useAuthStore.getState().clearSession();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('runs AI analysis, generates review-only suggestion, and approves without marking finding RESOLVED', async () => {
+    vi.stubGlobal('fetch', createFindingsAiMockFetch({ role: 'MEMBER' }));
+
+    renderFindings();
+
+    const findingBtn = await screen.findByRole('button', { name: /SQL Injection/i });
+    fireEvent.click(findingBtn);
+
+    expect(
+      await screen.findByText(/AI-generated outputs are unverified and review-only/i)
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Analyze Finding/i }));
+
+    expect(
+      await screen.findByText(/User-controlled input reaches SQL query\./i)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Full function body not provided/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Suggest Remediation/i }));
+
+    expect(
+      await screen.findByText(/Proposed Changes \(Review-Only — Not Applied\)/i)
+    ).toBeInTheDocument();
+    expect(screen.getAllByText('PENDING_REVIEW').length).toBeGreaterThan(0);
+
+    fireEvent.change(screen.getByLabelText(/Suggestion review note/i), {
+      target: { value: 'Looks good for manual PR' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Approve Suggestion/i }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText('APPROVED').length).toBeGreaterThan(0);
+    });
+    // Finding itself remains OPEN
+    expect(screen.getAllByText('OPEN').length).toBeGreaterThan(0);
+  });
+
+  it('shows provider failure state cleanly', async () => {
+    vi.stubGlobal('fetch', createFindingsAiMockFetch({ role: 'MEMBER', failAnalyze: true }));
+
+    renderFindings();
+    fireEvent.click(await screen.findByRole('button', { name: /SQL Injection/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Analyze Finding/i }));
+
+    expect(await screen.findByText(/AI provider unavailable/i)).toBeInTheDocument();
+  });
+
+  it('hides AI mutation and approval controls for VIEWER while showing saved read-only results', async () => {
+    vi.stubGlobal(
+      'fetch',
+      createFindingsAiMockFetch({
+        role: 'VIEWER',
+        initialAnalysis: makeAnalysis(),
+        initialSuggestions: [makeSuggestion()],
+      })
+    );
+
+    renderFindings();
+    fireEvent.click(await screen.findByRole('button', { name: /SQL Injection/i }));
+
+    expect(
+      await screen.findByText(/User-controlled input reaches SQL query\./i)
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Analyze Finding/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Suggest Remediation/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Approve Suggestion/i })).not.toBeInTheDocument();
+  });
+});

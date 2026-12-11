@@ -19,6 +19,7 @@ import {
 import { createApp, type CreateAppOptions } from './app.js';
 import {
   getApiConfig,
+  toAiConfig,
   toAuthConfig,
   toGitHubConfig,
   toInternalApiConfig,
@@ -217,6 +218,7 @@ export async function startServer(dependencies: ServerDependencies = {}): Promis
     apiPrefix: config.API_PREFIX,
     authConfig,
     githubConfig,
+    aiConfig: toAiConfig(config),
     scanCreateRateLimiter: createRedisScanCreationRateLimiter(
       ownedRedisManager ?? fallbackDisconnectedRedisManager
     ),

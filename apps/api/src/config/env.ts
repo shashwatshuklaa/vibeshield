@@ -26,6 +26,18 @@ export interface GitHubRuntimeConfig {
   callbackUrl: string;
 }
 
+export interface AiRuntimeConfig {
+  provider: 'openai' | 'anthropic' | 'gemini';
+  apiKey: string;
+  model: string;
+  baseUrl?: string;
+  requestTimeoutMs: number;
+  maxContextChars: number;
+}
+
+export const DEFAULT_AI_REQUEST_TIMEOUT_MS = 20_000;
+export const DEFAULT_AI_MAX_CONTEXT_CHARS = 12_000;
+
 export interface InternalApiRuntimeConfig {
   enabled: true;
   host: string;
@@ -718,6 +730,34 @@ const baseApiEnvSchema = baseEnvSchema.extend({
       message: 'INTERNAL_ACQUISITION_TOTAL_TIMEOUT_MS must be between 5000 and 300000 milliseconds',
     })
     .optional(),
+
+  AI_PROVIDER: z.enum(['openai', 'anthropic', 'gemini', 'disabled']).optional(),
+  AI_API_KEY: z.string().trim().min(1).optional(),
+  AI_MODEL: z.string().trim().min(1).max(128).optional(),
+  AI_BASE_URL: z
+    .string()
+    .trim()
+    .url()
+    .refine((u) => u.startsWith('https://'), 'AI_BASE_URL must use HTTPS')
+    .optional(),
+  AI_REQUEST_TIMEOUT_MS: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'AI_REQUEST_TIMEOUT_MS must be an integer timeout in milliseconds')
+    .transform(Number)
+    .refine((ms) => ms >= 1_000 && ms <= 60_000, {
+      message: 'AI_REQUEST_TIMEOUT_MS must be between 1000 and 60000 milliseconds',
+    })
+    .optional(),
+  AI_MAX_CONTEXT_CHARS: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'AI_MAX_CONTEXT_CHARS must be an integer')
+    .transform(Number)
+    .refine((n) => n >= 1_000 && n <= 32_000, {
+      message: 'AI_MAX_CONTEXT_CHARS must be between 1000 and 32000 characters',
+    })
+    .optional(),
 });
 
 export const apiEnvSchema = baseApiEnvSchema.superRefine((env, ctx) => {
@@ -965,6 +1005,27 @@ export function toScanReconcilerConfig(env: ApiEnv): ScanReconcilerRuntimeConfig
     missingJobMinAgeMs:
       env.SCAN_RECONCILER_MISSING_JOB_MIN_AGE_MS ?? DEFAULT_SCAN_RECONCILER_MISSING_JOB_MIN_AGE_MS,
     jitterMaxMs: env.SCAN_RECONCILER_JITTER_MAX_MS ?? DEFAULT_SCAN_RECONCILER_JITTER_MAX_MS,
+  };
+}
+
+export function toAiConfig(env: Partial<ApiEnv>): AiRuntimeConfig | null {
+  if (!env.AI_PROVIDER || env.AI_PROVIDER === 'disabled' || !env.AI_API_KEY) {
+    return null;
+  }
+
+  const defaultModels: Record<'openai' | 'anthropic' | 'gemini', string> = {
+    openai: 'gpt-4o-mini',
+    anthropic: 'claude-3-5-sonnet-latest',
+    gemini: 'gemini-2.0-flash',
+  };
+
+  return {
+    provider: env.AI_PROVIDER,
+    apiKey: env.AI_API_KEY,
+    model: env.AI_MODEL ?? defaultModels[env.AI_PROVIDER],
+    baseUrl: env.AI_BASE_URL,
+    requestTimeoutMs: env.AI_REQUEST_TIMEOUT_MS ?? DEFAULT_AI_REQUEST_TIMEOUT_MS,
+    maxContextChars: env.AI_MAX_CONTEXT_CHARS ?? DEFAULT_AI_MAX_CONTEXT_CHARS,
   };
 }
 

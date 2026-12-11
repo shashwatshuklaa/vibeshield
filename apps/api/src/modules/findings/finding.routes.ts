@@ -1,12 +1,18 @@
 import { Router, type RequestHandler } from 'express';
 import { requireOrganizationPermission } from '../../middlewares/authorize-organization.js';
 import { OrganizationPermission } from '../organizations/organization.permissions.js';
+import {
+  createAiRemediationRouter,
+  type AiRemediationRouterDependencies,
+} from '../ai/ai-remediation.routes.js';
 import { createFindingController } from './finding.controller.js';
 import { createFindingService, type FindingService } from './finding.service.js';
 
 export interface FindingRouterDependencies {
   requireOrgMembership: RequestHandler;
   findingService?: FindingService;
+  aiRemediationService?: AiRemediationRouterDependencies['aiRemediationService'];
+  aiConfig?: AiRemediationRouterDependencies['aiConfig'];
 }
 
 /**
@@ -40,6 +46,15 @@ export function createFindingRouter(dependencies: FindingRouterDependencies): Ro
     requireOrgMembership,
     requireOrganizationPermission(OrganizationPermission.FINDING_TRIAGE),
     controller.updateStatus
+  );
+
+  router.use(
+    '/:findingId/ai',
+    createAiRemediationRouter({
+      requireOrgMembership,
+      aiRemediationService: dependencies.aiRemediationService,
+      aiConfig: dependencies.aiConfig,
+    })
   );
 
   return router;

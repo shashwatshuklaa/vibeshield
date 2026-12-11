@@ -235,6 +235,20 @@ function createMockFetch(role: 'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER' = 'MEMBER
       );
     }
 
+    if (url.includes('/ai/analysis/latest')) {
+      return new Response(JSON.stringify({ analysis: null }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (url.includes('/ai/suggestions')) {
+      return new Response(JSON.stringify({ suggestions: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
     if (url.includes('/organizations/org-1/projects/proj-1/scans')) {
       return new Response(
         JSON.stringify({

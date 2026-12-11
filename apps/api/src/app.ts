@@ -1,7 +1,7 @@
 import express, { type Express, type RequestHandler } from 'express';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
-import type { GitHubRuntimeConfig } from './config/env.js';
+import type { AiRuntimeConfig, GitHubRuntimeConfig } from './config/env.js';
 import type { AuthRouterDependencies } from './modules/auth/auth.routes.js';
 import type { AuthRuntimeConfig } from './modules/auth/auth.types.js';
 import type { GitHubService } from './modules/github/github.service.js';
@@ -14,6 +14,7 @@ import type { SecurityPostureService } from './modules/organizations/organizatio
 import type { ProjectService } from './modules/projects/project.service.js';
 import type { ScanService } from './modules/scans/scan.service.js';
 import type { FindingService } from './modules/findings/finding.service.js';
+import type { AiRemediationService } from './modules/ai/ai-remediation.service.js';
 import { createApiRouter } from './routes/index.js';
 import { notFoundHandler } from './middlewares/not-found.js';
 import { errorHandler } from './middlewares/error-handler.js';
@@ -39,6 +40,10 @@ export interface CreateAppOptions {
   findingService?: FindingService;
   /** Optional organization security posture service override — primarily for testing. */
   securityPostureService?: SecurityPostureService;
+  /** Optional AI remediation service override — primarily for testing. */
+  aiRemediationService?: AiRemediationService;
+  /** Optional AI runtime config. */
+  aiConfig?: AiRuntimeConfig | null;
 }
 
 /**
@@ -63,6 +68,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
     scanCreateRateLimiter,
     findingService,
     securityPostureService,
+    aiRemediationService,
+    aiConfig,
   } = options;
   const app = express();
 
@@ -115,6 +122,10 @@ export function createApp(options: CreateAppOptions = {}): Express {
         ...(securityPostureService && !organizations.securityPostureService
           ? { securityPostureService }
           : {}),
+        ...(aiRemediationService && !organizations.aiRemediationService
+          ? { aiRemediationService }
+          : {}),
+        ...(aiConfig !== undefined && organizations.aiConfig === undefined ? { aiConfig } : {}),
       }
     : resolvedAuthDeps ||
         projectService ||
@@ -124,7 +135,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
         scanService ||
         scanCreateRateLimiter ||
         findingService ||
-        securityPostureService
+        securityPostureService ||
+        aiRemediationService ||
+        aiConfig !== undefined
       ? {
           authService: resolvedAuthDeps?.authService,
           authConfig: resolvedAuthDeps?.config,
@@ -136,6 +149,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
           scanCreateRateLimiter,
           findingService,
           securityPostureService,
+          aiRemediationService,
+          aiConfig,
         }
       : undefined;
 

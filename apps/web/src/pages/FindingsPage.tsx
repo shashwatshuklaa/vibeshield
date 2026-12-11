@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { ShieldAlert } from 'lucide-react';
+import { FindingAiAssistant } from '@/components/findings/FindingAiAssistant';
 import {
   FINDING_CATEGORIES,
   FINDING_STATUSES,
@@ -316,6 +317,15 @@ export function FindingsPage() {
                     Read-only role ({activeOrg?.role}): triage controls require Member or higher.
                   </div>
                 )}
+
+                {activeOrg && activeProject ? (
+                  <FindingAiAssistant
+                    organizationId={activeOrg.id}
+                    projectId={activeProject.id}
+                    findingId={activeFinding.id}
+                    allowTriage={allowTriage}
+                  />
+                ) : null}
               </div>
             )}
           </CardContent>

@@ -166,3 +166,21 @@ export {
   type ScanFindingOccurrenceAttributes,
   type ScanFindingOccurrenceDocument,
 } from './scan-finding-occurrence.model.js';
+
+export {
+  AI_CONFIDENCE_LEVELS,
+  REMEDIATION_SUGGESTION_STATUSES,
+  RemediationSuggestionStatusValue,
+  AI_REMEDIATION_AUDIT_ACTIONS,
+  VulnerabilityAnalysisModel,
+  RemediationSuggestionModel,
+  AiRemediationAuditLogModel,
+  type AiConfidenceLevel,
+  type RemediationSuggestionStatus,
+  type AiRemediationAuditAction,
+  type VulnerabilityAnalysisAttributes,
+  type VulnerabilityAnalysisDocument,
+  type RemediationSuggestionAttributes,
+  type RemediationSuggestionDocument,
+  type AiRemediationAuditLogAttributes,
+} from './ai-remediation.model.js';
