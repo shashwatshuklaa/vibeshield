@@ -20,6 +20,7 @@ import {
   getProject,
   getProjectRepository,
   getScan,
+  listFindingAiAuditEvents,
   listFindingSuggestions,
   listGitHubInstallations,
   listGitHubRepositories,
@@ -28,6 +29,7 @@ import {
   listProjects,
   listScanOccurrences,
   listScans,
+  previewFindingSuggestionPatch,
   restoreProject,
   startGitHubInstallation,
   syncProjectRepository,
@@ -428,20 +430,53 @@ export function useDecideSuggestionMutation(
     mutationFn: ({
       suggestionId,
       decision,
+      patchVersion,
       note,
     }: {
       suggestionId: string;
       decision: 'APPROVED' | 'REJECTED';
+      patchVersion: number;
       note?: string;
     }) =>
       decideFindingSuggestion(organizationId!, projectId!, findingId!, suggestionId, {
         decision,
+        patchVersion,
         note,
       }),
     onSuccess: () => {
       void queryClient.invalidateQueries({
         queryKey: ['finding-ai-suggestions', organizationId, projectId, findingId],
       });
+      void queryClient.invalidateQueries({
+        queryKey: ['finding-ai-audit', organizationId, projectId, findingId],
+      });
     },
+  });
+}
+
+export function usePatchPreviewQuery(
+  organizationId: string | null,
+  projectId: string | null,
+  findingId: string | null,
+  suggestionId: string | null,
+  enabled = false
+) {
+  return useQuery({
+    queryKey: ['finding-ai-patch-preview', organizationId, projectId, findingId, suggestionId],
+    queryFn: () =>
+      previewFindingSuggestionPatch(organizationId!, projectId!, findingId!, suggestionId!),
+    enabled: Boolean(enabled && organizationId && projectId && findingId && suggestionId),
+  });
+}
+
+export function useFindingAiAuditQuery(
+  organizationId: string | null,
+  projectId: string | null,
+  findingId: string | null
+) {
+  return useQuery({
+    queryKey: ['finding-ai-audit', organizationId, projectId, findingId],
+    queryFn: () => listFindingAiAuditEvents(organizationId!, projectId!, findingId!),
+    enabled: Boolean(organizationId && projectId && findingId),
   });
 }

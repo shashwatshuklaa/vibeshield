@@ -12,12 +12,14 @@ import type {
   GitHubInstallationView,
   OrganizationSecurityPosture,
   OrganizationSummary,
+  PatchPreviewResult,
   PaginatedFindingsResponse,
   PaginatedGitHubRepositoriesResponse,
   PaginatedProjectsResponse,
   PaginatedScanOccurrencesResponse,
   PaginatedScansResponse,
   ProjectRepositoryConnectionView,
+  PublicAiAuditLogEntry,
   PublicProject,
   PublicRemediationSuggestion,
   PublicScanRecord,
@@ -430,7 +432,7 @@ export async function decideFindingSuggestion(
   projectId: string,
   findingId: string,
   suggestionId: string,
-  input: { decision: 'APPROVED' | 'REJECTED'; note?: string }
+  input: { decision: 'APPROVED' | 'REJECTED'; patchVersion: number; note?: string }
 ): Promise<PublicRemediationSuggestion> {
   const res = await apiRequest<{ suggestion: PublicRemediationSuggestion }>(
     `/organizations/${organizationId}/projects/${projectId}/findings/${findingId}/ai/suggestions/${suggestionId}/decision`,
@@ -440,4 +442,27 @@ export async function decideFindingSuggestion(
     }
   );
   return res.suggestion;
+}
+
+export async function previewFindingSuggestionPatch(
+  organizationId: string,
+  projectId: string,
+  findingId: string,
+  suggestionId: string
+): Promise<PatchPreviewResult> {
+  const res = await apiRequest<{ preview: PatchPreviewResult }>(
+    `/organizations/${organizationId}/projects/${projectId}/findings/${findingId}/ai/suggestions/${suggestionId}/preview`
+  );
+  return res.preview;
+}
+
+export async function listFindingAiAuditEvents(
+  organizationId: string,
+  projectId: string,
+  findingId: string
+): Promise<PublicAiAuditLogEntry[]> {
+  const res = await apiRequest<{ events: PublicAiAuditLogEntry[] }>(
+    `/organizations/${organizationId}/projects/${projectId}/findings/${findingId}/ai/audit`
+  );
+  return res.events;
 }

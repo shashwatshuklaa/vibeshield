@@ -3,6 +3,7 @@ import type {
   AiRemediationAuditAction,
   PublicVulnerabilityFindingRecord,
   RemediationSuggestionStatus,
+  StructuredRemediationPatch,
 } from '@vibeshield/database';
 import { HttpError } from '../../utils/http-error.js';
 
@@ -49,6 +50,9 @@ export interface PublicRemediationSuggestion {
   provider: string;
   model: string;
   status: RemediationSuggestionStatus;
+  patchVersion: number;
+  approvedPatchVersion: number | null;
+  structuredPatch: StructuredRemediationPatch | null;
   title: string;
   explanation: string;
   proposedChanges: string | null;
@@ -88,6 +92,36 @@ export interface CreateAnalysisRecordInput {
   redactionApplied: boolean;
 }
 
+export interface PatchApplicationCapability {
+  supported: boolean;
+  mode: 'GITHUB_BRANCH' | 'ISOLATED_WORKSPACE' | 'UNAVAILABLE';
+  reason: string;
+}
+
+export interface PatchPreviewResult {
+  suggestion: PublicRemediationSuggestion;
+  applicationCapability: PatchApplicationCapability;
+  validation: {
+    patchStructureValid: boolean;
+    baseHashPresent: boolean;
+    errors: string[];
+    warnings: string[];
+    performedChecks: string[];
+    notPerformedChecks: string[];
+  };
+}
+
+export interface PublicAiAuditLogEntry {
+  id: string;
+  organizationId: string;
+  projectId: string;
+  findingId: string;
+  actorUserId: string;
+  action: AiRemediationAuditAction;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
 export interface CreateSuggestionRecordInput {
   organizationId: string;
   projectId: string;
@@ -96,6 +130,8 @@ export interface CreateSuggestionRecordInput {
   requestedByUserId: string;
   provider: string;
   model: string;
+  patchVersion: number;
+  structuredPatch: StructuredRemediationPatch | null;
   title: string;
   explanation: string;
   proposedChanges: string | null;
@@ -136,10 +172,13 @@ export interface AiRemediationStore {
     projectId: string;
     findingId: string;
     suggestionId: string;
+    patchVersion: number;
     decision: 'APPROVED' | 'REJECTED';
     reviewedByUserId: string;
     reviewNote: string | null;
-  }): Promise<PublicRemediationSuggestion | 'NOT_FOUND' | 'ALREADY_DECIDED'>;
+  }): Promise<
+    PublicRemediationSuggestion | 'NOT_FOUND' | 'ALREADY_DECIDED' | 'PATCH_VERSION_MISMATCH'
+  >;
   recordAuditEvent(input: {
     organizationId: string;
     projectId: string;
@@ -148,4 +187,9 @@ export interface AiRemediationStore {
     action: AiRemediationAuditAction;
     metadata?: Record<string, unknown>;
   }): Promise<void>;
+  listAuditEvents(
+    organizationId: string,
+    projectId: string,
+    findingId: string
+  ): Promise<PublicAiAuditLogEntry[]>;
 }

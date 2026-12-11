@@ -21,10 +21,31 @@ export const RemediationSuggestionStatusValue = {
 export const AI_REMEDIATION_AUDIT_ACTIONS = [
   'ANALYSIS_GENERATED',
   'SUGGESTION_GENERATED',
+  'PATCH_PREVIEWED',
   'SUGGESTION_APPROVED',
   'SUGGESTION_REJECTED',
+  'PATCH_APPLICATION_ATTEMPTED',
+  'PATCH_APPLICATION_FAILED',
+  'STALE_CONTENT_REJECTED',
 ] as const;
 export type AiRemediationAuditAction = (typeof AI_REMEDIATION_AUDIT_ACTIONS)[number];
+
+export interface StructuredPatchFileChange {
+  filePath: string;
+  operation: 'MODIFY';
+  expectedBaseSha256: string | null;
+  originalSnippet: string;
+  proposedSnippet: string;
+  unifiedDiff: string;
+  explanation: string;
+}
+
+export interface StructuredRemediationPatch {
+  version: number;
+  generatedAt: string;
+  baseRef: string | null;
+  files: StructuredPatchFileChange[];
+}
 
 function redactBoundedString(value: unknown, maxLen: number): string {
   if (typeof value !== 'string') return '';
@@ -168,6 +189,9 @@ export interface RemediationSuggestionAttributes {
   provider: string;
   model: string;
   status: RemediationSuggestionStatus;
+  patchVersion: number;
+  approvedPatchVersion: number | null;
+  structuredPatch: StructuredRemediationPatch | null;
   title: string;
   explanation: string;
   proposedChanges: string | null;
@@ -200,6 +224,20 @@ const remediationSuggestionSchema = new Schema<RemediationSuggestionAttributes>(
       required: true,
       enum: REMEDIATION_SUGGESTION_STATUSES,
       default: RemediationSuggestionStatusValue.PENDING_REVIEW,
+    },
+    patchVersion: {
+      type: Number,
+      required: true,
+      default: 1,
+      min: 1,
+    },
+    approvedPatchVersion: {
+      type: Number,
+      default: null,
+    },
+    structuredPatch: {
+      type: Schema.Types.Mixed,
+      default: null,
     },
     title: {
       type: String,

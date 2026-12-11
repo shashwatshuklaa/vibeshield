@@ -5,6 +5,7 @@ import { OrganizationPermission } from '../organizations/organization.permission
 import { OrganizationError } from '../organizations/organization.types.js';
 import type { AiRuntimeConfig } from '../../config/env.js';
 import {
+  applyRemediationPatchBodySchema,
   decideRemediationSuggestionBodySchema,
   requestAiAnalysisBodySchema,
   requestRemediationSuggestionBodySchema,
@@ -180,10 +181,87 @@ export function createAiRemediationRouter(dependencies: AiRemediationRouterDepen
           projectId: getParam(req, 'projectId'),
           findingId: getParam(req, 'findingId'),
           suggestionId: getParam(req, 'suggestionId'),
+          patchVersion: body.patchVersion,
           decision: body.decision,
           note: body.note,
         });
         res.status(200).json({ suggestion });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get(
+    '/suggestions/:suggestionId/preview',
+    requireOrgMembership,
+    requireOrganizationPermission(OrganizationPermission.FINDING_READ),
+    async (req, res, next) => {
+      try {
+        if (!req.auth || !req.organizationAuth) {
+          next(new OrganizationError(404, 'ORGANIZATION_NOT_FOUND', 'Organization not found'));
+          return;
+        }
+        const preview = await service.previewSuggestionPatch({
+          actorUserId: req.auth.user.id,
+          organizationId: req.organizationAuth.organization.id,
+          projectId: getParam(req, 'projectId'),
+          findingId: getParam(req, 'findingId'),
+          suggestionId: getParam(req, 'suggestionId'),
+        });
+        res.status(200).json({ preview });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    '/suggestions/:suggestionId/apply',
+    requireOrgMembership,
+    requireOrganizationPermission(OrganizationPermission.FINDING_TRIAGE),
+    async (req, res, next) => {
+      try {
+        if (!req.auth) {
+          next(new AuthError(401, 'UNAUTHORIZED', 'Authentication required'));
+          return;
+        }
+        if (!req.organizationAuth) {
+          next(new OrganizationError(404, 'ORGANIZATION_NOT_FOUND', 'Organization not found'));
+          return;
+        }
+        const body = applyRemediationPatchBodySchema.parse(req.body);
+        await service.applySuggestionPatch({
+          actorUserId: req.auth.user.id,
+          organizationId: req.organizationAuth.organization.id,
+          projectId: getParam(req, 'projectId'),
+          findingId: getParam(req, 'findingId'),
+          suggestionId: getParam(req, 'suggestionId'),
+          patchVersion: body.patchVersion,
+          expectedBaseSha256: body.expectedBaseSha256,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get(
+    '/audit',
+    requireOrgMembership,
+    requireOrganizationPermission(OrganizationPermission.FINDING_READ),
+    async (req, res, next) => {
+      try {
+        if (!req.organizationAuth) {
+          next(new OrganizationError(404, 'ORGANIZATION_NOT_FOUND', 'Organization not found'));
+          return;
+        }
+        const events = await service.listAuditEvents({
+          organizationId: req.organizationAuth.organization.id,
+          projectId: getParam(req, 'projectId'),
+          findingId: getParam(req, 'findingId'),
+        });
+        res.status(200).json({ events });
       } catch (err) {
         next(err);
       }

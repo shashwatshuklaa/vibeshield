@@ -368,6 +368,51 @@ export interface PublicVulnerabilityAnalysis {
   updatedAt: string;
 }
 
+export interface StructuredPatchFileChange {
+  filePath: string;
+  operation: 'MODIFY';
+  expectedBaseSha256: string | null;
+  originalSnippet: string;
+  proposedSnippet: string;
+  unifiedDiff: string;
+  explanation: string;
+}
+
+export interface StructuredRemediationPatch {
+  version: number;
+  generatedAt: string;
+  baseRef: string | null;
+  files: StructuredPatchFileChange[];
+}
+
+export interface PatchPreviewResult {
+  suggestion: PublicRemediationSuggestion;
+  applicationCapability: {
+    supported: boolean;
+    mode: 'GITHUB_BRANCH' | 'ISOLATED_WORKSPACE' | 'UNAVAILABLE';
+    reason: string;
+  };
+  validation: {
+    patchStructureValid: boolean;
+    baseHashPresent: boolean;
+    errors: string[];
+    warnings: string[];
+    performedChecks: string[];
+    notPerformedChecks: string[];
+  };
+}
+
+export interface PublicAiAuditLogEntry {
+  id: string;
+  organizationId: string;
+  projectId: string;
+  findingId: string;
+  actorUserId: string;
+  action: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
 export interface PublicRemediationSuggestion {
   id: string;
   organizationId: string;
@@ -378,6 +423,9 @@ export interface PublicRemediationSuggestion {
   provider: string;
   model: string;
   status: RemediationSuggestionStatus;
+  patchVersion: number;
+  approvedPatchVersion: number | null;
+  structuredPatch: StructuredRemediationPatch | null;
   title: string;
   explanation: string;
   proposedChanges: string | null;

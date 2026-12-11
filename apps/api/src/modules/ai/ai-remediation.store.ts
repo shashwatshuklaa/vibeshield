@@ -13,6 +13,7 @@ import type {
   AiRemediationStore,
   CreateAnalysisRecordInput,
   CreateSuggestionRecordInput,
+  PublicAiAuditLogEntry,
   PublicRemediationSuggestion,
   PublicVulnerabilityAnalysis,
 } from './ai-remediation.types.js';
@@ -60,6 +61,9 @@ function toPublicSuggestion(
     provider: doc.provider,
     model: doc.model,
     status: doc.status,
+    patchVersion: doc.patchVersion ?? 1,
+    approvedPatchVersion: doc.approvedPatchVersion ?? null,
+    structuredPatch: doc.structuredPatch ?? null,
     title: doc.title,
     explanation: doc.explanation,
     proposedChanges: doc.proposedChanges ?? null,
@@ -141,6 +145,9 @@ export const mongooseAiRemediationStore: AiRemediationStore = {
       provider: input.provider,
       model: input.model,
       status: RemediationSuggestionStatusValue.PENDING_REVIEW,
+      patchVersion: input.patchVersion,
+      approvedPatchVersion: null,
+      structuredPatch: input.structuredPatch,
       title: input.title,
       explanation: input.explanation,
       proposedChanges: input.proposedChanges,
@@ -187,18 +194,22 @@ export const mongooseAiRemediationStore: AiRemediationStore = {
 
   async decideSuggestion(
     input
-  ): Promise<PublicRemediationSuggestion | 'NOT_FOUND' | 'ALREADY_DECIDED'> {
+  ): Promise<
+    PublicRemediationSuggestion | 'NOT_FOUND' | 'ALREADY_DECIDED' | 'PATCH_VERSION_MISMATCH'
+  > {
     const updated = await RemediationSuggestionModel.findOneAndUpdate(
       {
         _id: input.suggestionId,
         organizationId: input.organizationId,
         projectId: input.projectId,
         findingId: input.findingId,
+        patchVersion: input.patchVersion,
         status: RemediationSuggestionStatusValue.PENDING_REVIEW,
       },
       {
         $set: {
           status: input.decision,
+          approvedPatchVersion: input.decision === 'APPROVED' ? input.patchVersion : null,
           reviewedByUserId: input.reviewedByUserId,
           reviewedAt: new Date(),
           reviewNote: input.reviewNote,
@@ -217,10 +228,14 @@ export const mongooseAiRemediationStore: AiRemediationStore = {
       projectId: input.projectId,
       findingId: input.findingId,
     })
-      .select('_id')
+      .select('_id status patchVersion')
       .lean();
 
-    return existing ? 'ALREADY_DECIDED' : 'NOT_FOUND';
+    if (!existing) return 'NOT_FOUND';
+    if (existing.status !== RemediationSuggestionStatusValue.PENDING_REVIEW) {
+      return 'ALREADY_DECIDED';
+    }
+    return 'PATCH_VERSION_MISMATCH';
   },
 
   async recordAuditEvent(input): Promise<void> {
@@ -233,5 +248,30 @@ export const mongooseAiRemediationStore: AiRemediationStore = {
       metadata: input.metadata ?? {},
       createdAt: new Date(),
     });
+  },
+
+  async listAuditEvents(
+    organizationId: string,
+    projectId: string,
+    findingId: string
+  ): Promise<PublicAiAuditLogEntry[]> {
+    const docs = await AiRemediationAuditLogModel.find({
+      organizationId,
+      projectId,
+      findingId,
+    })
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(50)
+      .lean();
+    return docs.map((d) => ({
+      id: String(d._id),
+      organizationId: String(d.organizationId),
+      projectId: String(d.projectId),
+      findingId: String(d.findingId),
+      actorUserId: String(d.actorUserId),
+      action: d.action,
+      metadata: (d.metadata as Record<string, unknown>) ?? {},
+      createdAt: d.createdAt.toISOString(),
+    }));
   },
 };

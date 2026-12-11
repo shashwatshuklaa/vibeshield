@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { AlertTriangle, CheckCircle2, Sparkles, Wrench, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Eye, History, Sparkles, Wrench, XCircle } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -7,9 +7,11 @@ import { ErrorState, LoadingState } from '@/components/ui/state-panels';
 import {
   useAnalyzeFindingMutation,
   useDecideSuggestionMutation,
+  useFindingAiAuditQuery,
   useFindingAnalysisQuery,
   useFindingSuggestionsQuery,
   useGenerateSuggestionMutation,
+  usePatchPreviewQuery,
 } from '@/hooks/use-security-queries';
 import { formatDateTime } from '@/lib/utils';
 import type { AiConfidenceLevel, RemediationSuggestionStatus } from '@/types/api';
@@ -53,6 +55,7 @@ export function FindingAiAssistant({
   const decideMutation = useDecideSuggestionMutation(organizationId, projectId, findingId);
 
   const [selectedSuggestionId, setSelectedSuggestionId] = React.useState<string | null>(null);
+  const [previewEnabled, setPreviewEnabled] = React.useState(false);
   const [reviewNote, setReviewNote] = React.useState('');
   const [actionError, setActionError] = React.useState<string | null>(null);
 
@@ -61,11 +64,25 @@ export function FindingAiAssistant({
   const activeSuggestion =
     suggestions.find((s) => s.id === selectedSuggestionId) ?? suggestions[0] ?? null;
 
+  const previewQuery = usePatchPreviewQuery(
+    organizationId,
+    projectId,
+    findingId,
+    activeSuggestion?.id ?? null,
+    previewEnabled
+  );
+  const auditQuery = useFindingAiAuditQuery(organizationId, projectId, findingId);
+
   React.useEffect(() => {
     setSelectedSuggestionId(null);
+    setPreviewEnabled(false);
     setReviewNote('');
     setActionError(null);
   }, [findingId]);
+
+  React.useEffect(() => {
+    setPreviewEnabled(false);
+  }, [activeSuggestion?.id]);
 
   const handleAnalyze = async () => {
     setActionError(null);
@@ -90,11 +107,16 @@ export function FindingAiAssistant({
     }
   };
 
-  const handleDecision = async (suggestionId: string, decision: 'APPROVED' | 'REJECTED') => {
+  const handleDecision = async (
+    suggestionId: string,
+    patchVersion: number,
+    decision: 'APPROVED' | 'REJECTED'
+  ) => {
     setActionError(null);
     try {
       await decideMutation.mutateAsync({
         suggestionId,
+        patchVersion,
         decision,
         ...(reviewNote.trim() ? { note: reviewNote.trim() } : {}),
       });
@@ -286,8 +308,23 @@ export function FindingAiAssistant({
             {activeSuggestion ? (
               <div className="flex flex-col gap-3 rounded-md border border-zinc-800 bg-zinc-950/60 p-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="font-semibold text-zinc-100">{activeSuggestion.title}</div>
+                  <div className="font-semibold text-zinc-100">
+                    {activeSuggestion.title}{' '}
+                    <span className="font-mono text-[11px] text-zinc-400">
+                      (v{activeSuggestion.patchVersion})
+                    </span>
+                  </div>
                   <div className="flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setPreviewEnabled((prev) => !prev)}
+                    >
+                      <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                      {previewEnabled
+                        ? 'Hide Patch Preview'
+                        : `Preview Patch v${activeSuggestion.patchVersion}`}
+                    </Button>
                     <Badge variant={confidenceVariant(activeSuggestion.confidence)}>
                       {activeSuggestion.confidence}
                     </Badge>
@@ -296,6 +333,97 @@ export function FindingAiAssistant({
                     </Badge>
                   </div>
                 </div>
+
+                {previewEnabled ? (
+                  <div className="flex flex-col gap-2 rounded border border-zinc-700/80 bg-zinc-900/50 p-2.5 text-[11px]">
+                    {previewQuery.isLoading ? (
+                      <LoadingState label="Validating patch preview..." />
+                    ) : previewQuery.isError ? (
+                      <ErrorState
+                        message={previewQuery.error.message}
+                        onRetry={() => void previewQuery.refetch()}
+                      />
+                    ) : previewQuery.data ? (
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-amber-200">
+                            AI-Generated Patch Preview (Unverified · Patch v
+                            {previewQuery.data.suggestion.patchVersion})
+                          </span>
+                          <Badge
+                            variant={
+                              previewQuery.data.validation.patchStructureValid
+                                ? 'success'
+                                : 'warning'
+                            }
+                          >
+                            {previewQuery.data.validation.patchStructureValid
+                              ? 'STRUCTURE VALID'
+                              : 'EXPLANATION ONLY'}
+                          </Badge>
+                        </div>
+
+                        {previewQuery.data.suggestion.structuredPatch?.files.map((file) => (
+                          <div
+                            key={file.filePath}
+                            className="rounded border border-zinc-800 bg-zinc-950/80 p-2"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[11px] text-zinc-200">
+                              <span>
+                                {file.operation}: {file.filePath}
+                              </span>
+                              <span className="text-[10px] text-zinc-500">
+                                baseSha256:{' '}
+                                {file.expectedBaseSha256
+                                  ? file.expectedBaseSha256.slice(0, 12)
+                                  : 'unavailable'}
+                              </span>
+                            </div>
+                            <p className="mt-1 text-zinc-400">{file.explanation}</p>
+                            <pre className="mt-1.5 overflow-x-auto rounded border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-200">
+                              {file.unifiedDiff}
+                            </pre>
+                          </div>
+                        ))}
+
+                        {previewQuery.data.validation.warnings.length > 0 ? (
+                          <div className="text-amber-300">
+                            Warnings: {previewQuery.data.validation.warnings.join('; ')}
+                          </div>
+                        ) : null}
+
+                        <div className="rounded border border-zinc-800 bg-zinc-950/60 p-2 text-zinc-400">
+                          <div className="font-medium text-zinc-300">
+                            Patch Application Status:{' '}
+                            {previewQuery.data.applicationCapability.supported
+                              ? 'Available'
+                              : 'Unavailable (Read-Only Integration)'}
+                          </div>
+                          <p className="mt-0.5">{previewQuery.data.applicationCapability.reason}</p>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <div>
+                            <div className="font-medium text-emerald-300">Checks Performed</div>
+                            <ul className="mt-0.5 list-disc pl-4 text-zinc-400">
+                              {previewQuery.data.validation.performedChecks.map((c, idx) => (
+                                <li key={idx}>{c}</li>
+                              ))}
+                            </ul>
+                          </div>
+                          <div>
+                            <div className="font-medium text-zinc-300">Not Performed</div>
+                            <ul className="mt-0.5 list-disc pl-4 text-zinc-400">
+                              {previewQuery.data.validation.notPerformedChecks.map((c, idx) => (
+                                <li key={idx}>{c}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        </div>
+                      </>
+                    ) : null}
+                  </div>
+                ) : null}
 
                 <p className="text-zinc-400">{activeSuggestion.explanation}</p>
 
@@ -361,19 +489,31 @@ export function FindingAiAssistant({
                       <Button
                         size="sm"
                         disabled={decideMutation.isPending}
-                        onClick={() => void handleDecision(activeSuggestion.id, 'APPROVED')}
+                        onClick={() =>
+                          void handleDecision(
+                            activeSuggestion.id,
+                            activeSuggestion.patchVersion,
+                            'APPROVED'
+                          )
+                        }
                       >
                         <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        Approve Suggestion
+                        Approve Patch v{activeSuggestion.patchVersion}
                       </Button>
                       <Button
                         size="sm"
                         variant="destructive"
                         disabled={decideMutation.isPending}
-                        onClick={() => void handleDecision(activeSuggestion.id, 'REJECTED')}
+                        onClick={() =>
+                          void handleDecision(
+                            activeSuggestion.id,
+                            activeSuggestion.patchVersion,
+                            'REJECTED'
+                          )
+                        }
                       >
                         <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                        Reject Suggestion
+                        Reject Patch v{activeSuggestion.patchVersion}
                       </Button>
                     </div>
                   </div>
@@ -383,6 +523,24 @@ export function FindingAiAssistant({
           </>
         )}
       </div>
+
+      {/* Audit History */}
+      {auditQuery.data && auditQuery.data.length > 0 ? (
+        <div className="flex flex-col gap-1.5 border-t border-zinc-800/80 pt-3">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+            <History className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
+            AI Remediation Audit Trail
+          </div>
+          <ul className="flex flex-col gap-1 text-[11px] text-zinc-400">
+            {auditQuery.data.slice(0, 6).map((evt) => (
+              <li key={evt.id} className="flex items-center justify-between gap-2">
+                <span className="font-mono text-zinc-300">{evt.action}</span>
+                <span className="text-zinc-500">{formatDateTime(evt.createdAt)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
     </div>
   );
 }

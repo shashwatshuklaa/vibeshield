@@ -178,6 +178,8 @@ export {
   type AiConfidenceLevel,
   type RemediationSuggestionStatus,
   type AiRemediationAuditAction,
+  type StructuredPatchFileChange,
+  type StructuredRemediationPatch,
   type VulnerabilityAnalysisAttributes,
   type VulnerabilityAnalysisDocument,
   type RemediationSuggestionAttributes,

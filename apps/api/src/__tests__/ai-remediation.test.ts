@@ -1,10 +1,11 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import type {
   AiRemediationAuditAction,
   OrganizationRole,
   PublicVulnerabilityFindingRecord,
+  StructuredRemediationPatch,
 } from '@vibeshield/database';
 import {
   FindingCategoryValue,
@@ -39,9 +40,15 @@ import type {
   AiRemediationStore,
   CreateAnalysisRecordInput,
   CreateSuggestionRecordInput,
+  PublicAiAuditLogEntry,
   PublicRemediationSuggestion,
   PublicVulnerabilityAnalysis,
 } from '../modules/ai/ai-remediation.types.js';
+import {
+  validateSafeRelativeRepoPath,
+  validateStructuredPatch,
+  verifyExpectedBaseContentHash,
+} from '../modules/ai/patch-validator.js';
 
 interface InMemorySessionRecord {
   id: string;
@@ -60,14 +67,7 @@ class InMemoryAiTestDb implements AuthStore, OrganizationStore, AiRemediationSto
   public readonly findings = new Map<string, PublicVulnerabilityFindingRecord>();
   public readonly analyses = new Map<string, PublicVulnerabilityAnalysis>();
   public readonly suggestions = new Map<string, PublicRemediationSuggestion>();
-  public readonly auditLogs: Array<{
-    organizationId: string;
-    projectId: string;
-    findingId: string;
-    actorUserId: string;
-    action: AiRemediationAuditAction;
-    metadata?: Record<string, unknown>;
-  }> = [];
+  public readonly auditLogs: PublicAiAuditLogEntry[] = [];
 
   async createUser(input: {
     email: string;
@@ -311,6 +311,7 @@ class InMemoryAiTestDb implements AuthStore, OrganizationStore, AiRemediationSto
       id,
       ...input,
       status: 'PENDING_REVIEW',
+      approvedPatchVersion: null,
       reviewedByUserId: null,
       reviewedAt: null,
       reviewNote: null,
@@ -359,10 +360,13 @@ class InMemoryAiTestDb implements AuthStore, OrganizationStore, AiRemediationSto
     projectId: string;
     findingId: string;
     suggestionId: string;
+    patchVersion: number;
     decision: 'APPROVED' | 'REJECTED';
     reviewedByUserId: string;
     reviewNote: string | null;
-  }): Promise<PublicRemediationSuggestion | 'NOT_FOUND' | 'ALREADY_DECIDED'> {
+  }): Promise<
+    PublicRemediationSuggestion | 'NOT_FOUND' | 'ALREADY_DECIDED' | 'PATCH_VERSION_MISMATCH'
+  > {
     const s = await this.findSuggestionById(
       input.organizationId,
       input.projectId,
@@ -371,9 +375,11 @@ class InMemoryAiTestDb implements AuthStore, OrganizationStore, AiRemediationSto
     );
     if (!s) return 'NOT_FOUND';
     if (s.status !== 'PENDING_REVIEW') return 'ALREADY_DECIDED';
+    if (s.patchVersion !== input.patchVersion) return 'PATCH_VERSION_MISMATCH';
     const updated: PublicRemediationSuggestion = {
       ...s,
       status: input.decision,
+      approvedPatchVersion: input.decision === 'APPROVED' ? input.patchVersion : null,
       reviewedByUserId: input.reviewedByUserId,
       reviewedAt: new Date().toISOString(),
       reviewNote: input.reviewNote,
@@ -391,7 +397,31 @@ class InMemoryAiTestDb implements AuthStore, OrganizationStore, AiRemediationSto
     action: AiRemediationAuditAction;
     metadata?: Record<string, unknown>;
   }): Promise<void> {
-    this.auditLogs.push(input);
+    this.auditLogs.push({
+      id: randomBytes(12).toString('hex'),
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+      findingId: input.findingId,
+      actorUserId: input.actorUserId,
+      action: input.action,
+      metadata: input.metadata ?? {},
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  async listAuditEvents(
+    organizationId: string,
+    projectId: string,
+    findingId: string
+  ): Promise<PublicAiAuditLogEntry[]> {
+    return this.auditLogs
+      .filter(
+        (l) =>
+          l.organizationId === organizationId &&
+          l.projectId === projectId &&
+          l.findingId === findingId
+      )
+      .reverse();
   }
 }
 
@@ -714,15 +744,16 @@ describe('AI-Assisted Vulnerability Analysis & Remediation API (Task 109)', () =
     expect(getRes.status).toBe(200);
     expect(getRes.body.suggestion.id).toBe(sugId);
 
-    // Human approval
+    // Human approval with exact patchVersion
     const decideRes = await request(app)
       .post(
         `/api/v1/organizations/${orgA.id}/projects/${projectId}/findings/${findingId}/ai/suggestions/${sugId}/decision`
       )
       .set('Authorization', `Bearer ${aliceToken}`)
-      .send({ decision: 'APPROVED', note: 'Reviewed and ready for manual PR' });
+      .send({ decision: 'APPROVED', patchVersion: 1, note: 'Reviewed and ready for manual PR' });
     expect(decideRes.status).toBe(200);
     expect(decideRes.body.suggestion.status).toBe('APPROVED');
+    expect(decideRes.body.suggestion.approvedPatchVersion).toBe(1);
 
     // Re-deciding fails with 409
     const redecideRes = await request(app)
@@ -730,7 +761,7 @@ describe('AI-Assisted Vulnerability Analysis & Remediation API (Task 109)', () =
         `/api/v1/organizations/${orgA.id}/projects/${projectId}/findings/${findingId}/ai/suggestions/${sugId}/decision`
       )
       .set('Authorization', `Bearer ${aliceToken}`)
-      .send({ decision: 'REJECTED' });
+      .send({ decision: 'REJECTED', patchVersion: 1 });
     expect(redecideRes.status).toBe(409);
 
     // Finding is STILL OPEN — never auto-resolved
@@ -785,5 +816,199 @@ describe('AI-Assisted Vulnerability Analysis & Remediation API (Task 109)', () =
       .set('Authorization', `Bearer ${malformed.aliceToken}`)
       .send({});
     expect(res502.status).toBe(502);
+  });
+
+  it('validates paths, binary/symlink patches, and base content hashes strictly (Task 110)', () => {
+    expect(validateSafeRelativeRepoPath('src/db.ts').valid).toBe(true);
+    expect(validateSafeRelativeRepoPath('/etc/passwd').valid).toBe(false);
+    expect(validateSafeRelativeRepoPath('../secret.ts').valid).toBe(false);
+    expect(validateSafeRelativeRepoPath('src\\db.ts').valid).toBe(false);
+    expect(validateSafeRelativeRepoPath('C:\\repo\\db.ts').valid).toBe(false);
+    expect(validateSafeRelativeRepoPath('src/db.ts\0.txt').valid).toBe(false);
+    expect(validateSafeRelativeRepoPath('.git/hooks/pre-commit').valid).toBe(false);
+
+    const binaryPatch: StructuredRemediationPatch = {
+      version: 1,
+      generatedAt: new Date().toISOString(),
+      baseRef: 'main',
+      files: [
+        {
+          filePath: 'src/db.ts',
+          operation: 'MODIFY',
+          expectedBaseSha256: null,
+          originalSnippet: 'a',
+          proposedSnippet: 'b',
+          unifiedDiff: 'GIT binary patch\nliteral 0',
+          explanation: 'binary',
+        },
+      ],
+    };
+    expect(validateStructuredPatch(binaryPatch).valid).toBe(false);
+
+    const symlinkPatch: StructuredRemediationPatch = {
+      ...binaryPatch,
+      files: [
+        {
+          ...binaryPatch.files[0]!,
+          unifiedDiff: 'new mode 120000\n+../escape',
+        },
+      ],
+    };
+    expect(validateStructuredPatch(symlinkPatch).valid).toBe(false);
+
+    const baseContent = 'const x = 1;';
+    const expectedHash = createHash('sha256').update(baseContent, 'utf8').digest('hex');
+    expect(verifyExpectedBaseContentHash(baseContent, expectedHash).matches).toBe(true);
+    expect(verifyExpectedBaseContentHash('const x = 2;', expectedHash).matches).toBe(false);
+  });
+
+  it('supports patch preview, exact-version approval, stale-hash rejection, and honest application-unavailable behavior (Task 110)', async () => {
+    const baseSha = createHash('sha256').update('original', 'utf8').digest('hex');
+    const { app, db, orgA, projectId, findingId, finding, aliceToken } = await setup({
+      role: 'MEMBER',
+      provider: {
+        providerName: 'openai',
+        modelName: 'gpt-4o-mini',
+        generateStructuredJson: vi.fn(async () => ({
+          provider: 'openai',
+          model: 'gpt-4o-mini',
+          rawText: validSuggestionJson({
+            structuredPatch: {
+              version: 1,
+              generatedAt: new Date().toISOString(),
+              baseRef: 'main',
+              files: [
+                {
+                  filePath: 'src/db.ts',
+                  operation: 'MODIFY',
+                  expectedBaseSha256: baseSha,
+                  originalSnippet: 'db.query("SELECT * FROM users WHERE id = " + id)',
+                  proposedSnippet: 'db.query("SELECT * FROM users WHERE id = $1", [id])',
+                  unifiedDiff:
+                    '--- a/src/db.ts\n+++ b/src/db.ts\n@@ -12,1 +12,1 @@\n-db.query(raw)\n+db.query($1, [id])',
+                  explanation: 'Parameterize SQL query',
+                },
+              ],
+            },
+          }),
+        })),
+      },
+    });
+
+    const createRes = await request(app)
+      .post(
+        `/api/v1/organizations/${orgA.id}/projects/${projectId}/findings/${findingId}/ai/suggestions`
+      )
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({});
+    expect(createRes.status).toBe(201);
+    const sugId = createRes.body.suggestion.id as string;
+
+    // Preview does not mutate status and reports applicationCapability.supported = false
+    const previewRes = await request(app)
+      .get(
+        `/api/v1/organizations/${orgA.id}/projects/${projectId}/findings/${findingId}/ai/suggestions/${sugId}/preview`
+      )
+      .set('Authorization', `Bearer ${aliceToken}`);
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.body.preview.validation.patchStructureValid).toBe(true);
+    expect(previewRes.body.preview.applicationCapability.supported).toBe(false);
+
+    // Apply before approval -> 409 SUGGESTION_NOT_APPROVED
+    const applyBeforeApprove = await request(app)
+      .post(
+        `/api/v1/organizations/${orgA.id}/projects/${projectId}/findings/${findingId}/ai/suggestions/${sugId}/apply`
+      )
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({ patchVersion: 1 });
+    expect(applyBeforeApprove.status).toBe(409);
+
+    // Wrong patchVersion approval -> 409 PATCH_VERSION_MISMATCH
+    const wrongVerApprove = await request(app)
+      .post(
+        `/api/v1/organizations/${orgA.id}/projects/${projectId}/findings/${findingId}/ai/suggestions/${sugId}/decision`
+      )
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({ decision: 'APPROVED', patchVersion: 99 });
+    expect(wrongVerApprove.status).toBe(409);
+
+    // Exact-version approval -> 200
+    const approveRes = await request(app)
+      .post(
+        `/api/v1/organizations/${orgA.id}/projects/${projectId}/findings/${findingId}/ai/suggestions/${sugId}/decision`
+      )
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({ decision: 'APPROVED', patchVersion: 1 });
+    expect(approveRes.status).toBe(200);
+
+    // Stale base hash -> 409 STALE_BASE_CONTENT
+    const staleRes = await request(app)
+      .post(
+        `/api/v1/organizations/${orgA.id}/projects/${projectId}/findings/${findingId}/ai/suggestions/${sugId}/apply`
+      )
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({ patchVersion: 1, expectedBaseSha256: '0'.repeat(64) });
+    expect(staleRes.status).toBe(409);
+
+    // Valid hash -> 501 PATCH_APPLICATION_UNSUPPORTED (honest, never fakes success)
+    const applyRes = await request(app)
+      .post(
+        `/api/v1/organizations/${orgA.id}/projects/${projectId}/findings/${findingId}/ai/suggestions/${sugId}/apply`
+      )
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({ patchVersion: 1, expectedBaseSha256: baseSha });
+    expect(applyRes.status).toBe(501);
+
+    // Audit endpoint returns full trail & finding remains OPEN
+    const auditRes = await request(app)
+      .get(`/api/v1/organizations/${orgA.id}/projects/${projectId}/findings/${findingId}/ai/audit`)
+      .set('Authorization', `Bearer ${aliceToken}`);
+    expect(auditRes.status).toBe(200);
+    const actions = (auditRes.body.events as Array<{ action: string }>).map((e) => e.action);
+    expect(actions).toContain('PATCH_PREVIEWED');
+    expect(actions).toContain('SUGGESTION_APPROVED');
+    expect(actions).toContain('STALE_CONTENT_REJECTED');
+    expect(actions).toContain('PATCH_APPLICATION_FAILED');
+    expect(db.findings.get(finding.id)!.status).toBe(FindingStatusValue.OPEN);
+  });
+
+  it('rejects AI responses with unsafe path traversal in structuredPatch (502)', async () => {
+    const { app, orgA, projectId, findingId, aliceToken } = await setup({
+      role: 'MEMBER',
+      provider: {
+        providerName: 'openai',
+        modelName: 'gpt-4o-mini',
+        generateStructuredJson: vi.fn(async () => ({
+          provider: 'openai',
+          model: 'gpt-4o-mini',
+          rawText: validSuggestionJson({
+            structuredPatch: {
+              version: 1,
+              generatedAt: new Date().toISOString(),
+              baseRef: 'main',
+              files: [
+                {
+                  filePath: '../../etc/passwd',
+                  operation: 'MODIFY',
+                  expectedBaseSha256: null,
+                  originalSnippet: 'root',
+                  proposedSnippet: 'nobody',
+                  unifiedDiff: '@@ -1 +1 @@\n-root\n+nobody',
+                  explanation: 'traversal attempt',
+                },
+              ],
+            },
+          }),
+        })),
+      },
+    });
+
+    const res = await request(app)
+      .post(
+        `/api/v1/organizations/${orgA.id}/projects/${projectId}/findings/${findingId}/ai/suggestions`
+      )
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({});
+    expect(res.status).toBe(502);
   });
 });

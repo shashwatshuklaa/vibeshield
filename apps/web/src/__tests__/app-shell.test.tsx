@@ -242,6 +242,13 @@ function createMockFetch(role: 'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER' = 'MEMBER
       });
     }
 
+    if (url.includes('/ai/audit')) {
+      return new Response(JSON.stringify({ events: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
     if (url.includes('/ai/suggestions')) {
       return new Response(JSON.stringify({ suggestions: [] }), {
         status: 200,

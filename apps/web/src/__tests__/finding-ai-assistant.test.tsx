@@ -67,6 +67,25 @@ function makeSuggestion(
     provider: 'openai',
     model: 'gpt-4o-mini',
     status: 'PENDING_REVIEW',
+    patchVersion: 1,
+    approvedPatchVersion: null,
+    structuredPatch: {
+      version: 1,
+      generatedAt: '2026-12-11T00:06:00Z',
+      baseRef: 'main',
+      files: [
+        {
+          filePath: 'src/db.ts',
+          operation: 'MODIFY',
+          expectedBaseSha256: 'a'.repeat(64),
+          originalSnippet: 'db.query("SELECT * FROM users WHERE id = " + id)',
+          proposedSnippet: 'db.query("SELECT * FROM users WHERE id = $1", [id])',
+          unifiedDiff:
+            '--- a/src/db.ts\n+++ b/src/db.ts\n@@ -12,1 +12,1 @@\n-db.query(raw)\n+db.query($1, [id])',
+          explanation: 'Parameterize SQL query',
+        },
+      ],
+    },
     title: 'Use parameterized query',
     explanation: 'Bind user ID as a query parameter.',
     proposedChanges:
@@ -150,6 +169,52 @@ function createFindingsAiMockFetch(options: {
       });
     }
 
+    if (url.includes('/ai/audit')) {
+      return new Response(
+        JSON.stringify({
+          events: [
+            {
+              id: 'evt-1',
+              organizationId: 'org-1',
+              projectId: 'proj-1',
+              findingId: 'find-1',
+              actorUserId: 'u1',
+              action: 'SUGGESTION_GENERATED',
+              metadata: { patchVersion: 1 },
+              createdAt: '2026-12-11T00:06:00Z',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('/ai/suggestions/sug-1/preview')) {
+      const sug = savedSuggestions[0] ?? makeSuggestion();
+      return new Response(
+        JSON.stringify({
+          preview: {
+            suggestion: sug,
+            applicationCapability: {
+              supported: false,
+              mode: 'UNAVAILABLE',
+              reason:
+                'Automated patch application is unavailable: GitHub App tokens are strictly read-only.',
+            },
+            validation: {
+              patchStructureValid: true,
+              baseHashPresent: true,
+              errors: [],
+              warnings: [],
+              performedChecks: ['Relative path safety validation'],
+              notPerformedChecks: ['Live repository base-content hash verification'],
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
     if (
       url.includes(
         '/organizations/org-1/projects/proj-1/findings/find-1/ai/suggestions/sug-1/decision'
@@ -158,6 +223,7 @@ function createFindingsAiMockFetch(options: {
     ) {
       const body = JSON.parse(String(init?.body ?? '{}')) as {
         decision: 'APPROVED' | 'REJECTED';
+        patchVersion: number;
         note?: string;
       };
       savedSuggestions = savedSuggestions.map((s) =>
@@ -165,6 +231,7 @@ function createFindingsAiMockFetch(options: {
           ? {
               ...s,
               status: body.decision,
+              approvedPatchVersion: body.decision === 'APPROVED' ? body.patchVersion : null,
               reviewNote: body.note ?? null,
               reviewedByUserId: 'u1',
               reviewedAt: '2026-12-11T00:07:00Z',
@@ -335,14 +402,24 @@ describe('AI-Assisted Vulnerability Analysis & Remediation UI (Task 109)', () =>
     ).toBeInTheDocument();
     expect(screen.getAllByText('PENDING_REVIEW').length).toBeGreaterThan(0);
 
+    fireEvent.click(screen.getByRole('button', { name: /Preview Patch v1/i }));
+    expect(
+      await screen.findByText(/AI-Generated Patch Preview \(Unverified · Patch v1\)/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/MODIFY: src\/db\.ts/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Patch Application Status: Unavailable \(Read-Only Integration\)/i)
+    ).toBeInTheDocument();
+
     fireEvent.change(screen.getByLabelText(/Suggestion review note/i), {
       target: { value: 'Looks good for manual PR' },
     });
-    fireEvent.click(screen.getByRole('button', { name: /Approve Suggestion/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Approve Patch v1/i }));
 
     await waitFor(() => {
       expect(screen.getAllByText('APPROVED').length).toBeGreaterThan(0);
     });
+    expect(screen.getByText(/AI Remediation Audit Trail/i)).toBeInTheDocument();
     // Finding itself remains OPEN
     expect(screen.getAllByText('OPEN').length).toBeGreaterThan(0);
   });
