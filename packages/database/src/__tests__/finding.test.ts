@@ -28,6 +28,7 @@ import {
   redactGitHubSecrets,
   releaseScanLeaseForRetry,
   sanitizeEvidenceExcerpt,
+  sanitizeSingleLineSafeText,
   ScanDispatchOutboxModel,
   ScanFindingOccurrenceModel,
   ScanLifecycleError,
@@ -2549,6 +2550,256 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
       expect(containsSensitiveSecretPattern(intl)).toBe(false);
       expect(redactGitHubSecrets(intl)).toBe(intl);
       expect(sanitizeEvidenceExcerpt(intl, MAX_EVIDENCE_EXCERPT_LENGTH)).toBe(intl);
+    });
+
+    it('remediates FIND-AUDIT10-001..004: mixed boundary/interior obfuscation, raw-first sink sanitization, obs-fold/JSON CRLF continuations, and multi-secret span preservation (Task 1.7.3.7.6.4.23)', () => {
+      const auditCases: Array<{
+        name: string;
+        raw: string;
+        expected: string;
+        leakedFragments: string[];
+        preservedFragments?: string[];
+        extraSecrets?: string[];
+      }> = [
+        // FIND-AUDIT10-001: Mixed boundary + interior ANSI/C0/C1/Unicode obfuscation
+        {
+          name: 'AUDIT10-001: C1 CSI boundary + truecolor SGR interior in AccountKey',
+          raw: 'lbl\x9b31mAcco\x1b[38:2:1:2:3muntKey=fuzzAzureSecret1234',
+          expected: 'lblAcco untKey=[REDACTED_SECRET]',
+          leakedFragments: ['fuzzAzureSecret1234'],
+        },
+        {
+          name: 'AUDIT10-001: CSI boundary + bidi interior in AccountKey',
+          raw: 'lbl\x1b[31mAccountK\u202eey=fuzzAzureSecret1234',
+          expected: 'lblAccountK ey=[REDACTED_SECRET]',
+          leakedFragments: ['fuzzAzureSecret1234'],
+        },
+        {
+          name: 'AUDIT10-001: CSI boundary + tag-plane interior in password',
+          raw: 'lbl\x1b[31mpassw\u{E0001}ord="fuzzPass99"',
+          expected: 'lblpassw ord="[REDACTED_SECRET]"',
+          leakedFragments: ['fuzzPass99'],
+        },
+        {
+          name: 'AUDIT10-001: variation-selector boundary + truecolor interior in Bearer',
+          raw: 'lbl\ufe0fBearer sec\x1b[38:2:1:2:3mret_fuzz_123',
+          expected: 'lbl Bearer [REDACTED]',
+          leakedFragments: ['secret_fuzz_123', 'ret_fuzz_123'],
+        },
+        {
+          name: 'AUDIT10-001: BEL C0 interior split with variation-selector boundary',
+          raw: 'lbl\ufe0fAcco\u0007untKey=fuzzAzureSecret1234',
+          expected: 'lblAcco untKey=[REDACTED_SECRET]',
+          leakedFragments: ['fuzzAzureSecret1234'],
+        },
+        {
+          name: 'AUDIT10-001: multi-split Bearer with boundary and interior ANSI',
+          raw: 'lbl\x1b[31mBea\x1b[31mrer\x1b[31msec\x1b[31mret_tok123',
+          expected: 'lblBearer [REDACTED]',
+          leakedFragments: ['secret_tok123'],
+        },
+        // FIND-AUDIT10-003: Folded headers & JSON-escaped continuations
+        {
+          name: 'AUDIT10-003: X-Api-Key space before CRLF obs-fold',
+          raw: 'X-Api-Key: \r\n  apikey_secret_123',
+          expected: 'X-Api-Key: [REDACTED]',
+          leakedFragments: ['apikey_secret_123'],
+        },
+        {
+          name: 'AUDIT10-003: Bearer space before CRLF+tab obs-fold',
+          raw: 'Bearer \r\n\tsecret_tok123',
+          expected: 'Bearer [REDACTED]',
+          leakedFragments: ['secret_tok123'],
+        },
+        {
+          name: 'AUDIT10-003: X-Api-Key obs-fold with JSON-escaped quotes',
+          raw: 'X-Api-Key:\r\n  \\"apikey_secret_123\\"',
+          expected: 'X-Api-Key: \\"[REDACTED]\\"',
+          leakedFragments: ['apikey_secret_123'],
+        },
+        {
+          name: 'AUDIT10-003: Authorization with whitespace-only folded line before secret',
+          raw: 'Authorization:\r\n \r\n  secret_123456',
+          expected: 'Authorization: [REDACTED]',
+          leakedFragments: ['secret_123456'],
+        },
+        {
+          name: 'AUDIT10-003: JSON-escaped CRLF in Digest header',
+          raw: '{"h":"Authorization: Digest username=\\"Mufasa\\",\\r\\n response=\\"6629fae\\""}',
+          expected: '{"h":"Authorization: Digest [REDACTED]"}',
+          leakedFragments: ['Mufasa', '6629fae'],
+          preservedFragments: ['{"h":"Authorization: Digest [REDACTED]"}'],
+        },
+        {
+          name: 'AUDIT10-003: JSON-escaped CRLF in Bearer header',
+          raw: '{"h":"Authorization: Bearer \\r\\n secret_tok123"}',
+          expected: '{"h":"Authorization: Bearer [REDACTED]"}',
+          leakedFragments: ['secret_tok123'],
+          preservedFragments: ['{"h":"Authorization: Bearer [REDACTED]"}'],
+        },
+        // FIND-AUDIT10-004: Close multi-secret span preservation
+        {
+          name: 'AUDIT10-004: close secrets with ANSI and extraSecrets separated by 5 chars',
+          raw: 'custom\x1b[31mmy_custom_extra_secret_99 and ghp_\x1b[31m1234567890abcdef',
+          expected: 'custom [REDACTED_SECRET] and [REDACTED_GITHUB_TOKEN]',
+          leakedFragments: ['my_custom_extra_secret_99', '1234567890abcdef'],
+          preservedFragments: [' and '],
+          extraSecrets: ['my_custom_extra_secret_99'],
+        },
+        {
+          name: 'AUDIT10-004: adjacent secrets separated by 0, 1, 3, and 7 chars in JSON/text',
+          raw: 'a\x1b[31mghp_\x1b[31m1111111111aaaaaa:b\x1b[31mghp_\x1b[31m2222222222bbbbbb, c\x1b[31mghp_\x1b[31m3333333333cccccc; ok=1',
+          expected:
+            'a [REDACTED_GITHUB_TOKEN]:b [REDACTED_GITHUB_TOKEN], c [REDACTED_GITHUB_TOKEN]; ok=1',
+          leakedFragments: ['1111111111aaaaaa', '2222222222bbbbbb', '3333333333cccccc'],
+          preservedFragments: [':b ', ', c ', '; ok=1'],
+        },
+      ];
+
+      for (const tc of auditCases) {
+        if (!tc.extraSecrets) {
+          expect(containsSensitiveSecretPattern(tc.raw), tc.name).toBe(true);
+        }
+
+        let cur = tc.raw;
+        for (let pass = 0; pass < 5; pass += 1) {
+          cur = redactGitHubSecrets(cur, tc.extraSecrets ?? []);
+          expect(cur, `${tc.name} pass=${pass}`).toBe(tc.expected);
+          expect(containsSensitiveSecretPattern(cur), `${tc.name} det pass=${pass}`).toBe(false);
+          expect(containsPlaintextSecretPattern(cur), `${tc.name} pt pass=${pass}`).toBe(false);
+        }
+
+        const excerpt = tc.extraSecrets
+          ? redactAndBoundText(tc.raw, MAX_EVIDENCE_EXCERPT_LENGTH, tc.extraSecrets)
+          : sanitizeEvidenceExcerpt(tc.raw, MAX_EVIDENCE_EXCERPT_LENGTH);
+        expect(excerpt, `${tc.name} excerpt`).toBe(tc.expected);
+        expect(containsSensitiveSecretPattern(excerpt)).toBe(false);
+        expect(containsPlaintextSecretPattern(excerpt)).toBe(false);
+
+        const singleLine = sanitizeSingleLineSafeText(tc.raw, 500, tc.extraSecrets ?? []);
+        expect(containsSensitiveSecretPattern(singleLine)).toBe(false);
+        expect(containsPlaintextSecretPattern(singleLine)).toBe(false);
+
+        const safeErr = formatSafeError(new Error(tc.raw));
+        const lifecycleErr = new ScanLifecycleError(tc.raw, 'INVALID_FINDING_INPUT');
+        const digest = createHash('sha256').update(excerpt, 'utf8').digest('hex');
+        const vfDoc = new VulnerabilityFindingModel(
+          makeValidFindingDoc({ evidence: { redactedExcerpt: excerpt, digestSha256: digest } })
+        );
+        const occDoc = new ScanFindingOccurrenceModel(
+          makeValidOccurrenceDoc({ evidence: { redactedExcerpt: excerpt, digestSha256: digest } })
+        );
+        expect(vfDoc.validateSync()).toBeUndefined();
+        expect(occDoc.validateSync()).toBeUndefined();
+
+        for (const frag of tc.leakedFragments) {
+          expect(cur).not.toContain(frag);
+          expect(excerpt).not.toContain(frag);
+          expect(singleLine).not.toContain(frag);
+          if (!tc.extraSecrets?.includes(frag)) {
+            expect(safeErr).not.toContain(frag);
+            expect(lifecycleErr.message).not.toContain(frag);
+          }
+        }
+        for (const safePart of tc.preservedFragments ?? []) {
+          expect(cur).toContain(safePart);
+          expect(excerpt).toContain(safePart);
+        }
+      }
+
+      // FIND-AUDIT10-002: Raw-first sanitization across all database models & ScanLifecycleError
+      const sinkInputs = [
+        {
+          raw: 'customlabel\x1b[31mghp_1234567890abcdef',
+          frag: '1234567890abcdef',
+        },
+        {
+          raw: 'hdr\x1b[31mBearer secret_tok123',
+          frag: 'secret_tok123',
+        },
+        {
+          raw: 'conn\x1b[31mAccountKey=supersecretkey123',
+          frag: 'supersecretkey123',
+        },
+      ];
+      for (const { raw, frag } of sinkInputs) {
+        const scanDoc = new ScanModel({
+          organizationId: new mongoose.Types.ObjectId(),
+          projectId: new mongoose.Types.ObjectId(),
+          repositoryConnectionId: new mongoose.Types.ObjectId(),
+          idempotencyKey: `idem-${Date.now()}`,
+          requestedRef: 'main',
+          triggerSource: 'MANUAL',
+          failureMessage: raw,
+          cancellation: { reason: raw },
+        });
+        expect(scanDoc.failureMessage).not.toContain(frag);
+        expect(scanDoc.cancellation?.reason).not.toContain(frag);
+        expect(containsPlaintextSecretPattern(scanDoc.failureMessage)).toBe(false);
+        expect(containsPlaintextSecretPattern(scanDoc.cancellation?.reason)).toBe(false);
+
+        const webhookDoc = new WebhookDeliveryModel({
+          deliveryId: `del-${Date.now()}`,
+          event: 'push',
+          payloadSha256: 'a'.repeat(64),
+          outcome: 'FAILED',
+          errorMessage: raw,
+          receivedAt: new Date(),
+          expiresAt: new Date(Date.now() + 60_000),
+        });
+        expect(webhookDoc.errorMessage).not.toContain(frag);
+        expect(containsPlaintextSecretPattern(webhookDoc.errorMessage)).toBe(false);
+
+        const outboxDoc = new ScanDispatchOutboxModel({
+          scanId: new mongoose.Types.ObjectId(),
+          organizationId: new mongoose.Types.ObjectId(),
+          projectId: new mongoose.Types.ObjectId(),
+          state: 'PENDING',
+          lastError: raw,
+        });
+        expect(outboxDoc.lastError).not.toContain(frag);
+        expect(containsPlaintextSecretPattern(outboxDoc.lastError)).toBe(false);
+
+        const lifecycleErr = new ScanLifecycleError(raw);
+        expect(lifecycleErr.message).not.toContain(frag);
+        expect(containsSensitiveSecretPattern(lifecycleErr.message)).toBe(false);
+      }
+
+      // Bounded deterministic property-based fuzz check over mixed boundary + interior obfuscations
+      const obfTokens = [
+        '\x1b[31m',
+        '\x1b[38:2:1:2:3m',
+        '\x9b31m',
+        '\u200b',
+        '\u202e',
+        '\ufe0f',
+        '\u{E0001}',
+        '\u0007',
+      ];
+      const fuzzTemplates = [
+        (b: string, i: string) => `lbl${b}Acco${i}untKey=fuzzAzureSecret1234`,
+        (b: string, i: string) => `lbl${b}passw${i}ord="fuzzPass99"`,
+        (b: string, i: string) => `lbl${b}Bea${i}rer secret_fuzz_123`,
+        (b: string, i: string) => `lbl${b}ghp_${i}1234567890abcdef`,
+        (b: string, i: string) => `lbl${b}post${i}gres://admin:s3cr3t@db.internal:5432/prod`,
+      ];
+      let seed = 0x12345678;
+      const nextRand = () => {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        return seed;
+      };
+      for (let iter = 0; iter < 120; iter += 1) {
+        const b = obfTokens[nextRand() % obfTokens.length]!;
+        const i = obfTokens[nextRand() % obfTokens.length]!;
+        const tmpl = fuzzTemplates[nextRand() % fuzzTemplates.length]!;
+        const raw = tmpl(b, i);
+        expect(containsSensitiveSecretPattern(raw), `fuzz iter=${iter}`).toBe(true);
+        const r1 = redactGitHubSecrets(raw);
+        const r2 = redactGitHubSecrets(r1);
+        expect(r2).toBe(r1);
+        expect(containsSensitiveSecretPattern(r1), `fuzz post iter=${iter} r1=${r1}`).toBe(false);
+        expect(containsPlaintextSecretPattern(r1), `fuzz pt iter=${iter} r1=${r1}`).toBe(false);
+      }
     });
   });
 });

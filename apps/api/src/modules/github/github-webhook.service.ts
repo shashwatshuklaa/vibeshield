@@ -6,9 +6,9 @@ import {
   IntegrationAuditActionValue,
   isInstallationActiveStatus,
   isValidObjectId,
-  redactAndBoundText,
+  redactGitHubSecrets,
   redactMongoUri,
-  stripAnsiAndUnsafeControls,
+  sanitizeSingleLineSafeText,
   RepositoryAccessStateValue,
   WebhookDeliveryOutcomeValue,
 } from '@vibeshield/database';
@@ -131,13 +131,14 @@ export function createGitHubWebhookService(
   const inFlightWaitMs = dependencies.inFlightWaitMs ?? DEFAULT_IN_FLIGHT_WAIT_MS;
 
   function sanitizeErrorText(raw: string): string {
-    const singleLine = stripAnsiAndUnsafeControls(raw, { allowNewlinesAndTabs: false });
-    return redactAndBoundText(redactMongoUri(singleLine), 500, [
+    const extraSecrets = [
       config?.webhookSecret,
       config?.previousWebhookSecret,
       config?.clientSecret,
       config?.privateKeyPem,
-    ]);
+    ];
+    const redactedRaw = redactGitHubSecrets(raw, extraSecrets);
+    return sanitizeSingleLineSafeText(redactMongoUri(redactedRaw), 500, extraSecrets);
   }
 
   async function completeWithFencingOrAbort(

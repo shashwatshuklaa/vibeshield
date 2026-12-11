@@ -3099,6 +3099,143 @@ describe.skipIf(!REPLICA_URI)(
       expect(vfHardening?.evidence?.redactedExcerpt).toContain('Authorization: Digest [REDACTED]');
       expect(vfHardening?.evidence?.redactedExcerpt).toContain('X-Api-Key: [REDACTED]');
       expect(vfHardening?.evidence?.redactedExcerpt).toContain('Host: safe.example.com');
+
+      // Task 1.7.3.7.6.4.23: FIND-AUDIT10-001..004 real persistence, lifecycle sink, & externalSession rollback checks
+      const { scan: audit10Scan, leaseToken: audit10LeaseToken } = await createInProgressScan(t0, {
+        idempotencyKey: 'audit10-seed',
+      });
+
+      const audit10Fp = 'f'.repeat(64);
+      const audit10Excerpt = [
+        'lbl\x9b31mAcco\x1b[38:2:1:2:3muntKey=fuzzAzureSecret1234',
+        'lbl\x1b[31mpassw\u{E0001}ord="fuzzPass99"',
+        'X-Api-Key: \r\n  apikey_secret_123',
+        '{"h":"Authorization: Digest username=\\"Mufasa\\",\\r\\n response=\\"6629fae\\""}',
+        'Host: safe.example.com',
+      ].join('\n');
+      const audit10CallerDigest = createHash('sha256').update(audit10Excerpt, 'utf8').digest('hex');
+
+      const audit10Res = await persistScanFindingsWithLease({
+        scanId: audit10Scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: audit10LeaseToken,
+        findings: [
+          makeFindingInput({
+            fingerprint: audit10Fp,
+            evidence: {
+              redactedExcerpt: audit10Excerpt,
+              digestSha256: audit10CallerDigest,
+            },
+          }),
+        ] as never,
+        now: t0,
+      });
+      expect(audit10Res.status).toBe('PERSISTED');
+
+      const [vfAudit10, occAudit10] = await Promise.all([
+        VulnerabilityFindingModel.findOne({
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: audit10Fp,
+        }).lean(),
+        ScanFindingOccurrenceModel.findOne({
+          organizationId: orgA,
+          scanId: audit10Scan.id,
+          fingerprint: audit10Fp,
+        }).lean(),
+      ]);
+
+      expect(vfAudit10?.evidence?.redactedExcerpt).toBe(occAudit10?.evidence?.redactedExcerpt);
+      expect(vfAudit10?.evidence?.digestSha256).toBe(occAudit10?.evidence?.digestSha256);
+      expect(vfAudit10?.evidence?.digestSha256).toBe(
+        createHash('sha256').update(vfAudit10!.evidence!.redactedExcerpt!, 'utf8').digest('hex')
+      );
+      for (const frag of [
+        'fuzzAzureSecret1234',
+        'fuzzPass99',
+        'apikey_secret_123',
+        'Mufasa',
+        '6629fae',
+      ]) {
+        expect(vfAudit10?.evidence?.redactedExcerpt).not.toContain(frag);
+      }
+
+      // externalSession transaction contract: rejects non-transactional session and leaves zero partial writes on conflict
+      const extSessionFp = 'a1'.repeat(32);
+      const nonTxSession = await mongoose.startSession();
+      try {
+        await expect(
+          persistScanFindingsWithLease(
+            {
+              scanId: audit10Scan.id,
+              organizationId: orgA,
+              projectId: projectA1,
+              leaseToken: audit10LeaseToken,
+              findings: [
+                makeFindingInput({
+                  fingerprint: extSessionFp,
+                  evidence: { redactedExcerpt: 'Host: safe.example.com', digestSha256: null },
+                }),
+              ] as never,
+              now: t0,
+            },
+            nonTxSession
+          )
+        ).rejects.toMatchObject({ code: 'TRANSACTION_REQUIRED' });
+      } finally {
+        await nonTxSession.endSession();
+      }
+
+      const extSession = await mongoose.startSession();
+      try {
+        extSession.startTransaction();
+        const conflictRes = await persistScanFindingsWithLease(
+          {
+            scanId: audit10Scan.id,
+            organizationId: orgA,
+            projectId: projectA1,
+            leaseToken: 'wrong-lease-token-for-external-session-test',
+            findings: [
+              makeFindingInput({
+                fingerprint: extSessionFp,
+                evidence: { redactedExcerpt: 'Host: safe.example.com', digestSha256: null },
+              }),
+            ] as never,
+            now: t0,
+          },
+          extSession
+        );
+        expect(conflictRes.status).toBe('STALE_OR_CONFLICT');
+        if (extSession.inTransaction()) {
+          await extSession.abortTransaction();
+        }
+        expect(
+          await VulnerabilityFindingModel.findOne({
+            organizationId: orgA,
+            projectId: projectA1,
+            branchKey: 'main',
+            fingerprint: extSessionFp,
+          }).lean()
+        ).toBeNull();
+      } finally {
+        await extSession.endSession();
+      }
+
+      // failScanWithLease raw-first sanitization check (FIND-AUDIT10-002)
+      const failRes = await failScanWithLease({
+        scanId: audit10Scan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: audit10LeaseToken,
+        failureCode: 'SCANNER_EXECUTION_FAILED',
+        failureMessage: 'customlabel\x1b[31mghp_1234567890abcdef',
+        now: t0,
+      });
+      expect(failRes.status).toBe('UPDATED');
+      expect(failRes.scan?.failureMessage).toBe('customlabel [REDACTED_GITHUB_TOKEN]');
+      expect(failRes.scan?.failureMessage).not.toContain('1234567890abcdef');
     });
   }
 );

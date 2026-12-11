@@ -1,7 +1,7 @@
 import {
   redactGitHubSecrets,
   redactMongoUri,
-  stripAnsiAndUnsafeControls,
+  sanitizeSingleLineSafeText,
 } from '@vibeshield/database';
 import type { BaseEnv } from '@vibeshield/env';
 import { formatSafeRedisError } from '@vibeshield/queue';
@@ -35,19 +35,18 @@ export function formatSafeWorkerMessage(
   input: unknown,
   extraSecrets: readonly string[] = []
 ): string {
-  const preCleaned =
+  const preRedacted =
     input instanceof Error
-      ? stripAnsiAndUnsafeControls(input.message || input.name, { allowNewlinesAndTabs: false })
+      ? redactGitHubSecrets(input.message || input.name, extraSecrets)
       : typeof input === 'string'
-        ? stripAnsiAndUnsafeControls(input, { allowNewlinesAndTabs: false })
+        ? redactGitHubSecrets(input, extraSecrets)
         : input;
-  const redisScrubbed = formatSafeRedisError(preCleaned, [...extraSecrets]);
+  const redisScrubbed = formatSafeRedisError(preRedacted, [...extraSecrets]);
   const signatureScrubbed = redisScrubbed.replace(
     INTERNAL_SIGNATURE_PATTERN,
     'sha256=[REDACTED_SIGNATURE]'
   );
-  const redacted = redactGitHubSecrets(redactMongoUri(signatureScrubbed), extraSecrets);
-  return stripAnsiAndUnsafeControls(redacted, { allowNewlinesAndTabs: false });
+  return sanitizeSingleLineSafeText(redactMongoUri(signatureScrubbed), undefined, extraSecrets);
 }
 
 function sanitizeContextValue(value: unknown, extraSecrets: readonly string[]): unknown {

@@ -27,7 +27,7 @@ import {
 import { ScanModel, type ScanAttributes } from '../models/scan.model.js';
 import { ScanFindingOccurrenceModel } from '../models/scan-finding-occurrence.model.js';
 import { isValidObjectId } from '../utils/normalization.js';
-import { redactAndBoundText, stripAnsiAndUnsafeControls } from '../utils/redaction.js';
+import { sanitizeSingleLineSafeText } from '../utils/redaction.js';
 import {
   applyOptionalSession,
   constantTimeTokenMatch,
@@ -1072,10 +1072,8 @@ export async function failScanWithLease(
   assertValidIds(input.organizationId, input.projectId, input.scanId);
   const leaseToken = assertValidLeaseToken(input.leaseToken);
   const now = input.now ?? new Date();
-  const safeMessage = redactAndBoundText(
-    redactMongoUri(
-      stripAnsiAndUnsafeControls(input.failureMessage, { allowNewlinesAndTabs: false })
-    ),
+  const safeMessage = sanitizeSingleLineSafeText(
+    redactMongoUri(sanitizeSingleLineSafeText(input.failureMessage)),
     500
   );
 
@@ -1240,10 +1238,8 @@ export async function requestScanCancellation(
   const now = input.now ?? new Date();
   const safeReason =
     typeof input.reason === 'string' && input.reason.trim().length > 0
-      ? redactAndBoundText(
-          redactMongoUri(
-            stripAnsiAndUnsafeControls(input.reason.trim(), { allowNewlinesAndTabs: false })
-          ),
+      ? sanitizeSingleLineSafeText(
+          redactMongoUri(sanitizeSingleLineSafeText(input.reason.trim())),
           300
         )
       : null;

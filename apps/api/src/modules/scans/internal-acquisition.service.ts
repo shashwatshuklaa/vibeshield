@@ -1,8 +1,7 @@
 import type { Request, Response } from 'express';
 import {
-  redactGitHubSecrets,
   redactMongoUri,
-  stripAnsiAndUnsafeControls,
+  sanitizeSingleLineSafeText,
   setScanResolvedCommitWithLease,
   verifyScanAcquisitionAuthorization,
   type ScanAcquisitionDenialReason,
@@ -261,11 +260,10 @@ export function sanitizeDiagnosticUrl(rawUrl: string): string {
 
 export function toSafeDiagnostic(error: unknown, extraSecrets: Array<string | undefined>): string {
   const raw = error instanceof Error ? error.message : String(error);
-  const singleLine = stripAnsiAndUnsafeControls(raw, { allowNewlinesAndTabs: false });
-  const urlSanitized = singleLine.replace(/https?:\/\/[^\s"'<>()]+/gi, (matchedUrl) =>
+  const urlSanitized = raw.replace(/https?:\/\/[^\s"'<>()]+/gi, (matchedUrl) =>
     sanitizeDiagnosticUrl(matchedUrl)
   );
-  return redactGitHubSecrets(redactMongoUri(urlSanitized), extraSecrets);
+  return sanitizeSingleLineSafeText(redactMongoUri(urlSanitized), undefined, extraSecrets);
 }
 
 /**

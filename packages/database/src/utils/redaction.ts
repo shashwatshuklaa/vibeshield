@@ -33,15 +33,21 @@ const DATABASE_URI_CANDIDATE_PATTERN =
 const SENSITIVE_URL_QUERY_PARAM_PATTERN =
   /([?&#](?:access_token|refresh_token|id_token|api_?key|client_secret|password|passwd|pwd|webhook_secret|signing_secret|secret|token|auth(?:orization)?|sig(?:nature)?|x-amz-signature|x-amz-credential|x-amz-security-token|sas)=)([^&\s'"`<>#]+)/gi;
 
+const JSON_ESC_NL = '(?:\\\\r)?\\\\n';
+const FOLD_WS = `(?:\\n|${JSON_ESC_NL})[ \\t]+`;
+
 const BEARER_BASIC_HEADER_PATTERN = new RegExp(
-  `\\b(Bearer|Basic)(?:${HWS}+|\\n[ \\t]+)(\\[REDACTED[^\\s\\r\\n'"\`;\\\\]*|[A-Za-z0-9._~+/=-]{6,})`,
+  `\\b(Bearer|Basic)(?:${HWS}*(?:${FOLD_WS})+${HWS}*|${HWS}+)(\\[REDACTED[^\\s\\r\\n'"\`;\\\\]*|[A-Za-z0-9._~+/=-]{6,})`,
   'gi'
 );
 
-const AUTH_HEADER_PREFIX_PATTERN = new RegExp(`\\b((?:Proxy-)?Authorization${HWS}*:${HWS}*)`, 'gi');
+const AUTH_HEADER_PREFIX_PATTERN = new RegExp(
+  `\\b((?:Proxy-)?Authorization${HWS}*:(?:${HWS}|${JSON_ESC_NL}[ \\t]+)*)`,
+  'gi'
+);
 
 const API_KEY_HEADER_PATTERN = new RegExp(
-  `\\b(X-Api-Key|X-Auth-Token|Private-Token)${HWS}*:(?:${HWS}*|\\n[ \\t]+)([^\\s\\r\\n'"\`;]{4,})`,
+  `\\b(X-Api-Key|X-Auth-Token|Private-Token)${HWS}*:(?:${HWS}*(?:${FOLD_WS})+${HWS}*|${HWS}*)([^\\s\\r\\n'"\`;]{4,})`,
   'gi'
 );
 
@@ -192,8 +198,27 @@ function peelTrailingUnbalancedPunctuation(raw: string): { core: string; trailin
   return { core, trailing };
 }
 
-function redactDatabaseCredentialUris(input: string): string {
-  return input.replace(
+function replaceWithEdits(
+  input: string,
+  pattern: RegExp,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  replacer: (...args: any[]) => string,
+  editsOut?: OrigSpanEdit[]
+): string {
+  return input.replace(pattern, (...args: unknown[]) => {
+    const fullMatch = args[0] as string;
+    const offset = args[args.length - 2] as number;
+    const replacement = replacer(...args);
+    if (editsOut && replacement !== fullMatch) {
+      editsOut.push({ start: offset, end: offset + fullMatch.length, replacement });
+    }
+    return replacement;
+  });
+}
+
+function redactDatabaseCredentialUris(input: string, editsOut?: OrigSpanEdit[]): string {
+  return replaceWithEdits(
+    input,
     DATABASE_URI_CANDIDATE_PATTERN,
     (fullMatch: string, rawScheme: string, rawRest: string) => {
       const { core: rest, trailing } = peelTrailingUnbalancedPunctuation(rawRest);
@@ -228,7 +253,8 @@ function redactDatabaseCredentialUris(input: string): string {
       } catch {
         return `[REDACTED_DATABASE_URL]${trailing}`;
       }
-    }
+    },
+    editsOut
   );
 }
 
@@ -262,14 +288,19 @@ function isAlreadyRedactedOrSafePlaceholder(rawValue: string): boolean {
   return false;
 }
 
-function redactXAccessTokenUrls(input: string): string {
-  return input.replace(X_ACCESS_TOKEN_URL_PATTERN, (fullMatch, prefix: string, value: string) =>
-    isValidUppercaseRedactedPlaceholder(value) ? fullMatch : `${prefix}[REDACTED]`
+function redactXAccessTokenUrls(input: string, editsOut?: OrigSpanEdit[]): string {
+  return replaceWithEdits(
+    input,
+    X_ACCESS_TOKEN_URL_PATTERN,
+    (fullMatch, prefix: string, value: string) =>
+      isValidUppercaseRedactedPlaceholder(value) ? fullMatch : `${prefix}[REDACTED]`,
+    editsOut
   );
 }
 
-function redactHttpUrlUserinfo(input: string): string {
-  return input.replace(
+function redactHttpUrlUserinfo(input: string, editsOut?: OrigSpanEdit[]): string {
+  return replaceWithEdits(
+    input,
     HTTP_URL_USERINFO_PATTERN,
     (fullMatch, scheme: string, userinfo: string, atSign: string) => {
       if (isValidUppercaseRedactedPlaceholder(userinfo)) {
@@ -282,31 +313,36 @@ function redactHttpUrlUserinfo(input: string): string {
         return fullMatch;
       }
       return `${scheme}[REDACTED_CREDENTIALS]${atSign}`;
-    }
+    },
+    editsOut
   );
 }
 
-function redactSensitiveUrlQueryParams(input: string): string {
-  return input.replace(
+function redactSensitiveUrlQueryParams(input: string, editsOut?: OrigSpanEdit[]): string {
+  return replaceWithEdits(
+    input,
     SENSITIVE_URL_QUERY_PARAM_PATTERN,
     (fullMatch, prefix: string, rawValue: string) => {
       const { core, trailing } = peelTrailingUnbalancedPunctuation(rawValue);
       return isValidUppercaseRedactedPlaceholder(core)
         ? fullMatch
         : `${prefix}[REDACTED]${trailing}`;
-    }
+    },
+    editsOut
   );
 }
 
-function redactBearerBasicHeaders(input: string): string {
-  return input.replace(
+function redactBearerBasicHeaders(input: string, editsOut?: OrigSpanEdit[]): string {
+  return replaceWithEdits(
+    input,
     BEARER_BASIC_HEADER_PATTERN,
     (fullMatch, scheme: string, rawValue: string) => {
       const { core, trailing } = peelTrailingUnbalancedPunctuation(rawValue);
       return isValidUppercaseRedactedPlaceholder(core)
         ? fullMatch
         : `${scheme} [REDACTED]${trailing}`;
-    }
+    },
+    editsOut
   );
 }
 
@@ -424,7 +460,7 @@ const AUTH_SEMICOLON_PARAM_SEP_REGEX = new RegExp(
 
 const AUTH_MALFORMED_PARAM_KEY_REGEX = new RegExp(`^([^\\s=;,"':]{1,64})${HWS}*=${HWS}*`);
 const AUTH_ADJACENT_HEADER_REGEX = new RegExp(`^[A-Za-z0-9-]+${HWS}*:`);
-const AUTH_SEPARATOR_REGEX = new RegExp(`^${HWS}*[,;]${HWS}*`);
+const AUTH_SEPARATOR_REGEX = new RegExp(`^${HWS}*[,;](?:${HWS}|${JSON_ESC_NL}[ \\t]*)*`);
 
 function readSingleAuthParamValueEnd(text: string, valueStart: number): number {
   if (valueStart < text.length && (text[valueStart] === '"' || text[valueStart] === "'")) {
@@ -509,7 +545,7 @@ function scanAuthMultiParamEnd(text: string, scheme: string): number {
         continue;
       }
 
-      const spaceSep = new RegExp(`^${HWS}+`).exec(afterVal);
+      const spaceSep = new RegExp(`^(?:${HWS}|${JSON_ESC_NL}[ \\t]*)+`).exec(afterVal);
       if (spaceSep) {
         const afterSpace = afterVal.slice(spaceSep[0].length);
         if (
@@ -575,7 +611,54 @@ function findLogicalAuthHeaderEnd(input: string, valStart: number, firstLineEnd:
     const nextLine = input.slice(nextStart, nextEnd);
     const trimmedNext = nextLine.trim();
     if (trimmedNext.length === 0) {
-      break;
+      // Allow whitespace-only folded lines if a valid non-empty folded continuation follows.
+      let probeEnd = nextEnd;
+      let foundNonEmpty = false;
+      while (probeEnd < input.length && input[probeEnd] === '\n') {
+        const pStart = probeEnd + 1;
+        if (pStart >= input.length || (input[pStart] !== ' ' && input[pStart] !== '\t')) {
+          break;
+        }
+        let pEnd = input.length;
+        for (let i = pStart; i < input.length; i += 1) {
+          const ch = input[i];
+          if (ch === '\r' || ch === '\n' || ch === '\u0085' || ch === '\u2028' || ch === '\u2029') {
+            pEnd = i;
+            break;
+          }
+        }
+        const pTrimmed = input.slice(pStart, pEnd).trim();
+        if (pTrimmed.length > 0) {
+          if (
+            /^[}\]]/.test(pTrimmed) ||
+            /^"[^"]+"[ \t]*:/.test(pTrimmed) ||
+            AUTH_ADJACENT_HEADER_REGEX.test(pTrimmed)
+          ) {
+            break;
+          }
+          const prevTrimmed = input.slice(valStart, curEnd).trimEnd();
+          const prevEndsWithContinuation =
+            prevTrimmed.length === 0 || prevTrimmed.endsWith(',') || prevTrimmed.endsWith(';');
+          const nextLooksLikeAuthParam =
+            AUTH_MULTI_PARAM_KEY_REGEX.test(pTrimmed) ||
+            AUTH_MALFORMED_PARAM_KEY_REGEX.test(pTrimmed) ||
+            /^(?:Bearer|Basic|Digest|Token|ApiKey|OAuth|AWS4-[A-Za-z0-9-]+)\b/i.test(pTrimmed);
+          if (
+            prevEndsWithContinuation ||
+            isSchemeOnly ||
+            (isMultiParamScheme && nextLooksLikeAuthParam)
+          ) {
+            curEnd = pEnd;
+            foundNonEmpty = true;
+          }
+          break;
+        }
+        probeEnd = pEnd;
+      }
+      if (!foundNonEmpty) {
+        break;
+      }
+      continue;
     }
     if (
       /^[}\]]/.test(trimmedNext) ||
@@ -614,7 +697,7 @@ function findLogicalAuthHeaderEnd(input: string, valStart: number, firstLineEnd:
  * `Authorization` and `Proxy-Authorization` header values across ASCII and Unicode horizontal
  * whitespace without consuming adjacent headers or truncating auth scheme keywords.
  */
-function redactAuthorizationHeaders(input: string): string {
+function redactAuthorizationHeaders(input: string, editsOut?: OrigSpanEdit[]): string {
   AUTH_HEADER_PREFIX_PATTERN.lastIndex = 0;
   let result = '';
   let cursor = 0;
@@ -678,7 +761,9 @@ function redactAuthorizationHeaders(input: string): string {
           : '[REDACTED]'
         : redactedVal;
       const wsBefore = !/[ \t]$/.test(prefix) ? ' ' : '';
-      result += input.slice(cursor, valStart) + wsBefore + foldedReplacement;
+      const replacement = wsBefore + foldedReplacement;
+      editsOut?.push({ start: valStart, end: logicalEnd, replacement });
+      result += input.slice(cursor, valStart) + replacement;
       cursor = logicalEnd;
       AUTH_HEADER_PREFIX_PATTERN.lastIndex = cursor;
       continue;
@@ -709,6 +794,7 @@ function redactAuthorizationHeaders(input: string): string {
             quoted.closed && isValidUppercaseRedactedPlaceholder(trimmedInner);
 
           if (!alreadyRedacted) {
+            editsOut?.push({ start: absCredStart, end: absCredEnd, replacement: '[REDACTED]' });
             result += input.slice(cursor, absCredStart) + '[REDACTED]';
             cursor = absCredEnd;
             AUTH_HEADER_PREFIX_PATTERN.lastIndex = cursor;
@@ -735,6 +821,7 @@ function redactAuthorizationHeaders(input: string): string {
             quoted.closed && isValidUppercaseRedactedPlaceholder(trimmedInner);
 
           if (!alreadyRedacted) {
+            editsOut?.push({ start: absCredStart, end: absCredEnd, replacement: '[REDACTED]' });
             result += input.slice(cursor, absCredStart) + '[REDACTED]';
             cursor = absCredEnd;
             AUTH_HEADER_PREFIX_PATTERN.lastIndex = cursor;
@@ -750,6 +837,7 @@ function redactAuthorizationHeaders(input: string): string {
           const absCredEnd = absCredStart + paramEnd;
           const rawParams = input.slice(absCredStart, absCredEnd);
           if (!isValidUppercaseRedactedPlaceholder(rawParams)) {
+            editsOut?.push({ start: absCredStart, end: absCredEnd, replacement: '[REDACTED]' });
             result += input.slice(cursor, absCredStart) + '[REDACTED]';
             cursor = absCredEnd;
             AUTH_HEADER_PREFIX_PATTERN.lastIndex = cursor;
@@ -766,6 +854,7 @@ function redactAuthorizationHeaders(input: string): string {
             const absCredStart = valStart + afterStart;
             const absCredEnd = absCredStart + core.length;
             if (!isValidUppercaseRedactedPlaceholder(core)) {
+              editsOut?.push({ start: absCredStart, end: absCredEnd, replacement: '[REDACTED]' });
               result += input.slice(cursor, absCredStart) + '[REDACTED]';
               cursor = absCredEnd;
               AUTH_HEADER_PREFIX_PATTERN.lastIndex = cursor;
@@ -788,6 +877,7 @@ function redactAuthorizationHeaders(input: string): string {
       ) {
         const absCredStart = valStart;
         const absCredEnd = absCredStart + core.length;
+        editsOut?.push({ start: absCredStart, end: absCredEnd, replacement: '[REDACTED]' });
         result += input.slice(cursor, absCredStart) + '[REDACTED]';
         cursor = absCredEnd;
         AUTH_HEADER_PREFIX_PATTERN.lastIndex = cursor;
@@ -800,11 +890,11 @@ function redactAuthorizationHeaders(input: string): string {
 }
 
 const API_KEY_HEADER_PREFIX_PATTERN = new RegExp(
-  `\\b(X-Api-Key|X-Auth-Token|Private-Token)${HWS}*:(?:${HWS}*|\\n[ \\t]+)`,
+  `\\b(X-Api-Key|X-Auth-Token|Private-Token)${HWS}*:(?:${HWS}*(?:${FOLD_WS})+${HWS}*|${HWS}*)`,
   'gi'
 );
 
-function redactApiKeyHeaders(input: string): string {
+function redactEscapedApiKeyHeaders(input: string, editsOut?: OrigSpanEdit[]): string {
   // First handle backslash-escaped quoted header values (e.g. `X-Api-Key: \"apikey_secret_123\"`).
   API_KEY_HEADER_PREFIX_PATTERN.lastIndex = 0;
   let result = '';
@@ -832,6 +922,7 @@ function redactApiKeyHeaders(input: string): string {
       const replacement = seg.closed
         ? `${headerName}: ${openDelim}[REDACTED]${openDelim}`
         : `${headerName}: ${openDelim}[REDACTED]`;
+      editsOut?.push({ start: matchStart, end: valEnd, replacement });
       result += input.slice(cursor, matchStart) + replacement;
       cursor = valEnd;
       API_KEY_HEADER_PREFIX_PATTERN.lastIndex = cursor;
@@ -839,39 +930,55 @@ function redactApiKeyHeaders(input: string): string {
       API_KEY_HEADER_PREFIX_PATTERN.lastIndex = valEnd;
     }
   }
-  const withEscapedHandled = result + input.slice(cursor);
+  return result + input.slice(cursor);
+}
 
-  return withEscapedHandled.replace(
+function redactUnescapedApiKeyHeaders(input: string, editsOut?: OrigSpanEdit[]): string {
+  return input.replace(
     API_KEY_HEADER_PATTERN,
-    (fullMatch, headerName: string, rawValue: string) => {
+    (fullMatch, headerName: string, rawValue: string, offset: number) => {
       const { core, trailing } = peelTrailingUnbalancedPunctuation(rawValue);
-      return isValidUppercaseRedactedPlaceholder(core) || isSafeConfigOrLiteralPlaceholder(core)
-        ? fullMatch
-        : `${headerName}: [REDACTED]${trailing}`;
+      if (isValidUppercaseRedactedPlaceholder(core) || isSafeConfigOrLiteralPlaceholder(core)) {
+        return fullMatch;
+      }
+      const replacement = `${headerName}: [REDACTED]${trailing}`;
+      editsOut?.push({ start: offset, end: offset + fullMatch.length, replacement });
+      return replacement;
     }
   );
 }
 
-function redactAzureConnectionSecrets(input: string): string {
-  return input.replace(AZURE_CONN_SECRET_PATTERN, (fullMatch, key: string, rawValue: string) => {
-    const { core, trailing } = peelTrailingUnbalancedPunctuation(rawValue);
-    return isValidUppercaseRedactedPlaceholder(core)
-      ? fullMatch
-      : `${key}=[REDACTED_SECRET]${trailing}`;
-  });
+function redactApiKeyHeaders(input: string): string {
+  return redactUnescapedApiKeyHeaders(redactEscapedApiKeyHeaders(input));
 }
 
-function redactCurlUserFlags(input: string): string {
-  return input.replace(
+function redactAzureConnectionSecrets(input: string, editsOut?: OrigSpanEdit[]): string {
+  return replaceWithEdits(
+    input,
+    AZURE_CONN_SECRET_PATTERN,
+    (fullMatch, key: string, rawValue: string) => {
+      const { core, trailing } = peelTrailingUnbalancedPunctuation(rawValue);
+      return isValidUppercaseRedactedPlaceholder(core)
+        ? fullMatch
+        : `${key}=[REDACTED_SECRET]${trailing}`;
+    },
+    editsOut
+  );
+}
+
+function redactCurlUserFlags(input: string, editsOut?: OrigSpanEdit[]): string {
+  return replaceWithEdits(
+    input,
     CURL_USER_FLAG_PATTERN,
     (fullMatch, prefix: string, credentials: string, closingQuote: string) =>
       isValidUppercaseRedactedPlaceholder(credentials)
         ? fullMatch
-        : `${prefix}[REDACTED_CREDENTIALS]${closingQuote}`
+        : `${prefix}[REDACTED_CREDENTIALS]${closingQuote}`,
+    editsOut
   );
 }
 
-function redactStructuredSecretAssignments(input: string): string {
+function redactStructuredSecretAssignments(input: string, editsOut?: OrigSpanEdit[]): string {
   STRUCTURED_SECRET_ASSIGNMENT_PATTERN.lastIndex = 0;
   let result = '';
   let cursor = 0;
@@ -892,7 +999,9 @@ function redactStructuredSecretAssignments(input: string): string {
 
     if (dqVal !== undefined) {
       if (!isAlreadyRedactedOrSafePlaceholder(dqVal)) {
-        result += input.slice(cursor, matchStart) + `${prefix}"[REDACTED_SECRET]"`;
+        const replacement = `${prefix}"[REDACTED_SECRET]"`;
+        editsOut?.push({ start: matchStart, end: matchEnd, replacement });
+        result += input.slice(cursor, matchStart) + replacement;
         cursor = matchEnd;
       }
       continue;
@@ -900,7 +1009,9 @@ function redactStructuredSecretAssignments(input: string): string {
 
     if (sqVal !== undefined) {
       if (!isAlreadyRedactedOrSafePlaceholder(sqVal)) {
-        result += input.slice(cursor, matchStart) + `${prefix}'[REDACTED_SECRET]'`;
+        const replacement = `${prefix}'[REDACTED_SECRET]'`;
+        editsOut?.push({ start: matchStart, end: matchEnd, replacement });
+        result += input.slice(cursor, matchStart) + replacement;
         cursor = matchEnd;
       }
       continue;
@@ -920,6 +1031,7 @@ function redactStructuredSecretAssignments(input: string): string {
           const replacement = seg.closed
             ? `${prefix}${openDelim}[REDACTED_SECRET]${openDelim}`
             : `${prefix}${openDelim}[REDACTED_SECRET]`;
+          editsOut?.push({ start: matchStart, end: valEnd, replacement });
           result += input.slice(cursor, matchStart) + replacement;
           cursor = valEnd;
           STRUCTURED_SECRET_ASSIGNMENT_PATTERN.lastIndex = cursor;
@@ -962,7 +1074,9 @@ function redactStructuredSecretAssignments(input: string): string {
       }
 
       if (!isAlreadyRedactedOrSafePlaceholder(unquotedVal)) {
-        result += input.slice(cursor, matchStart) + `${prefix}[REDACTED_SECRET]`;
+        const replacement = `${prefix}[REDACTED_SECRET]`;
+        editsOut?.push({ start: matchStart, end: matchEnd, replacement });
+        result += input.slice(cursor, matchStart) + replacement;
         cursor = matchEnd;
       }
     }
@@ -977,10 +1091,16 @@ const ANSI_STICKY_PATTERN = new RegExp(
   'y'
 );
 
+interface BoundaryPoint {
+  collapsedIdx: number;
+  origStart: number;
+}
+
 interface NormalizedWithMap {
   text: string;
   origStarts: number[];
   origEnds: number[];
+  boundaryPoints: BoundaryPoint[];
 }
 
 function normalizeLineEndings(input: string, allowNewlinesAndTabs: boolean): string {
@@ -995,16 +1115,18 @@ const AUTH_SCHEME_KEYWORD_BOUNDARY_REGEX =
 function normalizeControlAndAnsiWithMap(
   lineNormalized: string,
   allowNewlinesAndTabs: boolean,
-  mode: 'collapsed' | 'scheme-collapsed' | 'spaced' | 'word-spaced'
+  mode: 'collapsed' | 'control-spaced' | 'scheme-collapsed' | 'spaced' | 'word-spaced'
 ): NormalizedWithMap {
   let text = '';
   const origStarts: number[] = [];
   const origEnds: number[] = [];
+  const boundaryPoints: BoundaryPoint[] = [];
   let i = 0;
 
   while (i < lineNormalized.length) {
     const runStart = i;
     let sawBareControl = false;
+    let sawWhitespaceControl = false;
     let sawAnsiOrInvisible = false;
 
     while (i < lineNormalized.length) {
@@ -1021,7 +1143,11 @@ function normalizeControlAndAnsiWithMap(
         if (allowNewlinesAndTabs && (codeUnit === 0x09 || codeUnit === 0x0a)) {
           break;
         }
-        sawBareControl = true;
+        if (codeUnit === 0x0b || codeUnit === 0x0c) {
+          sawWhitespaceControl = true;
+        } else {
+          sawBareControl = true;
+        }
         i += 1;
         continue;
       }
@@ -1044,12 +1170,16 @@ function normalizeControlAndAnsiWithMap(
     }
 
     if (
-      sawBareControl ||
+      sawWhitespaceControl ||
+      (sawBareControl && mode !== 'collapsed' && mode !== 'scheme-collapsed') ||
       (sawAnsiOrInvisible &&
         (mode === 'spaced' ||
           (mode === 'word-spaced' &&
             /[A-Za-z0-9_]$/.test(text) &&
             (lineNormalized.startsWith('[REDACTED', i) ||
+              /^(?:Bearer|Basic|Digest|Token|ApiKey|OAuth|AWS4-[A-Za-z0-9-]+)[ \t]+\[REDACTED/.test(
+                lineNormalized.slice(i)
+              ) ||
               /^[A-Za-z0-9_+-]+:\/\//.test(lineNormalized.slice(i)) ||
               /^[A-Za-z0-9_-]+[ \t]*[:=][ \t]*["'\\]*\[REDACTED/.test(lineNormalized.slice(i)))) ||
           (mode === 'scheme-collapsed' &&
@@ -1062,7 +1192,16 @@ function normalizeControlAndAnsiWithMap(
       continue;
     }
 
-    if (sawAnsiOrInvisible) {
+    if (sawAnsiOrInvisible || sawBareControl) {
+      if (
+        mode === 'collapsed' &&
+        text.length > 0 &&
+        i < lineNormalized.length &&
+        /[A-Za-z0-9_]$/.test(text) &&
+        /^[A-Za-z0-9_"'\\]/.test(lineNormalized.slice(i))
+      ) {
+        boundaryPoints.push({ collapsedIdx: text.length, origStart: i });
+      }
       continue;
     }
 
@@ -1077,7 +1216,7 @@ function normalizeControlAndAnsiWithMap(
     i += step;
   }
 
-  return { text, origStarts, origEnds };
+  return { text, origStarts, origEnds, boundaryPoints };
 }
 
 /**
@@ -1103,7 +1242,7 @@ export function stripAnsiAndUnsafeControls(
   return normalizeControlAndAnsiWithMap(
     normalizeLineEndings(input, allowNewlinesAndTabs),
     allowNewlinesAndTabs,
-    'collapsed'
+    'control-spaced'
   ).text;
 }
 
@@ -1134,53 +1273,157 @@ interface OrigSpanEdit {
   replacement: string;
 }
 
-function extractMappedEdits(mapRes: NormalizedWithMap, redacted: string): OrigSpanEdit[] {
-  const src = mapRes.text;
-  const edits: OrigSpanEdit[] = [];
-  let si = 0;
-  let di = 0;
+interface TrackedNormalizedText {
+  text: string;
+  origStarts: number[];
+  origEnds: number[];
+  isSynthetic: number[];
+}
 
-  while (si < src.length && di < redacted.length) {
-    if (src[si] === redacted[di]) {
-      si += 1;
-      di += 1;
+function createTrackedNormalizedText(mapRes: NormalizedWithMap): TrackedNormalizedText {
+  return {
+    text: mapRes.text,
+    origStarts: mapRes.origStarts.slice(),
+    origEnds: mapRes.origEnds.slice(),
+    isSynthetic: new Array<number>(mapRes.text.length).fill(0),
+  };
+}
+
+function applyEditsToTracked(
+  state: TrackedNormalizedText,
+  rawEdits: readonly OrigSpanEdit[],
+  markSynthetic = true
+): void {
+  if (rawEdits.length === 0) {
+    return;
+  }
+
+  const edits = rawEdits.slice().sort((a, b) => a.start - b.start || b.end - a.end);
+  let nextText = '';
+  const nextOrigStarts: number[] = [];
+  const nextOrigEnds: number[] = [];
+  const nextIsSynthetic: number[] = [];
+  let cursor = 0;
+
+  for (const edit of edits) {
+    if (edit.start < cursor || edit.start > edit.end || edit.end > state.text.length) {
       continue;
     }
 
-    // Sync to the next matching anchor after the `[REDACTED...]` replacement.
-    const rStart = di;
-    let rEnd = di;
-    if (redacted.startsWith('[REDACTED', di)) {
-      const closeBracket = redacted.indexOf(']', di);
-      rEnd = closeBracket !== -1 ? closeBracket + 1 : redacted.length;
-    } else {
-      const nextRedacted = redacted.indexOf('[REDACTED', di);
-      if (nextRedacted !== -1) {
-        const closeBracket = redacted.indexOf(']', nextRedacted);
-        rEnd = closeBracket !== -1 ? closeBracket + 1 : redacted.length;
-      } else {
-        rEnd = redacted.length;
-      }
+    const oldSlice = state.text.slice(edit.start, edit.end);
+    if (oldSlice === edit.replacement) {
+      continue;
     }
 
-    const anchor = redacted.slice(rEnd, Math.min(redacted.length, rEnd + 8));
-    let nextSi = src.length;
-    if (anchor.length > 0) {
-      const found = src.indexOf(anchor, si);
-      if (found !== -1) {
-        nextSi = found;
-      }
+    // Trim common prefix and suffix so unchanged punctuation/prefixes keep exact original spans.
+    let prefixLen = 0;
+    const minLen = Math.min(oldSlice.length, edit.replacement.length);
+    while (prefixLen < minLen && oldSlice[prefixLen] === edit.replacement[prefixLen]) {
+      prefixLen += 1;
+    }
+    let suffixLen = 0;
+    while (
+      suffixLen < minLen - prefixLen &&
+      oldSlice[oldSlice.length - 1 - suffixLen] ===
+        edit.replacement[edit.replacement.length - 1 - suffixLen]
+    ) {
+      suffixLen += 1;
     }
 
-    if (si < nextSi && si < mapRes.origStarts.length) {
-      const origStart = mapRes.origStarts[si]!;
-      const origEnd = mapRes.origEnds[Math.min(nextSi - 1, mapRes.origEnds.length - 1)]!;
-      edits.push({ start: origStart, end: origEnd, replacement: redacted.slice(rStart, rEnd) });
+    const effStart = edit.start + prefixLen;
+    const effEnd = edit.end - suffixLen;
+    const effRepl = edit.replacement.slice(prefixLen, edit.replacement.length - suffixLen);
+
+    for (let k = cursor; k < effStart; k += 1) {
+      nextText += state.text[k]!;
+      nextOrigStarts.push(state.origStarts[k]!);
+      nextOrigEnds.push(state.origEnds[k]!);
+      nextIsSynthetic.push(state.isSynthetic[k]!);
     }
-    si = nextSi;
-    di = rEnd;
+
+    const spanOrigStart =
+      effStart < state.origStarts.length
+        ? state.origStarts[effStart]!
+        : edit.start < state.origStarts.length
+          ? state.origStarts[edit.start]!
+          : 0;
+    const spanOrigEnd =
+      effEnd > 0 && effEnd - 1 < state.origEnds.length
+        ? state.origEnds[effEnd - 1]!
+        : edit.end > 0 && edit.end - 1 < state.origEnds.length
+          ? state.origEnds[edit.end - 1]!
+          : spanOrigStart;
+
+    nextText += effRepl;
+    for (let k = 0; k < effRepl.length; k += 1) {
+      nextOrigStarts.push(spanOrigStart);
+      nextOrigEnds.push(spanOrigEnd);
+      nextIsSynthetic.push(markSynthetic ? 1 : 0);
+    }
+
+    cursor = effEnd;
   }
 
+  for (let k = cursor; k < state.text.length; k += 1) {
+    nextText += state.text[k]!;
+    nextOrigStarts.push(state.origStarts[k]!);
+    nextOrigEnds.push(state.origEnds[k]!);
+    nextIsSynthetic.push(state.isSynthetic[k]!);
+  }
+
+  state.text = nextText;
+  state.origStarts = nextOrigStarts;
+  state.origEnds = nextOrigEnds;
+  state.isSynthetic = nextIsSynthetic;
+}
+
+function applyLoopPassTracked(
+  state: TrackedNormalizedText,
+  fn: (input: string, editsOut: OrigSpanEdit[]) => string
+): void {
+  const edits: OrigSpanEdit[] = [];
+  fn(state.text, edits);
+  applyEditsToTracked(state, edits, true);
+}
+
+function applyRegexReplaceTracked(
+  state: TrackedNormalizedText,
+  pattern: RegExp,
+  replacement: string,
+  markSynthetic = true
+): void {
+  const edits: OrigSpanEdit[] = [];
+  replaceWithEdits(state.text, pattern, () => replacement, edits);
+  applyEditsToTracked(state, edits, markSynthetic);
+}
+
+function extractTrackedOrigEdits(state: TrackedNormalizedText): OrigSpanEdit[] {
+  const edits: OrigSpanEdit[] = [];
+  let i = 0;
+  while (i < state.text.length) {
+    if (state.isSynthetic[i] !== 1) {
+      i += 1;
+      continue;
+    }
+    const runStart = i;
+    let origStart = state.origStarts[i]!;
+    let origEnd = state.origEnds[i]!;
+    i += 1;
+    while (i < state.text.length && state.isSynthetic[i] === 1) {
+      if (state.origStarts[i]! < origStart) {
+        origStart = state.origStarts[i]!;
+      }
+      if (state.origEnds[i]! > origEnd) {
+        origEnd = state.origEnds[i]!;
+      }
+      i += 1;
+    }
+    edits.push({
+      start: origStart,
+      end: origEnd,
+      replacement: state.text.slice(runStart, i),
+    });
+  }
   return edits;
 }
 
@@ -1189,8 +1432,9 @@ const CONTEXTUAL_SIGNATURE_ASSIGNMENT_PATTERN =
 const SIGNATURE_AUTH_LINE_CONTEXT_REGEX =
   /\b(?:AWS4-[A-Za-z0-9-]+|Authorization|Proxy-Authorization|Credential|SignedHeaders)\b|\[REDACTED(?:_[A-Z0-9_]+)?\]/i;
 
-function redactContextualSignatureAssignments(input: string): string {
-  return input.replace(
+function redactContextualSignatureAssignments(input: string, editsOut?: OrigSpanEdit[]): string {
+  return replaceWithEdits(
+    input,
     CONTEXTUAL_SIGNATURE_ASSIGNMENT_PATTERN,
     (
       fullMatch: string,
@@ -1220,7 +1464,8 @@ function redactContextualSignatureAssignments(input: string): string {
         return `${prefix}'[REDACTED_SECRET]'`;
       }
       return `${prefix}[REDACTED_SECRET]`;
-    }
+    },
+    editsOut
   );
 }
 
@@ -1262,13 +1507,124 @@ function redactNormalizedCore(
   return sanitized;
 }
 
+function redactNormalizedCoreTracked(
+  mapRes: NormalizedWithMap,
+  extraSecrets: ReadonlyArray<string | undefined | null>
+): { text: string; edits: OrigSpanEdit[] } {
+  const state = createTrackedNormalizedText(mapRes);
+
+  const spaceCollapseEdits: OrigSpanEdit[] = [];
+  replaceWithEdits(
+    state.text,
+    NON_ASCII_SPACE_SPLIT_SECRET_PATTERN,
+    (_m: string, p1: string, p2: string) => `${p1}${p2}`,
+    spaceCollapseEdits
+  );
+  applyEditsToTracked(state, spaceCollapseEdits, false);
+
+  applyRegexReplaceTracked(state, COMPLETE_PEM_PRIVATE_KEY_PATTERN, '[REDACTED_PEM_PRIVATE_KEY]');
+  applyRegexReplaceTracked(state, TRUNCATED_PEM_PRIVATE_KEY_PATTERN, '[REDACTED_PEM_PRIVATE_KEY]');
+
+  applyLoopPassTracked(state, redactXAccessTokenUrls);
+  applyLoopPassTracked(state, redactDatabaseCredentialUris);
+  applyLoopPassTracked(state, redactHttpUrlUserinfo);
+  applyLoopPassTracked(state, redactSensitiveUrlQueryParams);
+  applyLoopPassTracked(state, redactBearerBasicHeaders);
+  applyLoopPassTracked(state, redactAuthorizationHeaders);
+  applyLoopPassTracked(state, redactEscapedApiKeyHeaders);
+  applyLoopPassTracked(state, redactUnescapedApiKeyHeaders);
+  applyRegexReplaceTracked(state, GITHUB_TOKEN_PATTERN, '[REDACTED_GITHUB_TOKEN]');
+
+  for (const secret of expandSecretVariants(extraSecrets)) {
+    applyRegexReplaceTracked(state, new RegExp(escapeRegExp(secret), 'g'), '[REDACTED_SECRET]');
+  }
+
+  applyRegexReplaceTracked(state, WEBHOOK_SECRET_PATTERN, '[REDACTED_WEBHOOK_SECRET]');
+  applyRegexReplaceTracked(state, STANDALONE_JWT_PATTERN, '[REDACTED_JWT]');
+  applyRegexReplaceTracked(state, AWS_ACCESS_KEY_PATTERN, '[REDACTED_AWS_KEY]');
+  applyRegexReplaceTracked(state, KNOWN_PROVIDER_SECRET_PATTERN, '[REDACTED_SECRET]');
+
+  applyLoopPassTracked(state, redactAzureConnectionSecrets);
+  applyLoopPassTracked(state, redactCurlUserFlags);
+  applyLoopPassTracked(state, redactStructuredSecretAssignments);
+  applyLoopPassTracked(state, redactContextualSignatureAssignments);
+
+  return { text: state.text, edits: extractTrackedOrigEdits(state) };
+}
+
+const MAX_BOUNDARY_SPLIT_WINDOWS = 256;
+
+function buildBoundarySplitWindows(
+  lineNormalized: string,
+  collapsedMap: NormalizedWithMap
+): NormalizedWithMap[] {
+  const points = collapsedMap.boundaryPoints;
+  if (points.length === 0) {
+    return [];
+  }
+
+  const windows: NormalizedWithMap[] = [];
+  const limit = Math.min(points.length, MAX_BOUNDARY_SPLIT_WINDOWS);
+  for (let p = 0; p < limit; p += 1) {
+    const { collapsedIdx, origStart } = points[p]!;
+    let winStart = Math.max(0, collapsedIdx - 64);
+    while (
+      winStart > 0 &&
+      collapsedIdx - winStart < 128 &&
+      /[A-Za-z0-9_]/.test(collapsedMap.text[winStart - 1]!)
+    ) {
+      winStart -= 1;
+    }
+
+    let winEnd = Math.min(collapsedMap.text.length, collapsedIdx + 384);
+    while (
+      winEnd < collapsedMap.text.length &&
+      winEnd - collapsedIdx < 1024 &&
+      !/[\s\r\n]/.test(collapsedMap.text[winEnd]!)
+    ) {
+      winEnd += 1;
+    }
+
+    const origWinEnd =
+      winEnd >= collapsedMap.text.length
+        ? lineNormalized.length
+        : collapsedMap.origEnds[winEnd - 1]!;
+    const prefixText = collapsedMap.text.slice(winStart, collapsedIdx);
+    const suffixMap = normalizeControlAndAnsiWithMap(
+      lineNormalized.slice(origStart, origWinEnd),
+      true,
+      'scheme-collapsed'
+    );
+
+    const shiftedOrigStarts = suffixMap.origStarts.map((o) => o + origStart);
+    const shiftedOrigEnds = suffixMap.origEnds.map((o) => o + origStart);
+    windows.push({
+      text: `${prefixText} ${suffixMap.text}`,
+      origStarts: [
+        ...collapsedMap.origStarts.slice(winStart, collapsedIdx),
+        origStart,
+        ...shiftedOrigStarts,
+      ],
+      origEnds: [
+        ...collapsedMap.origEnds.slice(winStart, collapsedIdx),
+        origStart,
+        ...shiftedOrigEnds,
+      ],
+      boundaryPoints: [],
+    });
+  }
+
+  return windows;
+}
+
 /**
  * Redacts GitHub token prefixes, authorization/API-key headers, PEM private-key blocks
  * (complete and truncated), JWTs, webhook secrets, AWS/cloud tokens, credentialed database/HTTP
  * URLs, sensitive URL query parameters, structured JSON/YAML/quoted key-value credential
- * assignments, and explicit secret values from strings, logs, or excerpts. Uses both
- * boundary-spaced and collapsed representations when ANSI/invisible characters are present so
- * neither token fusion nor split secrets can evade redaction without relying on allowlists.
+ * assignments, and explicit secret values from strings, logs, or excerpts. Uses boundary-spaced,
+ * collapsed, scheme-collapsed, and token-local boundary-split representations with exact
+ * source-span tracking so neither token fusion nor mixed boundary/interior obfuscation can evade
+ * redaction without relying on allowlists.
  */
 export function redactGitHubSecrets(
   input: string,
@@ -1291,41 +1647,45 @@ export function redactGitHubSecrets(
     return redactNormalizedCore(collapsedMap.text, extraSecrets);
   }
 
-  const redactedSpaced = redactNormalizedCore(spacedMap.text, extraSecrets);
-  const redactedSchemeCollapsed =
+  const spacedRes = redactNormalizedCoreTracked(spacedMap, extraSecrets);
+  const schemeRes =
     schemeCollapsedMap.text === collapsedMap.text
       ? undefined
-      : redactNormalizedCore(schemeCollapsedMap.text, extraSecrets);
-  const redactedCollapsed = redactNormalizedCore(collapsedMap.text, extraSecrets);
+      : redactNormalizedCoreTracked(schemeCollapsedMap, extraSecrets);
+  const collapsedRes = redactNormalizedCoreTracked(collapsedMap, extraSecrets);
+  const boundaryWindows = buildBoundarySplitWindows(lineNormalized, collapsedMap);
+  const boundaryEdits: OrigSpanEdit[] = [];
+  for (const win of boundaryWindows) {
+    const winRes = redactNormalizedCoreTracked(win, extraSecrets);
+    if (winRes.edits.length > 0) {
+      boundaryEdits.push(...winRes.edits);
+    }
+  }
 
-  const spacedChanged = redactedSpaced !== spacedMap.text;
-  const schemeChanged =
-    redactedSchemeCollapsed !== undefined && redactedSchemeCollapsed !== schemeCollapsedMap.text;
-  const collapsedChanged = redactedCollapsed !== collapsedMap.text;
+  const spacedChanged = spacedRes.edits.length > 0;
+  const schemeChanged = schemeRes !== undefined && schemeRes.edits.length > 0;
+  const collapsedChanged = collapsedRes.edits.length > 0;
+  const boundaryChanged = boundaryEdits.length > 0;
 
-  if (!spacedChanged && !schemeChanged && !collapsedChanged) {
+  if (!spacedChanged && !schemeChanged && !collapsedChanged && !boundaryChanged) {
     return collapsedMap.text;
   }
-  if (spacedChanged && !schemeChanged && !collapsedChanged) {
-    return redactedSpaced;
+  if (spacedChanged && !schemeChanged && !collapsedChanged && !boundaryChanged) {
+    return spacedRes.text;
   }
-  if (schemeChanged && !spacedChanged && !collapsedChanged) {
-    return redactedSchemeCollapsed!;
+  if (schemeChanged && !spacedChanged && !collapsedChanged && !boundaryChanged) {
+    return schemeRes!.text;
   }
-  if (collapsedChanged && !spacedChanged && !schemeChanged) {
-    return redactedCollapsed;
+  if (collapsedChanged && !spacedChanged && !schemeChanged && !boundaryChanged) {
+    return collapsedRes.text;
   }
 
-  const edits: OrigSpanEdit[] = [];
-  if (spacedChanged) {
-    edits.push(...extractMappedEdits(spacedMap, redactedSpaced));
-  }
-  if (schemeChanged) {
-    edits.push(...extractMappedEdits(schemeCollapsedMap, redactedSchemeCollapsed!));
-  }
-  if (collapsedChanged) {
-    edits.push(...extractMappedEdits(collapsedMap, redactedCollapsed));
-  }
+  const edits: OrigSpanEdit[] = [
+    ...spacedRes.edits,
+    ...(schemeRes?.edits ?? []),
+    ...collapsedRes.edits,
+    ...boundaryEdits,
+  ];
 
   const allEdits = edits.sort((a, b) => a.start - b.start || b.end - a.end);
 
@@ -1342,7 +1702,14 @@ export function redactGitHubSecrets(
   let rebuilt = '';
   let origCursor = 0;
   for (const edit of merged) {
-    rebuilt += lineNormalized.slice(origCursor, edit.start) + edit.replacement;
+    rebuilt += lineNormalized.slice(origCursor, edit.start);
+    if (
+      edit.replacement.startsWith('[') &&
+      (rebuilt.endsWith(ESC) || rebuilt.endsWith(CSI) || rebuilt.endsWith(OSC))
+    ) {
+      rebuilt = `${rebuilt.slice(0, -1)} `;
+    }
+    rebuilt += edit.replacement;
     origCursor = edit.end;
   }
   rebuilt += lineNormalized.slice(origCursor);
@@ -1361,6 +1728,21 @@ export function redactAndBoundText(
 ): string {
   const redacted = redactGitHubSecrets(input, extraSecrets);
   return sliceUtf16Safely(redacted, maxLength);
+}
+
+/**
+ * Centralized raw-first sanitizer for single-line logs, error messages, and bounded DB fields.
+ * Redacts secrets on the raw input BEFORE collapsing ANSI/control/newline boundaries and
+ * optionally bounding length.
+ */
+export function sanitizeSingleLineSafeText(
+  input: string,
+  maxLength?: number,
+  extraSecrets: ReadonlyArray<string | undefined | null> = []
+): string {
+  const redacted = redactGitHubSecrets(input, extraSecrets);
+  const singleLine = stripAnsiAndUnsafeControls(redacted, { allowNewlinesAndTabs: false });
+  return typeof maxLength === 'number' ? sliceUtf16Safely(singleLine, maxLength) : singleLine;
 }
 
 /**
@@ -1419,8 +1801,8 @@ export function containsSensitiveSecretPattern(value: unknown): boolean {
     return false;
   }
   const lineNormalized = normalizeLineEndings(value, true);
-  const collapsed = normalizeControlAndAnsiWithMap(lineNormalized, true, 'collapsed').text;
-  if (hasSensitivePatternInNormalized(collapsed)) {
+  const collapsedMap = normalizeControlAndAnsiWithMap(lineNormalized, true, 'collapsed');
+  if (hasSensitivePatternInNormalized(collapsedMap.text)) {
     return true;
   }
   const schemeCollapsed = normalizeControlAndAnsiWithMap(
@@ -1428,12 +1810,17 @@ export function containsSensitiveSecretPattern(value: unknown): boolean {
     true,
     'scheme-collapsed'
   ).text;
-  if (schemeCollapsed !== collapsed && hasSensitivePatternInNormalized(schemeCollapsed)) {
+  if (schemeCollapsed !== collapsedMap.text && hasSensitivePatternInNormalized(schemeCollapsed)) {
     return true;
   }
   const spaced = normalizeControlAndAnsiWithMap(lineNormalized, true, 'spaced').text;
-  if (spaced !== collapsed && hasSensitivePatternInNormalized(spaced)) {
+  if (spaced !== collapsedMap.text && hasSensitivePatternInNormalized(spaced)) {
     return true;
+  }
+  for (const win of buildBoundarySplitWindows(lineNormalized, collapsedMap)) {
+    if (hasSensitivePatternInNormalized(win.text)) {
+      return true;
+    }
   }
   return false;
 }

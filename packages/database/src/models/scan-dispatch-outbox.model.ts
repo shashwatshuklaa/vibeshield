@@ -1,7 +1,7 @@
 import { Schema, type HydratedDocument, type Model, type Types } from 'mongoose';
 import { redactMongoUri } from '../connection.js';
 import { getOrCreateModel } from '../utils/normalization.js';
-import { redactAndBoundText, stripAnsiAndUnsafeControls } from '../utils/redaction.js';
+import { sanitizeSingleLineSafeText } from '../utils/redaction.js';
 
 export const MAX_OUTBOX_ATTEMPTS = 25;
 export const MAX_MISSING_JOB_RECOVERY_ATTEMPTS = 5;
@@ -28,11 +28,15 @@ function sanitizeSafeOutboxError(value: unknown): string | null {
   if (value === null || value === undefined || typeof value !== 'string') {
     return null;
   }
-  const clean = stripAnsiAndUnsafeControls(value.trim(), { allowNewlinesAndTabs: false });
-  if (clean.length === 0) {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
     return null;
   }
-  const urlSanitized = clean.replace(/https?:\/\/[^\s"'<>()]+/gi, (matchedUrl) => {
+  const redactedRaw = sanitizeSingleLineSafeText(trimmed);
+  if (redactedRaw.length === 0) {
+    return null;
+  }
+  const urlSanitized = redactedRaw.replace(/https?:\/\/[^\s"'<>()]+/gi, (matchedUrl) => {
     try {
       const parsed = new URL(matchedUrl);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -44,7 +48,7 @@ function sanitizeSafeOutboxError(value: unknown): string | null {
       return '[REDACTED_URL]';
     }
   });
-  return redactAndBoundText(redactMongoUri(urlSanitized), 500);
+  return sanitizeSingleLineSafeText(redactMongoUri(urlSanitized), 500);
 }
 
 export interface ScanDispatchOutboxAttributes {

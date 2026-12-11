@@ -510,6 +510,15 @@ describe('@vibeshield/security-worker Unit Tests', () => {
       expect(logged).not.toContain('synthWorkerOsc123456');
       expect(logged).not.toContain('explicitWorkerSecret999');
       expect(logged).not.toContain('synthJwtSig222');
+
+      logger.error(
+        'customlabel\x1b[31mghp_1234567890abcdef hdr\x1b[31mBearer secret_tok123 conn\x1b[31mAccountKey=supersecretkey123'
+      );
+      expect(errorSpy).toHaveBeenCalledTimes(2);
+      const loggedFusion = String(errorSpy.mock.calls[1]?.[0]);
+      expect(loggedFusion).not.toContain('1234567890abcdef');
+      expect(loggedFusion).not.toContain('secret_tok123');
+      expect(loggedFusion).not.toContain('supersecretkey123');
     });
   });
 });

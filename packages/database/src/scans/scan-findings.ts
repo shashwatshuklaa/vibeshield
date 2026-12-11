@@ -982,11 +982,20 @@ export async function persistScanFindingsWithLease(
 
   try {
     if (externalSession) {
+      if (!externalSession.inTransaction()) {
+        throw new ScanLifecycleError(
+          'persistScanFindingsWithLease requires an active transaction when externalSession is supplied',
+          'TRANSACTION_REQUIRED'
+        );
+      }
       return await execute(externalSession);
     }
     return await runInTransaction(execute);
   } catch (error) {
     if (error instanceof FencedPersistenceConflictError) {
+      if (externalSession && externalSession.inTransaction()) {
+        await externalSession.abortTransaction();
+      }
       return error.outcome;
     }
     throw error;

@@ -5,7 +5,7 @@ import {
   markScanDispatchSucceeded,
   recordScanDispatchFailure,
   redactGitHubSecrets,
-  stripAnsiAndUnsafeControls,
+  sanitizeSingleLineSafeText,
 } from '@vibeshield/database';
 import {
   buildScanDispatchJobOptions,
@@ -104,11 +104,8 @@ const DEFAULT_LOGGER: Required<ScanDispatcherLogger> = {
 
 function sanitizeDispatcherError(error: unknown): string {
   const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
-  const cleanInput = raw ? stripAnsiAndUnsafeControls(raw, { allowNewlinesAndTabs: false }) : error;
-  return stripAnsiAndUnsafeControls(
-    redactGitHubSecrets(formatSafeRedisError(formatSafeError(cleanInput))),
-    { allowNewlinesAndTabs: false }
-  );
+  const preRedacted = raw ? redactGitHubSecrets(raw) : error;
+  return sanitizeSingleLineSafeText(formatSafeRedisError(formatSafeError(preRedacted)));
 }
 
 /**

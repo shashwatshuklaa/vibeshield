@@ -1,7 +1,7 @@
 import { Schema, type HydratedDocument, type Model, type Types } from 'mongoose';
 import { redactMongoUri } from '../connection.js';
 import { getOrCreateModel } from '../utils/normalization.js';
-import { redactAndBoundText, stripAnsiAndUnsafeControls } from '../utils/redaction.js';
+import { sanitizeSingleLineSafeText } from '../utils/redaction.js';
 
 export const WEBHOOK_DELIVERY_OUTCOMES = ['PROCESSING', 'PROCESSED', 'IGNORED', 'FAILED'] as const;
 export type WebhookDeliveryOutcome = (typeof WEBHOOK_DELIVERY_OUTCOMES)[number];
@@ -130,10 +130,7 @@ export const webhookDeliverySchema = new Schema<WebhookDeliveryAttributes>(
       maxlength: [500, 'Webhook error message cannot exceed 500 characters'],
       set: (value: unknown) =>
         typeof value === 'string'
-          ? redactAndBoundText(
-              redactMongoUri(stripAnsiAndUnsafeControls(value, { allowNewlinesAndTabs: false })),
-              500
-            )
+          ? sanitizeSingleLineSafeText(redactMongoUri(sanitizeSingleLineSafeText(value)), 500)
           : value,
       default: null,
     },
