@@ -495,4 +495,46 @@ describe('Scan Outbox Dispatcher Unit Tests', () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(claimPendingDispatch).toHaveBeenCalledTimes(1);
   });
+
+  it('redacts boundary-fusion ANSI/invisible secrets and strips controls in sanitizeDispatcherError', async () => {
+    vi.useRealTimers();
+    const logger = makeLogger();
+    const recordDispatchFailure = vi.fn(async () => makeOutboxRecord({ attempts: 2 }));
+    const dispatcher = createScanOutboxDispatcher({
+      queue: makeQueue({
+        add: vi.fn(async () => {
+          throw new Error(
+            'customlabel\x1b[31mghp_1234567890abcdef\nhdr\x1b[31mBearer secret_tok123\nconn\u200bAccountKey=supersecretkey123'
+          );
+        }),
+      }),
+      config: DEFAULT_CONFIG,
+      findPendingCandidates: vi.fn(async () => [makeOutboxRecord({ scanId: SCAN_ID_1 })]),
+      claimPendingDispatch: vi.fn(async () => ({
+        status: 'CLAIMED' as const,
+        outbox: makeOutboxRecord({ attempts: 1 }),
+        jobId: `scan-${SCAN_ID_1}-1`,
+        claimToken: 'claim_token_err_0123456789abcdef0123456789abcdef',
+        scanMaxAttempts: 3,
+      })),
+      recordDispatchFailure,
+      logger,
+    });
+
+    await dispatcher.pollOnce();
+
+    expect(recordDispatchFailure).toHaveBeenCalledTimes(1);
+    const recordedErr = String(
+      (recordDispatchFailure as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]?.errorMessage
+    );
+    const warned = String((logger.warn as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]);
+    for (const out of [recordedErr, warned]) {
+      expect(out).not.toContain('\n');
+      expect(out).not.toContain('\x1b');
+      expect(out).not.toContain('\u200b');
+      expect(out).not.toContain('1234567890abcdef');
+      expect(out).not.toContain('secret_tok123');
+      expect(out).not.toContain('supersecretkey123');
+    }
+  });
 });

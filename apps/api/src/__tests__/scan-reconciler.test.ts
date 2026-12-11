@@ -779,4 +779,31 @@ describe('Scan Reconciler Unit Tests', () => {
       expect.objectContaining({ scanId: SCAN_ID_2, allowPendingWithAttempts: true })
     );
   });
+
+  it('redacts boundary-fusion ANSI/invisible secrets and strips controls in sanitizeReconcilerError', async () => {
+    vi.useRealTimers();
+    const logger = makeLogger();
+    const reconciler = createScanReconciler(
+      makeBaseDeps({
+        isQueueReady: () => false,
+        findExpiredLeaseCandidates: vi.fn(async () => {
+          throw new Error(
+            'customlabel\x1b[31mghp_1234567890abcdef\nhdr\x1b[31mBearer secret_tok123\nconn\u200bAccountKey=supersecretkey123'
+          );
+        }),
+        logger,
+      })
+    );
+
+    await reconciler.reconcileOnce();
+
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    const logged = String((logger.error as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]);
+    expect(logged).not.toContain('\n');
+    expect(logged).not.toContain('\x1b');
+    expect(logged).not.toContain('\u200b');
+    expect(logged).not.toContain('1234567890abcdef');
+    expect(logged).not.toContain('secret_tok123');
+    expect(logged).not.toContain('supersecretkey123');
+  });
 });

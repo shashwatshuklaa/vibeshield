@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 import {
+  redactGitHubSecrets,
   redactMongoUri,
   sanitizeSingleLineSafeText,
   setScanResolvedCommitWithLease,
@@ -263,7 +264,8 @@ export function toSafeDiagnostic(error: unknown, extraSecrets: Array<string | un
   const urlSanitized = raw.replace(/https?:\/\/[^\s"'<>()]+/gi, (matchedUrl) =>
     sanitizeDiagnosticUrl(matchedUrl)
   );
-  return sanitizeSingleLineSafeText(redactMongoUri(urlSanitized), undefined, extraSecrets);
+  const preRedacted = redactGitHubSecrets(urlSanitized, extraSecrets);
+  return sanitizeSingleLineSafeText(redactMongoUri(preRedacted), undefined, extraSecrets);
 }
 
 /**

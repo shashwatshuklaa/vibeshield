@@ -75,7 +75,7 @@ const SENSITIVE_ASSIGNMENT_KEY_LIST =
   'aws_secret_access_key|aws_session_token|private_key(?:_id)?|client_secret|webhook_secret|signing_secret|api_?key|access_?token|refresh_?token|auth_?token|bearer_?token|secret_?key|proxy[-_]?authorization|authorization|x[-_]api[-_]key|x[-_]auth[-_]token|private[-_]token|password|passwd|pwd|secret|token|credential';
 
 const STRUCTURED_SECRET_ASSIGNMENT_PATTERN = new RegExp(
-  `((?:(["'])(?:${SENSITIVE_ASSIGNMENT_KEY_LIST})\\2|(?<![A-Za-z0-9])(?:${SENSITIVE_ASSIGNMENT_KEY_LIST}))[ \\t]*[:=][ \\t]*)(?:"((?:\\\\.|[^"\\\\\\r\\n])*)"|'((?:\\\\.|[^'\\\\\\r\\n])*)'|(\\[[^\\s'"\`,;}\\]\\)\\r\\n]*\\][^\\s'"\`,;}\\]\\)\\r\\n]*|[^\\s'"\`,;}\\]\\)\\r\\n]+))`,
+  `((?:(["'])(?:${SENSITIVE_ASSIGNMENT_KEY_LIST})\\2|(?<![A-Za-z0-9])(?:${SENSITIVE_ASSIGNMENT_KEY_LIST}))(?:[ \\t]*:[ \\t]*(?:\\n+[ \\t]+)?|[ \\t]*=[ \\t]*))(?:"((?:\\\\.|[^"\\\\\\r\\n])*)"|'((?:\\\\.|[^'\\\\\\r\\n])*)'|(\\[[^\\s'"\`,;}\\]\\)\\r\\n]*\\][^\\s'"\`,;}\\]\\)\\r\\n]*|[^\\s'"\`,;}\\]\\)\\r\\n]+))`,
   'gi'
 );
 
@@ -1073,6 +1073,15 @@ function redactStructuredSecretAssignments(input: string, editsOut?: OrigSpanEdi
         continue;
       }
 
+      if (
+        prefix.includes('\n') &&
+        /^[A-Za-z0-9_.-]+:$/.test(unquotedVal) &&
+        /^(?:[ \t]*\r?\n[ \t]+|[ \t]+)[^\s]/.test(input.slice(matchEnd))
+      ) {
+        STRUCTURED_SECRET_ASSIGNMENT_PATTERN.lastIndex = matchStart + prefix.length;
+        continue;
+      }
+
       if (!isAlreadyRedactedOrSafePlaceholder(unquotedVal)) {
         const replacement = `${prefix}[REDACTED_SECRET]`;
         editsOut?.push({ start: matchStart, end: matchEnd, replacement });
@@ -1552,15 +1561,15 @@ function redactNormalizedCoreTracked(
   return { text: state.text, edits: extractTrackedOrigEdits(state) };
 }
 
-const MAX_BOUNDARY_SPLIT_WINDOWS = 256;
+const MAX_BOUNDARY_SPLIT_WINDOWS = 512;
 
 function buildBoundarySplitWindows(
   lineNormalized: string,
   collapsedMap: NormalizedWithMap
-): NormalizedWithMap[] {
+): { windows: NormalizedWithMap[]; exceededAtOrigStart?: number } {
   const points = collapsedMap.boundaryPoints;
   if (points.length === 0) {
-    return [];
+    return { windows: [] };
   }
 
   const windows: NormalizedWithMap[] = [];
@@ -1614,7 +1623,18 @@ function buildBoundarySplitWindows(
     });
   }
 
-  return windows;
+  let exceededAtOrigStart: number | undefined;
+  if (points.length > MAX_BOUNDARY_SPLIT_WINDOWS) {
+    // Fail closed on unexamined boundary-split tail so > MAX_BOUNDARY_SPLIT_WINDOWS distracting
+    // sequences cannot shield a trailing credential from detection or redaction.
+    let tailStart = points[MAX_BOUNDARY_SPLIT_WINDOWS]!.origStart;
+    while (tailStart > 0 && !/[\s\r\n]/.test(lineNormalized[tailStart - 1]!)) {
+      tailStart -= 1;
+    }
+    exceededAtOrigStart = tailStart;
+  }
+
+  return { windows, exceededAtOrigStart };
 }
 
 /**
@@ -1653,13 +1673,23 @@ export function redactGitHubSecrets(
       ? undefined
       : redactNormalizedCoreTracked(schemeCollapsedMap, extraSecrets);
   const collapsedRes = redactNormalizedCoreTracked(collapsedMap, extraSecrets);
-  const boundaryWindows = buildBoundarySplitWindows(lineNormalized, collapsedMap);
+  const { windows: boundaryWindows, exceededAtOrigStart } = buildBoundarySplitWindows(
+    lineNormalized,
+    collapsedMap
+  );
   const boundaryEdits: OrigSpanEdit[] = [];
   for (const win of boundaryWindows) {
     const winRes = redactNormalizedCoreTracked(win, extraSecrets);
     if (winRes.edits.length > 0) {
       boundaryEdits.push(...winRes.edits);
     }
+  }
+  if (exceededAtOrigStart !== undefined) {
+    boundaryEdits.push({
+      start: exceededAtOrigStart,
+      end: lineNormalized.length,
+      replacement: '[REDACTED]',
+    });
   }
 
   const spacedChanged = spacedRes.edits.length > 0;
@@ -1817,7 +1847,14 @@ export function containsSensitiveSecretPattern(value: unknown): boolean {
   if (spaced !== collapsedMap.text && hasSensitivePatternInNormalized(spaced)) {
     return true;
   }
-  for (const win of buildBoundarySplitWindows(lineNormalized, collapsedMap)) {
+  const { windows: boundaryWindows, exceededAtOrigStart } = buildBoundarySplitWindows(
+    lineNormalized,
+    collapsedMap
+  );
+  if (exceededAtOrigStart !== undefined) {
+    return true;
+  }
+  for (const win of boundaryWindows) {
     if (hasSensitivePatternInNormalized(win.text)) {
       return true;
     }

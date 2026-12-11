@@ -2801,5 +2801,111 @@ describe('Normalized Finding Models, Persistence Validation & IN_PROGRESS Retry 
         expect(containsPlaintextSecretPattern(r1), `fuzz pt iter=${iter} r1=${r1}`).toBe(false);
       }
     });
+
+    it('remediates boundary-window cap bypasses and multiline YAML/config secrets (Task 1.7.3.7.6.4.25)', () => {
+      // 1. Boundary-window cap bypass tests: 255, 256, 257, 300, 510 (total 512), and > 512 (520) distracting boundary points
+      for (const count of [255, 256, 257, 300, 510, 520]) {
+        const distractors = Array.from({ length: count }, () => 'a\x1b[31mb').join(' ');
+        const raw = `${distractors} lbl\x9b31mAcco\x1b[38:2:1:2:3muntKey=fuzzAzureSecret1234`;
+        const tStart = performance.now();
+        expect(containsSensitiveSecretPattern(raw), `boundary count=${count}`).toBe(true);
+        const r1 = redactGitHubSecrets(raw);
+        const r2 = redactGitHubSecrets(r1);
+        const elapsedMs = performance.now() - tStart;
+
+        expect(elapsedMs, `bounded runtime count=${count}`).toBeLessThan(500);
+        expect(r2, `idempotent count=${count}`).toBe(r1);
+        expect(r1, `no leaked secret count=${count}`).not.toContain('fuzzAzureSecret1234');
+        expect(containsSensitiveSecretPattern(r1), `det post count=${count}`).toBe(false);
+        expect(containsPlaintextSecretPattern(r1), `pt post count=${count}`).toBe(false);
+        if (count <= 510) {
+          expect(r1).toContain('lblAcco untKey=[REDACTED_SECRET]');
+        } else {
+          // Beyond MAX_BOUNDARY_SPLIT_WINDOWS (512 total points), unexamined tail fails closed cleanly.
+          expect(r1).toContain('[REDACTED]');
+        }
+      }
+
+      // 2. Multiline YAML/config secret assignments
+      const yamlCases: Array<{
+        name: string;
+        raw: string;
+        expected: string;
+        leaked: string[];
+        preserved?: string[];
+      }> = [
+        {
+          name: 'YAML 2-space indented password',
+          raw: 'password:\n  hunter2',
+          expected: 'password:\n  [REDACTED_SECRET]',
+          leaked: ['hunter2'],
+        },
+        {
+          name: 'YAML 4-space indented api_key',
+          raw: 'api_key:\n    secret_value_123',
+          expected: 'api_key:\n    [REDACTED_SECRET]',
+          leaked: ['secret_value_123'],
+        },
+        {
+          name: 'YAML tab-indented client_secret',
+          raw: 'client_secret:\n\tsecret_value_123',
+          expected: 'client_secret:\n\t[REDACTED_SECRET]',
+          leaked: ['secret_value_123'],
+        },
+        {
+          name: 'YAML quoted multiline secret values',
+          raw: 'password:\n  "quoted_secret_123"\ntoken:\n  \'single_quoted_123\'',
+          expected: 'password:\n  "[REDACTED_SECRET]"\ntoken:\n  \'[REDACTED_SECRET]\'',
+          leaked: ['quoted_secret_123', 'single_quoted_123'],
+        },
+        {
+          name: 'YAML multiple adjacent keys with blank lines and non-secret keys',
+          raw: 'password:\n  hunter2\n\nhost: example.com\nport: 5432\ndb_password:\n  db_secret_999\nregion: us-east-1',
+          expected:
+            'password:\n  [REDACTED_SECRET]\n\nhost: example.com\nport: 5432\ndb_password:\n  [REDACTED_SECRET]\nregion: us-east-1',
+          leaked: ['hunter2', 'db_secret_999'],
+          preserved: ['host: example.com', 'port: 5432', 'region: us-east-1'],
+        },
+        {
+          name: 'YAML nested sensitive mapping key under parent secret key',
+          raw: 'password:\n  db_password:\n    nested_secret_456\nhost: example.com',
+          expected: 'password:\n  db_password:\n    [REDACTED_SECRET]\nhost: example.com',
+          leaked: ['nested_secret_456'],
+          preserved: ['host: example.com'],
+        },
+        {
+          name: 'YAML multiline with mixed ANSI and invisible obfuscation',
+          raw: 'lbl\x1b[31mpass\u200bword:\n  hun\x1b[31mter2',
+          expected: 'lblpassword:\n  [REDACTED_SECRET]',
+          leaked: ['hunter2'],
+        },
+      ];
+
+      for (const yc of yamlCases) {
+        expect(containsSensitiveSecretPattern(yc.raw), yc.name).toBe(true);
+        const r1 = redactGitHubSecrets(yc.raw);
+        const r2 = redactGitHubSecrets(r1);
+        expect(r1, `${yc.name} r1`).toBe(yc.expected);
+        expect(r2, `${yc.name} idempotent`).toBe(r1);
+
+        const ex = sanitizeEvidenceExcerpt(yc.raw, MAX_EVIDENCE_EXCERPT_LENGTH);
+        expect(ex, `${yc.name} excerpt`).toBe(yc.expected);
+        expect(containsSensitiveSecretPattern(ex), `${yc.name} det`).toBe(false);
+        expect(containsPlaintextSecretPattern(ex), `${yc.name} pt`).toBe(false);
+
+        const digest = createHash('sha256').update(ex, 'utf8').digest('hex');
+        const vfDoc = new VulnerabilityFindingModel(
+          makeValidFindingDoc({ evidence: { redactedExcerpt: ex, digestSha256: digest } })
+        );
+        expect(vfDoc.validateSync()).toBeUndefined();
+
+        for (const frag of yc.leaked) {
+          expect(ex).not.toContain(frag);
+        }
+        for (const okPart of yc.preserved ?? []) {
+          expect(ex).toContain(okPart);
+        }
+      }
+    });
   });
 });

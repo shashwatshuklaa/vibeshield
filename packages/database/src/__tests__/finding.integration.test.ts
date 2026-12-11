@@ -3236,6 +3236,56 @@ describe.skipIf(!REPLICA_URI)(
       expect(failRes.status).toBe('UPDATED');
       expect(failRes.scan?.failureMessage).toBe('customlabel [REDACTED_GITHUB_TOKEN]');
       expect(failRes.scan?.failureMessage).not.toContain('1234567890abcdef');
+
+      // Task 1.7.3.7.6.4.25: Multiline YAML/config secrets persist safely within 500-char excerpt bound
+      const { scan: yamlScan, leaseToken: yamlLeaseToken } = await createInProgressScan(t0, {
+        idempotencyKey: 'yaml-cap-seed',
+      });
+      const yamlCapFp = 'b2'.repeat(32);
+      const yamlCapExcerpt = [
+        'password:\n  hunter2',
+        'api_key:\n    secret_value_123',
+        'client_secret:\n\tsecret_value_123',
+        'lbl\x9b31mAcco\x1b[38:2:1:2:3muntKey=fuzzAzureSecret1234',
+        'host: safe.example.com',
+      ].join('\n');
+      const yamlRes = await persistScanFindingsWithLease({
+        scanId: yamlScan.id,
+        organizationId: orgA,
+        projectId: projectA1,
+        leaseToken: yamlLeaseToken,
+        findings: [
+          makeFindingInput({
+            fingerprint: yamlCapFp,
+            evidence: {
+              redactedExcerpt: yamlCapExcerpt,
+              digestSha256: createHash('sha256').update(yamlCapExcerpt, 'utf8').digest('hex'),
+            },
+          }),
+        ] as never,
+        now: t0,
+      });
+      expect(yamlRes.status).toBe('PERSISTED');
+
+      const [vfYaml, occYaml] = await Promise.all([
+        VulnerabilityFindingModel.findOne({
+          organizationId: orgA,
+          projectId: projectA1,
+          branchKey: 'main',
+          fingerprint: yamlCapFp,
+        }).lean(),
+        ScanFindingOccurrenceModel.findOne({
+          organizationId: orgA,
+          scanId: yamlScan.id,
+          fingerprint: yamlCapFp,
+        }).lean(),
+      ]);
+      expect(vfYaml?.evidence?.redactedExcerpt).toBe(occYaml?.evidence?.redactedExcerpt);
+      expect(vfYaml?.evidence?.digestSha256).toBe(occYaml?.evidence?.digestSha256);
+      for (const frag of ['hunter2', 'secret_value_123', 'fuzzAzureSecret1234']) {
+        expect(vfYaml?.evidence?.redactedExcerpt).not.toContain(frag);
+      }
+      expect(vfYaml?.evidence?.redactedExcerpt).toContain('host: safe.example.com');
     });
   }
 );

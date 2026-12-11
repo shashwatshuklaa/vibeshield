@@ -1970,6 +1970,18 @@ describe('Internal Scan Acquisition Authorization & Listener Boundary', () => {
       expect(diagnostic).not.toContain('supersecretsignature999');
       expect(diagnostic).not.toContain('fragsecret');
       expect(diagnostic).not.toContain('lease_tok_12345');
+
+      const fusionRaw =
+        'customlabel\x1b[31mghp_1234567890abcdef\nhdr\x1b[31mBearer secret_tok123\nconn\u200bAccountKey=supersecretkey123';
+      const d1 = toSafeDiagnostic(new Error(fusionRaw), [undefined]);
+      const d2 = toSafeDiagnostic(new Error(d1), [undefined]);
+      expect(d2).toBe(d1);
+      expect(d1).not.toContain('\n');
+      expect(d1).not.toContain('\x1b');
+      expect(d1).not.toContain('\u200b');
+      expect(d1).not.toContain('1234567890abcdef');
+      expect(d1).not.toContain('secret_tok123');
+      expect(d1).not.toContain('supersecretkey123');
     });
 
     it('maps codeload TimeoutError after 200 headers to 504 pre-chunk and terminates cleanly after chunk 1 without emitting trailing JSON', async () => {

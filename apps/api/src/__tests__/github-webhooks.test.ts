@@ -1256,5 +1256,71 @@ describe('GitHub Webhook Verification, Idempotency & Event Processing', () => {
       expect(attempt3.body.duplicate).toBe(true);
       expect(harness.auditLogs).toHaveLength(3);
     });
+
+    it('redacts boundary-fusion ANSI/invisible secrets and webhook secrets in sanitizeErrorText on failDelivery', async () => {
+      const harness = createInMemoryWebhookHarness();
+      const orgId = makeObjectId(790);
+      const inst = harness.seedInstallation({ organizationId: orgId, githubInstallationId: 9012 });
+      harness.seedConnection({
+        organizationId: orgId,
+        projectId: makeObjectId(791),
+        installationRecordId: inst.id,
+        githubInstallationId: 9012,
+        githubRepositoryId: 99002,
+        fullName: 'acme/fusion-test',
+      });
+
+      const failStore: GitHubWebhookStore = {
+        ...harness.store,
+        async withTransaction() {
+          throw new Error(
+            `customlabel\x1b[31mghp_1234567890abcdef\nhdr\x1b[31mBearer secret_tok123\nconn\u200bAccountKey=supersecretkey123 ${CURRENT_WEBHOOK_SECRET}`
+          );
+        },
+      };
+      const failService = createGitHubWebhookService({
+        config: FULL_TEST_GITHUB_CONFIG,
+        store: failStore,
+      });
+      const failApp = createApp({
+        githubConfig: FULL_TEST_GITHUB_CONFIG,
+        webhookService: failService,
+      });
+
+      const body = JSON.stringify({
+        action: 'removed',
+        installation: { id: 9012 },
+        repositories_removed: [
+          {
+            id: 99002,
+            name: 'fusion-test',
+            full_name: 'acme/fusion-test',
+            private: true,
+          },
+        ],
+      });
+      const sig = signPayload(body, CURRENT_WEBHOOK_SECRET);
+
+      const res = await request(failApp)
+        .post('/api/v1/webhooks/github')
+        .set('Content-Type', 'application/json')
+        .set('X-GitHub-Delivery', 'webhook-fusion-err-1')
+        .set('X-GitHub-Event', 'installation_repositories')
+        .set('X-Hub-Signature-256', sig)
+        .send(body);
+      expect(res.status).toBe(500);
+
+      const rec = harness.deliveries.get('webhook-fusion-err-1');
+      expect(rec?.outcome).toBe('FAILED');
+      const errMsg = rec?.errorMessage ?? '';
+      expect(errMsg.length).toBeLessThanOrEqual(500);
+      expect(errMsg).not.toContain('\n');
+      expect(errMsg).not.toContain('\x1b');
+      expect(errMsg).not.toContain('\u200b');
+      expect(errMsg).not.toContain('1234567890abcdef');
+      expect(errMsg).not.toContain('secret_tok123');
+      expect(errMsg).not.toContain('supersecretkey123');
+      expect(errMsg).not.toContain(CURRENT_WEBHOOK_SECRET);
+    });
   });
 });
