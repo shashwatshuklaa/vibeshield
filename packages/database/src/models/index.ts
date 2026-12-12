@@ -186,3 +186,13 @@ export {
   type RemediationSuggestionDocument,
   type AiRemediationAuditLogAttributes,
 } from './ai-remediation.model.js';
+
+export {
+  REMEDIATION_PR_STATUSES,
+  PULL_REQUEST_STATES,
+  RemediationPullRequestModel,
+  type RemediationPrStatus,
+  type PullRequestState,
+  type RemediationPullRequestAttributes,
+  type RemediationPullRequestDocument,
+} from './remediation-pull-request.model.js';

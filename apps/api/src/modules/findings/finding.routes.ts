@@ -12,7 +12,9 @@ export interface FindingRouterDependencies {
   requireOrgMembership: RequestHandler;
   findingService?: FindingService;
   aiRemediationService?: AiRemediationRouterDependencies['aiRemediationService'];
+  remediationPrService?: AiRemediationRouterDependencies['remediationPrService'];
   aiConfig?: AiRemediationRouterDependencies['aiConfig'];
+  githubConfig?: AiRemediationRouterDependencies['githubConfig'];
 }
 
 /**
@@ -53,7 +55,9 @@ export function createFindingRouter(dependencies: FindingRouterDependencies): Ro
     createAiRemediationRouter({
       requireOrgMembership,
       aiRemediationService: dependencies.aiRemediationService,
+      remediationPrService: dependencies.remediationPrService,
       aiConfig: dependencies.aiConfig,
+      githubConfig: dependencies.githubConfig,
     })
   );
 

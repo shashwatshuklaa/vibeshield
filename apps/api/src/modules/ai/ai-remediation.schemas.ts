@@ -37,6 +37,13 @@ export const applyRemediationPatchBodySchema = z
   })
   .strict();
 
+export const createRemediationPrBodySchema = z
+  .object({
+    patchVersion: z.number().int().min(1),
+    baseBranch: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict();
+
 export const aiAnalysisOutputSchema = z.object({
   plainLanguageExplanation: z.string().min(1).max(4000),
   whyItMatters: z.string().min(1).max(2000),

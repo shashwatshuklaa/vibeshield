@@ -1,14 +1,27 @@
 import * as React from 'react';
-import { AlertTriangle, CheckCircle2, Eye, History, Sparkles, Wrench, XCircle } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ExternalLink,
+  Eye,
+  GitPullRequest,
+  History,
+  Sparkles,
+  Wrench,
+  XCircle,
+} from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ErrorState, LoadingState } from '@/components/ui/state-panels';
 import {
   useAnalyzeFindingMutation,
+  useCreateRemediationPrMutation,
   useDecideSuggestionMutation,
   useFindingAiAuditQuery,
   useFindingAnalysisQuery,
+  useFindingGitHubCapabilityQuery,
+  useFindingPullRequestsQuery,
   useFindingSuggestionsQuery,
   useGenerateSuggestionMutation,
   usePatchPreviewQuery,
@@ -57,6 +70,8 @@ export function FindingAiAssistant({
   const [selectedSuggestionId, setSelectedSuggestionId] = React.useState<string | null>(null);
   const [previewEnabled, setPreviewEnabled] = React.useState(false);
   const [reviewNote, setReviewNote] = React.useState('');
+  const [baseBranch, setBaseBranch] = React.useState('');
+  const [confirmCreatePr, setConfirmCreatePr] = React.useState(false);
   const [actionError, setActionError] = React.useState<string | null>(null);
 
   const analysis = analysisQuery.data ?? null;
@@ -72,13 +87,23 @@ export function FindingAiAssistant({
     previewEnabled
   );
   const auditQuery = useFindingAiAuditQuery(organizationId, projectId, findingId);
+  const capabilityQuery = useFindingGitHubCapabilityQuery(organizationId, projectId, findingId);
+  const pullRequestsQuery = useFindingPullRequestsQuery(organizationId, projectId, findingId);
+  const createPrMutation = useCreateRemediationPrMutation(organizationId, projectId, findingId);
 
   React.useEffect(() => {
     setSelectedSuggestionId(null);
     setPreviewEnabled(false);
     setReviewNote('');
+    setConfirmCreatePr(false);
     setActionError(null);
   }, [findingId]);
+
+  React.useEffect(() => {
+    if (capabilityQuery.data?.defaultBranch && !baseBranch) {
+      setBaseBranch(capabilityQuery.data.defaultBranch);
+    }
+  }, [capabilityQuery.data?.defaultBranch, baseBranch]);
 
   React.useEffect(() => {
     setPreviewEnabled(false);
@@ -518,11 +543,144 @@ export function FindingAiAssistant({
                     </div>
                   </div>
                 ) : null}
+
+                {allowTriage && activeSuggestion.status === 'APPROVED' ? (
+                  <div className="flex flex-col gap-2 border-t border-zinc-800 pt-2.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-zinc-200">
+                      <span className="inline-flex items-center gap-1.5">
+                        <GitPullRequest
+                          className="h-3.5 w-3.5 text-emerald-400"
+                          aria-hidden="true"
+                        />
+                        GitHub Remediation Branch & Pull Request (Patch v
+                        {activeSuggestion.approvedPatchVersion ?? activeSuggestion.patchVersion})
+                      </span>
+                      <Badge variant={capabilityQuery.data?.writeSupported ? 'success' : 'neutral'}>
+                        {capabilityQuery.data?.writeSupported ? 'WRITE READY' : 'READ-ONLY'}
+                      </Badge>
+                    </div>
+                    {capabilityQuery.isLoading ? (
+                      <span className="text-[11px] text-zinc-500">
+                        Verifying GitHub installation permissions...
+                      </span>
+                    ) : capabilityQuery.data?.writeSupported ? (
+                      <>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Input
+                            aria-label="Target base branch"
+                            value={baseBranch}
+                            onChange={(e) => setBaseBranch(e.target.value)}
+                            placeholder={capabilityQuery.data.defaultBranch ?? 'main'}
+                            className="h-8 w-44 text-xs"
+                          />
+                          <Button
+                            size="sm"
+                            disabled={!confirmCreatePr || createPrMutation.isPending}
+                            onClick={() => {
+                              setActionError(null);
+                              void createPrMutation
+                                .mutateAsync({
+                                  suggestionId: activeSuggestion.id,
+                                  patchVersion:
+                                    activeSuggestion.approvedPatchVersion ??
+                                    activeSuggestion.patchVersion,
+                                  ...(baseBranch.trim() ? { baseBranch: baseBranch.trim() } : {}),
+                                })
+                                .then(() => setConfirmCreatePr(false))
+                                .catch((err) =>
+                                  setActionError(
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Failed to create remediation pull request.'
+                                  )
+                                );
+                            }}
+                          >
+                            <GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />
+                            {createPrMutation.isPending
+                              ? 'Creating Branch & PR...'
+                              : 'Create Remediation PR'}
+                          </Button>
+                        </div>
+                        <label className="flex items-center gap-2 text-[11px] text-zinc-400">
+                          <input
+                            type="checkbox"
+                            checked={confirmCreatePr}
+                            onChange={(e) => setConfirmCreatePr(e.target.checked)}
+                          />
+                          Confirm creating a dedicated remediation branch and PR (never auto-merged;
+                          finding stays OPEN until re-scanned).
+                        </label>
+                      </>
+                    ) : (
+                      <p className="text-[11px] text-zinc-400">
+                        {capabilityQuery.data?.reason ??
+                          'GitHub write permissions (contents: write, pull_requests: write) are required. An Organization Owner or Admin can upgrade permissions in Integrations.'}
+                      </p>
+                    )}
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </>
         )}
       </div>
+
+      {/* Remediation Pull Requests */}
+      {pullRequestsQuery.data && pullRequestsQuery.data.length > 0 ? (
+        <div className="flex flex-col gap-2 border-t border-zinc-800/80 pt-3">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+            <GitPullRequest className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+            Remediation Pull Requests ({pullRequestsQuery.data.length})
+          </div>
+          <ul className="flex flex-col gap-1.5 text-[11px]">
+            {pullRequestsQuery.data.map((pr) => (
+              <li
+                key={pr.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-800 bg-zinc-950/60 px-2.5 py-2"
+              >
+                <div>
+                  <div className="font-mono text-zinc-200">
+                    {pr.remediationBranch} → {pr.baseBranch} (v{pr.approvedPatchVersion})
+                  </div>
+                  <div className="text-zinc-500">
+                    {pr.commitSha ? `Commit ${pr.commitSha.slice(0, 8)}` : pr.status}
+                    {pr.failureMessage ? ` · ${pr.failureMessage}` : ''}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Badge
+                    variant={
+                      pr.pullRequestState === 'MERGED'
+                        ? 'success'
+                        : pr.status === 'FAILED'
+                          ? 'danger'
+                          : 'info'
+                    }
+                  >
+                    {pr.pullRequestState ?? pr.status}
+                  </Badge>
+                  {pr.pullRequestUrl ? (
+                    <a
+                      href={pr.pullRequestUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-emerald-400 hover:underline"
+                    >
+                      PR #{pr.pullRequestNumber}
+                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    </a>
+                  ) : null}
+                </div>
+              </li>
+            ))}
+          </ul>
+          <p className="text-[11px] text-zinc-500">
+            A merged remediation PR does not automatically mark the finding RESOLVED; run a new
+            security scan to verify remediation.
+          </p>
+        </div>
+      ) : null}
 
       {/* Audit History */}
       {auditQuery.data && auditQuery.data.length > 0 ? (

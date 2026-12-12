@@ -21,6 +21,7 @@ export interface ProjectRouterDependencies {
   scanCreateRateLimiter?: RequestHandler;
   findingService?: FindingRouterDependencies['findingService'];
   aiRemediationService?: FindingRouterDependencies['aiRemediationService'];
+  remediationPrService?: FindingRouterDependencies['remediationPrService'];
   aiConfig?: FindingRouterDependencies['aiConfig'];
 }
 
@@ -119,7 +120,9 @@ export function createProjectRouter(dependencies: ProjectRouterDependencies): Ro
       requireOrgMembership,
       findingService: dependencies.findingService,
       aiRemediationService: dependencies.aiRemediationService,
+      remediationPrService: dependencies.remediationPrService,
       aiConfig: dependencies.aiConfig,
+      githubConfig: dependencies.githubConfig,
     })
   );
 

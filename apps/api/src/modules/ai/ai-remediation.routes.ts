@@ -3,19 +3,23 @@ import { requireOrganizationPermission } from '../../middlewares/authorize-organ
 import { AuthError } from '../auth/auth.types.js';
 import { OrganizationPermission } from '../organizations/organization.permissions.js';
 import { OrganizationError } from '../organizations/organization.types.js';
-import type { AiRuntimeConfig } from '../../config/env.js';
+import type { AiRuntimeConfig, GitHubRuntimeConfig } from '../../config/env.js';
 import {
   applyRemediationPatchBodySchema,
+  createRemediationPrBodySchema,
   decideRemediationSuggestionBodySchema,
   requestAiAnalysisBodySchema,
   requestRemediationSuggestionBodySchema,
 } from './ai-remediation.schemas.js';
 import { createAiRemediationService, type AiRemediationService } from './ai-remediation.service.js';
+import { createRemediationPrService, type RemediationPrService } from './remediation-pr.service.js';
 
 export interface AiRemediationRouterDependencies {
   requireOrgMembership: RequestHandler;
   aiRemediationService?: AiRemediationService;
+  remediationPrService?: RemediationPrService;
   aiConfig?: AiRuntimeConfig | null;
+  githubConfig?: GitHubRuntimeConfig | null;
 }
 
 function getParam(req: Request, key: string): string {
@@ -33,6 +37,9 @@ export function createAiRemediationRouter(dependencies: AiRemediationRouterDepen
   const service =
     dependencies.aiRemediationService ??
     createAiRemediationService({ config: dependencies.aiConfig ?? null });
+  const prService =
+    dependencies.remediationPrService ??
+    createRemediationPrService({ githubConfig: dependencies.githubConfig ?? null });
 
   router.get(
     '/analysis/latest',
@@ -262,6 +269,81 @@ export function createAiRemediationRouter(dependencies: AiRemediationRouterDepen
           findingId: getParam(req, 'findingId'),
         });
         res.status(200).json({ events });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get(
+    '/github-capability',
+    requireOrgMembership,
+    requireOrganizationPermission(OrganizationPermission.FINDING_READ),
+    async (req, res, next) => {
+      try {
+        if (!req.organizationAuth) {
+          next(new OrganizationError(404, 'ORGANIZATION_NOT_FOUND', 'Organization not found'));
+          return;
+        }
+        const capability = await prService.getGitHubCapability({
+          organizationId: req.organizationAuth.organization.id,
+          projectId: getParam(req, 'projectId'),
+          findingId: getParam(req, 'findingId'),
+        });
+        res.status(200).json({ capability });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get(
+    '/pull-requests',
+    requireOrgMembership,
+    requireOrganizationPermission(OrganizationPermission.FINDING_READ),
+    async (req, res, next) => {
+      try {
+        if (!req.organizationAuth) {
+          next(new OrganizationError(404, 'ORGANIZATION_NOT_FOUND', 'Organization not found'));
+          return;
+        }
+        const pullRequests = await prService.listPullRequests({
+          organizationId: req.organizationAuth.organization.id,
+          projectId: getParam(req, 'projectId'),
+          findingId: getParam(req, 'findingId'),
+        });
+        res.status(200).json({ pullRequests });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    '/suggestions/:suggestionId/create-pr',
+    requireOrgMembership,
+    requireOrganizationPermission(OrganizationPermission.FINDING_TRIAGE),
+    async (req, res, next) => {
+      try {
+        if (!req.auth) {
+          next(new AuthError(401, 'UNAUTHORIZED', 'Authentication required'));
+          return;
+        }
+        if (!req.organizationAuth) {
+          next(new OrganizationError(404, 'ORGANIZATION_NOT_FOUND', 'Organization not found'));
+          return;
+        }
+        const body = createRemediationPrBodySchema.parse(req.body);
+        const result = await prService.createRemediationPullRequest({
+          actorUserId: req.auth.user.id,
+          organizationId: req.organizationAuth.organization.id,
+          projectId: getParam(req, 'projectId'),
+          findingId: getParam(req, 'findingId'),
+          suggestionId: getParam(req, 'suggestionId'),
+          patchVersion: body.patchVersion,
+          baseBranch: body.baseBranch,
+        });
+        res.status(result.created ? 201 : 200).json(result);
       } catch (err) {
         next(err);
       }

@@ -6,10 +6,14 @@ import {
   GitHubError,
   type CreateRepositoryAcquisitionTokenInput,
   type DiscoveredUserGitHubInstallation,
+  type GitHubBranchHead,
+  type GitHubCreatedPullRequest,
+  type GitHubFileContent,
   type GitHubTarballStreamHandle,
   type OpenRepositoryTarballStreamInput,
   type PublicGitHubRepository,
   type RepositoryAcquisitionToken,
+  type RepositoryRemediationToken,
   type ResolveGitHubCommitInput,
   type RevokeInstallationTokenResult,
 } from './github.types.js';
@@ -27,6 +31,12 @@ const MAX_INSTALLATION_REPOSITORY_PAGES = 20;
 const FULL_COMMIT_SHA_REGEX = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i;
 const SAFE_GITHUB_SEGMENT_REGEX = /^[A-Za-z0-9._-]+$/;
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
+function assertSafePathSegment(value: string, label: string): void {
+  if (!SAFE_GITHUB_SEGMENT_REGEX.test(value) || value === '.' || value === '..') {
+    throw new GitHubError(400, 'INVALID_GITHUB_PATH', `Invalid GitHub ${label}`);
+  }
+}
 
 function toPublicGitHubRepository(
   repo: z.infer<typeof gitHubRepositorySchema>
@@ -204,6 +214,57 @@ export interface GitHubClient {
   openRepositoryTarballStream(
     input: OpenRepositoryTarballStreamInput
   ): Promise<GitHubTarballStreamHandle>;
+  /**
+   * Mints a strictly bounded, single-repository remediation token with `contents: write`
+   * and `pull_requests: write` permissions. Used only for human-approved remediation PRs.
+   */
+  createRepositoryRemediationToken?(
+    input: CreateRepositoryAcquisitionTokenInput
+  ): Promise<RepositoryRemediationToken>;
+  getBranchHead?(input: {
+    token: string;
+    owner: string;
+    repo: string;
+    branch: string;
+  }): Promise<GitHubBranchHead>;
+  getFileContentAtRef?(input: {
+    token: string;
+    owner: string;
+    repo: string;
+    filePath: string;
+    ref: string;
+  }): Promise<GitHubFileContent>;
+  createBranchRef?(input: {
+    token: string;
+    owner: string;
+    repo: string;
+    newBranch: string;
+    baseCommitSha: string;
+  }): Promise<void>;
+  createRemediationCommit?(input: {
+    token: string;
+    owner: string;
+    repo: string;
+    branch: string;
+    baseCommitSha: string;
+    files: Array<{ filePath: string; newContentUtf8: string }>;
+    message: string;
+  }): Promise<string>;
+  createPullRequest?(input: {
+    token: string;
+    owner: string;
+    repo: string;
+    title: string;
+    body: string;
+    headBranch: string;
+    baseBranch: string;
+  }): Promise<GitHubCreatedPullRequest>;
+  getPullRequest?(input: {
+    token: string;
+    owner: string;
+    repo: string;
+    pullNumber: number;
+  }): Promise<GitHubCreatedPullRequest>;
 }
 
 export interface CreateGitHubClientOptions {
@@ -1438,6 +1499,327 @@ export function createGitHubClient(options: CreateGitHubClientOptions): GitHubCl
       return {
         body: finalResponse.body,
         declaredContentLength,
+      };
+    },
+
+    async createRepositoryRemediationToken(
+      input: CreateRepositoryAcquisitionTokenInput
+    ): Promise<RepositoryRemediationToken> {
+      if (!Number.isSafeInteger(input.installationId) || input.installationId < 1) {
+        throw new GitHubError(
+          400,
+          'INVALID_INSTALLATION_ID',
+          'GitHub installation ID must be a valid positive integer'
+        );
+      }
+      if (!Number.isSafeInteger(input.githubRepositoryId) || input.githubRepositoryId < 1) {
+        throw new GitHubError(
+          400,
+          'INVALID_REPOSITORY_ID',
+          'GitHub repository ID must be a valid positive integer'
+        );
+      }
+
+      const appJwt = createGitHubAppJwt({
+        appId: config.appId,
+        privateKeyPem: config.privateKeyPem,
+        now,
+      });
+
+      const { data } = await requestGitHubApi(
+        `${apiBaseUrl}/app/installations/${input.installationId}/access_tokens`,
+        {
+          method: 'POST',
+          redirect: 'error',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            repository_ids: [input.githubRepositoryId],
+            permissions: {
+              contents: 'write',
+              pull_requests: 'write',
+            },
+          }),
+        },
+        repositoryAcquisitionTokenResponseSchema,
+        {
+          bearerToken: appJwt,
+          notFoundCode: 'GITHUB_INSTALLATION_NOT_FOUND',
+          notFoundMessage: 'GitHub App installation or repository was not found',
+          forbiddenCode: 'GITHUB_WRITE_PERMISSION_MISSING',
+          forbiddenMessage:
+            'GitHub installation lacks write permissions (contents: write, pull_requests: write)',
+        }
+      );
+
+      const expiresAt = new Date(data.expires_at);
+      if (Number.isNaN(expiresAt.getTime()) || expiresAt.getTime() <= now().getTime()) {
+        throw new GitHubError(
+          502,
+          'INVALID_GITHUB_RESPONSE',
+          'GitHub returned an invalid or already-expired remediation token timestamp'
+        );
+      }
+
+      if (data.repositories.length !== 1 || data.repositories[0]?.id !== input.githubRepositoryId) {
+        throw new GitHubError(
+          502,
+          'GITHUB_TOKEN_SCOPE_MISMATCH',
+          'GitHub returned a remediation token with missing or unexpected repository scope'
+        );
+      }
+
+      if (data.permissions.contents !== 'write' || data.permissions.pull_requests !== 'write') {
+        throw new GitHubError(
+          403,
+          'GITHUB_WRITE_PERMISSION_MISSING',
+          'GitHub installation did not grant contents:write and pull_requests:write permissions'
+        );
+      }
+
+      return {
+        token: data.token,
+        expiresAt,
+        installationId: input.installationId,
+        githubRepositoryId: input.githubRepositoryId,
+        permissions: {
+          contents: 'write',
+          pull_requests: 'write',
+          ...(data.permissions.metadata === 'read' ? { metadata: 'read' as const } : {}),
+        },
+      };
+    },
+
+    async getBranchHead(input): Promise<GitHubBranchHead> {
+      assertSafePathSegment(input.owner, 'owner');
+      assertSafePathSegment(input.repo, 'repo');
+      const encodedBranch = input.branch.split('/').map(encodeURIComponent).join('/');
+      const schema = z.object({
+        ref: z.string().min(1),
+        object: z.object({ sha: z.string().regex(FULL_COMMIT_SHA_REGEX) }),
+      });
+      const { data } = await requestGitHubApi(
+        `${apiBaseUrl}/repos/${input.owner}/${input.repo}/git/ref/heads/${encodedBranch}`,
+        { method: 'GET', redirect: 'error' },
+        schema,
+        {
+          bearerToken: input.token,
+          notFoundCode: 'GITHUB_BRANCH_NOT_FOUND',
+          notFoundMessage: `Base branch "${input.branch}" was not found`,
+          forbiddenCode: 'GITHUB_FORBIDDEN',
+          forbiddenMessage: 'GitHub denied reading base branch reference',
+        }
+      );
+      return { ref: data.ref, commitSha: data.object.sha };
+    },
+
+    async getFileContentAtRef(input): Promise<GitHubFileContent> {
+      assertSafePathSegment(input.owner, 'owner');
+      assertSafePathSegment(input.repo, 'repo');
+      const encodedPath = input.filePath.split('/').map(encodeURIComponent).join('/');
+      const schema = z.object({
+        type: z.literal('file'),
+        sha: z.string().min(1),
+        encoding: z.literal('base64'),
+        content: z.string(),
+      });
+      const { data } = await requestGitHubApi(
+        `${apiBaseUrl}/repos/${input.owner}/${input.repo}/contents/${encodedPath}?ref=${encodeURIComponent(input.ref)}`,
+        { method: 'GET', redirect: 'error' },
+        schema,
+        {
+          bearerToken: input.token,
+          notFoundCode: 'GITHUB_FILE_NOT_FOUND',
+          notFoundMessage: `File "${input.filePath}" was not found on branch "${input.ref}"`,
+          forbiddenCode: 'GITHUB_FORBIDDEN',
+          forbiddenMessage: 'GitHub denied reading repository file contents',
+        }
+      );
+      const contentUtf8 = Buffer.from(data.content.replace(/\s+/g, ''), 'base64').toString('utf8');
+      return { filePath: input.filePath, gitBlobSha: data.sha, contentUtf8 };
+    },
+
+    async createBranchRef(input): Promise<void> {
+      assertSafePathSegment(input.owner, 'owner');
+      assertSafePathSegment(input.repo, 'repo');
+      const schema = z.object({ ref: z.string().min(1) });
+      await requestGitHubApi(
+        `${apiBaseUrl}/repos/${input.owner}/${input.repo}/git/refs`,
+        {
+          method: 'POST',
+          redirect: 'error',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ref: `refs/heads/${input.newBranch}`,
+            sha: input.baseCommitSha,
+          }),
+        },
+        schema,
+        {
+          bearerToken: input.token,
+          notFoundCode: 'GITHUB_REPOSITORY_NOT_FOUND',
+          notFoundMessage: 'Target repository was not found',
+          forbiddenCode: 'GITHUB_WRITE_PERMISSION_MISSING',
+          forbiddenMessage: 'GitHub denied creating remediation branch',
+        }
+      );
+    },
+
+    async createRemediationCommit(input): Promise<string> {
+      assertSafePathSegment(input.owner, 'owner');
+      assertSafePathSegment(input.repo, 'repo');
+
+      const commitSchema = z.object({
+        sha: z.string().regex(FULL_COMMIT_SHA_REGEX),
+        tree: z.object({ sha: z.string().min(1) }),
+      });
+      const { data: baseCommit } = await requestGitHubApi(
+        `${apiBaseUrl}/repos/${input.owner}/${input.repo}/git/commits/${input.baseCommitSha}`,
+        { method: 'GET', redirect: 'error' },
+        commitSchema,
+        {
+          bearerToken: input.token,
+          notFoundCode: 'GITHUB_COMMIT_NOT_FOUND',
+          notFoundMessage: 'Base commit was not found',
+          forbiddenCode: 'GITHUB_FORBIDDEN',
+          forbiddenMessage: 'GitHub denied reading base commit',
+        }
+      );
+
+      const treeSchema = z.object({ sha: z.string().min(1) });
+      const { data: createdTree } = await requestGitHubApi(
+        `${apiBaseUrl}/repos/${input.owner}/${input.repo}/git/trees`,
+        {
+          method: 'POST',
+          redirect: 'error',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            base_tree: baseCommit.tree.sha,
+            tree: input.files.map((f) => ({
+              path: f.filePath,
+              mode: '100644',
+              type: 'blob',
+              content: f.newContentUtf8,
+            })),
+          }),
+        },
+        treeSchema,
+        {
+          bearerToken: input.token,
+          notFoundCode: 'GITHUB_REPOSITORY_NOT_FOUND',
+          notFoundMessage: 'Target repository was not found',
+          forbiddenCode: 'GITHUB_WRITE_PERMISSION_MISSING',
+          forbiddenMessage: 'GitHub denied creating Git tree',
+        }
+      );
+
+      const { data: newCommit } = await requestGitHubApi(
+        `${apiBaseUrl}/repos/${input.owner}/${input.repo}/git/commits`,
+        {
+          method: 'POST',
+          redirect: 'error',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: input.message,
+            tree: createdTree.sha,
+            parents: [input.baseCommitSha],
+          }),
+        },
+        commitSchema,
+        {
+          bearerToken: input.token,
+          notFoundCode: 'GITHUB_REPOSITORY_NOT_FOUND',
+          notFoundMessage: 'Target repository was not found',
+          forbiddenCode: 'GITHUB_WRITE_PERMISSION_MISSING',
+          forbiddenMessage: 'GitHub denied creating remediation commit',
+        }
+      );
+
+      const encodedBranch = input.branch.split('/').map(encodeURIComponent).join('/');
+      const refSchema = z.object({ ref: z.string().min(1) });
+      await requestGitHubApi(
+        `${apiBaseUrl}/repos/${input.owner}/${input.repo}/git/refs/heads/${encodedBranch}`,
+        {
+          method: 'PATCH',
+          redirect: 'error',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sha: newCommit.sha, force: false }),
+        },
+        refSchema,
+        {
+          bearerToken: input.token,
+          notFoundCode: 'GITHUB_BRANCH_NOT_FOUND',
+          notFoundMessage: 'Remediation branch was not found',
+          forbiddenCode: 'GITHUB_WRITE_PERMISSION_MISSING',
+          forbiddenMessage: 'GitHub denied advancing remediation branch',
+        }
+      );
+
+      return newCommit.sha;
+    },
+
+    async createPullRequest(input): Promise<GitHubCreatedPullRequest> {
+      assertSafePathSegment(input.owner, 'owner');
+      assertSafePathSegment(input.repo, 'repo');
+      const prSchema = z.object({
+        number: z.number().int().min(1),
+        html_url: z.string().url(),
+        state: z.enum(['open', 'closed']),
+        merged: z.boolean().optional(),
+      });
+      const { data } = await requestGitHubApi(
+        `${apiBaseUrl}/repos/${input.owner}/${input.repo}/pulls`,
+        {
+          method: 'POST',
+          redirect: 'error',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: input.title,
+            body: input.body,
+            head: input.headBranch,
+            base: input.baseBranch,
+          }),
+        },
+        prSchema,
+        {
+          bearerToken: input.token,
+          notFoundCode: 'GITHUB_REPOSITORY_NOT_FOUND',
+          notFoundMessage: 'Target repository was not found',
+          forbiddenCode: 'GITHUB_WRITE_PERMISSION_MISSING',
+          forbiddenMessage: 'GitHub denied creating remediation pull request',
+        }
+      );
+      return {
+        number: data.number,
+        htmlUrl: data.html_url,
+        state: data.merged ? 'MERGED' : data.state === 'open' ? 'OPEN' : 'CLOSED',
+      };
+    },
+
+    async getPullRequest(input): Promise<GitHubCreatedPullRequest> {
+      assertSafePathSegment(input.owner, 'owner');
+      assertSafePathSegment(input.repo, 'repo');
+      const prSchema = z.object({
+        number: z.number().int().min(1),
+        html_url: z.string().url(),
+        state: z.enum(['open', 'closed']),
+        merged: z.boolean().optional(),
+      });
+      const { data } = await requestGitHubApi(
+        `${apiBaseUrl}/repos/${input.owner}/${input.repo}/pulls/${input.pullNumber}`,
+        { method: 'GET', redirect: 'error' },
+        prSchema,
+        {
+          bearerToken: input.token,
+          notFoundCode: 'GITHUB_PR_NOT_FOUND',
+          notFoundMessage: 'Pull request was not found',
+          forbiddenCode: 'GITHUB_FORBIDDEN',
+          forbiddenMessage: 'GitHub denied reading pull request',
+        }
+      );
+      return {
+        number: data.number,
+        htmlUrl: data.html_url,
+        state: data.merged ? 'MERGED' : data.state === 'open' ? 'OPEN' : 'CLOSED',
       };
     },
   };

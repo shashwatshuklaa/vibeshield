@@ -110,15 +110,18 @@ function createFindingsAiMockFetch(options: {
   initialAnalysis?: PublicVulnerabilityAnalysis | null;
   initialSuggestions?: PublicRemediationSuggestion[];
   failAnalyze?: boolean;
+  writeSupported?: boolean;
 }) {
   const {
     role = 'MEMBER',
     initialAnalysis = null,
     initialSuggestions = [],
     failAnalyze = false,
+    writeSupported = false,
   } = options;
   let savedAnalysis = initialAnalysis;
   let savedSuggestions = [...initialSuggestions];
+  let savedPrs: Array<Record<string, unknown>> = [];
 
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString();
@@ -164,6 +167,64 @@ function createFindingsAiMockFetch(options: {
       }
       savedAnalysis = makeAnalysis();
       return new Response(JSON.stringify({ analysis: savedAnalysis }), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (url.includes('/ai/github-capability')) {
+      return new Response(
+        JSON.stringify({
+          capability: {
+            connected: true,
+            writeSupported,
+            grantedPermissions: writeSupported
+              ? { contents: 'write', pull_requests: 'write' }
+              : { contents: 'read' },
+            repositoryFullName: 'acme/checkout-api',
+            defaultBranch: 'main',
+            installationRecordId: 'inst-1',
+            reason: writeSupported
+              ? 'GitHub App write permissions verified.'
+              : 'GitHub App installation is currently read-only.',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('/ai/pull-requests')) {
+      return new Response(JSON.stringify({ pullRequests: savedPrs }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (url.includes('/ai/suggestions/sug-1/create-pr') && method === 'POST') {
+      const pr = {
+        id: 'pr-1',
+        organizationId: 'org-1',
+        projectId: 'proj-1',
+        findingId: 'find-1',
+        suggestionId: 'sug-1',
+        approvedPatchVersion: 1,
+        repositoryFullName: 'acme/checkout-api',
+        baseBranch: 'main',
+        remediationBranch: 'vibeshield/remediate-find-1-v1-sug-1',
+        baseCommitSha: 'a'.repeat(40),
+        commitSha: 'b'.repeat(40),
+        pullRequestNumber: 42,
+        pullRequestUrl: 'https://github.com/acme/checkout-api/pull/42',
+        pullRequestState: 'OPEN',
+        status: 'PR_OPENED',
+        failureCode: null,
+        failureMessage: null,
+        initiatedByUserId: 'u1',
+        createdAt: '2026-12-11T00:08:00Z',
+        updatedAt: '2026-12-11T00:08:00Z',
+      };
+      savedPrs = [pr];
+      return new Response(JSON.stringify({ pullRequest: pr, created: true }), {
         status: 201,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -453,5 +514,48 @@ describe('AI-Assisted Vulnerability Analysis & Remediation UI (Task 109)', () =>
     expect(screen.queryByRole('button', { name: /Analyze Finding/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Suggest Remediation/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Approve Suggestion/i })).not.toBeInTheDocument();
+  });
+
+  it('shows read-only warning when GitHub write permissions are absent and creates PR when write-enabled and confirmed', async () => {
+    vi.stubGlobal(
+      'fetch',
+      createFindingsAiMockFetch({
+        role: 'MEMBER',
+        writeSupported: false,
+        initialSuggestions: [makeSuggestion({ status: 'APPROVED', approvedPatchVersion: 1 })],
+      })
+    );
+
+    renderFindings();
+    fireEvent.click(await screen.findByRole('button', { name: /SQL Injection/i }));
+    expect(
+      await screen.findByText(/GitHub App installation is currently read-only\./i)
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /Create Remediation PR/i })
+    ).not.toBeInTheDocument();
+
+    cleanup();
+    vi.stubGlobal(
+      'fetch',
+      createFindingsAiMockFetch({
+        role: 'MEMBER',
+        writeSupported: true,
+        initialSuggestions: [makeSuggestion({ status: 'APPROVED', approvedPatchVersion: 1 })],
+      })
+    );
+
+    renderFindings();
+    fireEvent.click(await screen.findByRole('button', { name: /SQL Injection/i }));
+    const createBtn = await screen.findByRole('button', { name: /Create Remediation PR/i });
+    expect(createBtn).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('checkbox'));
+    expect(createBtn).toBeEnabled();
+    fireEvent.click(createBtn);
+
+    expect(await screen.findByText(/PR #42/i)).toBeInTheDocument();
+    expect(screen.getByText(/vibeshield\/remediate-find-1-v1-sug-1 → main/i)).toBeInTheDocument();
+    expect(screen.getAllByText('OPEN').length).toBeGreaterThan(0);
   });
 });

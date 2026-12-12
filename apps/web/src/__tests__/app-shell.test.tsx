@@ -242,6 +242,30 @@ function createMockFetch(role: 'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER' = 'MEMBER
       });
     }
 
+    if (url.includes('/ai/github-capability')) {
+      return new Response(
+        JSON.stringify({
+          capability: {
+            connected: false,
+            writeSupported: false,
+            grantedPermissions: {},
+            repositoryFullName: null,
+            defaultBranch: null,
+            installationRecordId: null,
+            reason: 'No GitHub repository connected.',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('/ai/pull-requests')) {
+      return new Response(JSON.stringify({ pullRequests: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
     if (url.includes('/ai/audit')) {
       return new Response(JSON.stringify({ events: [] }), {
         status: 200,

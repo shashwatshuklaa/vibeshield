@@ -204,6 +204,7 @@ export interface GitHubInstallationView {
   accountLogin: string;
   accountType: string;
   repositorySelection: 'all' | 'selected';
+  grantedPermissions?: Record<string, string>;
   status: string;
   suspendedAt: string | null;
   revokedAt: string | null;
@@ -411,6 +412,45 @@ export interface PublicAiAuditLogEntry {
   action: string;
   metadata: Record<string, unknown>;
   createdAt: string;
+}
+
+export interface GitHubRemediationCapability {
+  connected: boolean;
+  writeSupported: boolean;
+  grantedPermissions: Record<string, string>;
+  repositoryFullName: string | null;
+  defaultBranch: string | null;
+  installationRecordId: string | null;
+  reason: string;
+}
+
+export interface PublicRemediationPullRequest {
+  id: string;
+  organizationId: string;
+  projectId: string;
+  findingId: string;
+  suggestionId: string;
+  approvedPatchVersion: number;
+  repositoryFullName: string;
+  baseBranch: string;
+  remediationBranch: string;
+  baseCommitSha: string | null;
+  commitSha: string | null;
+  pullRequestNumber: number | null;
+  pullRequestUrl: string | null;
+  pullRequestState: 'OPEN' | 'CLOSED' | 'MERGED' | null;
+  status: 'BRANCH_CREATED' | 'COMMIT_CREATED' | 'PR_OPENED' | 'FAILED';
+  failureCode: string | null;
+  failureMessage: string | null;
+  initiatedByUserId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpgradeInstallationPermissionsResponse {
+  upgradeUrl: string;
+  requestedPermissions: Record<string, string>;
+  reason: string;
 }
 
 export interface PublicRemediationSuggestion {

@@ -15,7 +15,7 @@ import { z } from '@vibeshield/env';
  */
 const UNSAFE_REF_CHARS_REGEX = /[\s~^:?*[\\]|\.\.|^\/|\/$|\.lock$/;
 
-function isValidGitRef(value: string): boolean {
+export function isValidGitRef(value: string): boolean {
   return (
     value.length >= 1 &&
     value.length <= 255 &&

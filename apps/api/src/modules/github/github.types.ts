@@ -132,6 +132,42 @@ export interface RepositoryAcquisitionToken {
   };
 }
 
+export interface RepositoryRemediationToken {
+  token: string;
+  expiresAt: Date;
+  installationId: number;
+  githubRepositoryId: number;
+  permissions: {
+    contents: 'write';
+    pull_requests: 'write';
+    metadata?: 'read';
+  };
+}
+
+export function hasRemediationWritePermissions(
+  grantedPermissions: Record<string, string> | null | undefined
+): boolean {
+  if (!grantedPermissions) return false;
+  return grantedPermissions.contents === 'write' && grantedPermissions.pull_requests === 'write';
+}
+
+export interface GitHubBranchHead {
+  ref: string;
+  commitSha: string;
+}
+
+export interface GitHubFileContent {
+  filePath: string;
+  gitBlobSha: string;
+  contentUtf8: string;
+}
+
+export interface GitHubCreatedPullRequest {
+  number: number;
+  htmlUrl: string;
+  state: 'OPEN' | 'CLOSED' | 'MERGED';
+}
+
 /**
  * Outcome of revoking a GitHub installation access token via `DELETE /installation/token`.
  */

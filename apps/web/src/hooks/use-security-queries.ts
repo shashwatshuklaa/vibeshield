@@ -10,17 +10,20 @@ import {
   archiveProject,
   cancelScan,
   connectProjectRepository,
+  createFindingRemediationPr,
   createProject,
   decideFindingSuggestion,
   disconnectProjectRepository,
   generateFindingSuggestion,
   getFinding,
+  getFindingGitHubCapability,
   getLatestFindingAnalysis,
   getOrganizationSecurityPosture,
   getProject,
   getProjectRepository,
   getScan,
   listFindingAiAuditEvents,
+  listFindingPullRequests,
   listFindingSuggestions,
   listGitHubInstallations,
   listGitHubRepositories,
@@ -32,10 +35,12 @@ import {
   previewFindingSuggestionPatch,
   restoreProject,
   startGitHubInstallation,
+  syncGitHubInstallationPermissions,
   syncProjectRepository,
   triggerScan,
   updateFindingStatus,
   updateProject,
+  upgradeGitHubInstallationPermissions,
   type ListFindingsFilters,
   type ListScansFilters,
 } from '@/services/security.service';
@@ -478,5 +483,81 @@ export function useFindingAiAuditQuery(
     queryKey: ['finding-ai-audit', organizationId, projectId, findingId],
     queryFn: () => listFindingAiAuditEvents(organizationId!, projectId!, findingId!),
     enabled: Boolean(organizationId && projectId && findingId),
+  });
+}
+
+export function useFindingGitHubCapabilityQuery(
+  organizationId: string | null,
+  projectId: string | null,
+  findingId: string | null
+) {
+  return useQuery({
+    queryKey: ['finding-github-capability', organizationId, projectId, findingId],
+    queryFn: () => getFindingGitHubCapability(organizationId!, projectId!, findingId!),
+    enabled: Boolean(organizationId && projectId && findingId),
+  });
+}
+
+export function useFindingPullRequestsQuery(
+  organizationId: string | null,
+  projectId: string | null,
+  findingId: string | null
+) {
+  return useQuery({
+    queryKey: ['finding-pull-requests', organizationId, projectId, findingId],
+    queryFn: () => listFindingPullRequests(organizationId!, projectId!, findingId!),
+    enabled: Boolean(organizationId && projectId && findingId),
+  });
+}
+
+export function useCreateRemediationPrMutation(
+  organizationId: string | null,
+  projectId: string | null,
+  findingId: string | null
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      suggestionId,
+      patchVersion,
+      baseBranch,
+    }: {
+      suggestionId: string;
+      patchVersion: number;
+      baseBranch?: string;
+    }) =>
+      createFindingRemediationPr(organizationId!, projectId!, findingId!, suggestionId, {
+        patchVersion,
+        baseBranch,
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['finding-pull-requests', organizationId, projectId, findingId],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ['finding-ai-audit', organizationId, projectId, findingId],
+      });
+    },
+  });
+}
+
+export function useUpgradeInstallationPermissionsMutation(organizationId: string | null) {
+  return useMutation({
+    mutationFn: (installationRecordId: string) =>
+      upgradeGitHubInstallationPermissions(organizationId!, installationRecordId),
+  });
+}
+
+export function useSyncInstallationPermissionsMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (installationRecordId: string) =>
+      syncGitHubInstallationPermissions(organizationId!, installationRecordId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['github-installations', organizationId] });
+      void queryClient.invalidateQueries({
+        queryKey: ['finding-github-capability', organizationId],
+      });
+    },
   });
 }

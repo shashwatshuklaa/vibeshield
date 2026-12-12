@@ -15,6 +15,7 @@ import type { ProjectService } from './modules/projects/project.service.js';
 import type { ScanService } from './modules/scans/scan.service.js';
 import type { FindingService } from './modules/findings/finding.service.js';
 import type { AiRemediationService } from './modules/ai/ai-remediation.service.js';
+import type { RemediationPrService } from './modules/ai/remediation-pr.service.js';
 import { createApiRouter } from './routes/index.js';
 import { notFoundHandler } from './middlewares/not-found.js';
 import { errorHandler } from './middlewares/error-handler.js';
@@ -42,6 +43,8 @@ export interface CreateAppOptions {
   securityPostureService?: SecurityPostureService;
   /** Optional AI remediation service override — primarily for testing. */
   aiRemediationService?: AiRemediationService;
+  /** Optional remediation PR service override — primarily for testing. */
+  remediationPrService?: RemediationPrService;
   /** Optional AI runtime config. */
   aiConfig?: AiRuntimeConfig | null;
 }
@@ -69,6 +72,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
     findingService,
     securityPostureService,
     aiRemediationService,
+    remediationPrService,
     aiConfig,
   } = options;
   const app = express();
@@ -125,6 +129,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
         ...(aiRemediationService && !organizations.aiRemediationService
           ? { aiRemediationService }
           : {}),
+        ...(remediationPrService && !organizations.remediationPrService
+          ? { remediationPrService }
+          : {}),
         ...(aiConfig !== undefined && organizations.aiConfig === undefined ? { aiConfig } : {}),
       }
     : resolvedAuthDeps ||
@@ -137,6 +144,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
         findingService ||
         securityPostureService ||
         aiRemediationService ||
+        remediationPrService ||
         aiConfig !== undefined
       ? {
           authService: resolvedAuthDeps?.authService,
@@ -150,6 +158,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
           findingService,
           securityPostureService,
           aiRemediationService,
+          remediationPrService,
           aiConfig,
         }
       : undefined;

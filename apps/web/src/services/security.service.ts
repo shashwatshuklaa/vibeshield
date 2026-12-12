@@ -10,6 +10,7 @@ import type {
   CompleteGitHubInstallationResponse,
   DiscoverUserInstallationsResponse,
   GitHubInstallationView,
+  GitHubRemediationCapability,
   OrganizationSecurityPosture,
   OrganizationSummary,
   PatchPreviewResult,
@@ -21,11 +22,13 @@ import type {
   ProjectRepositoryConnectionView,
   PublicAiAuditLogEntry,
   PublicProject,
+  PublicRemediationPullRequest,
   PublicRemediationSuggestion,
   PublicScanRecord,
   PublicVulnerabilityAnalysis,
   PublicVulnerabilityFinding,
   StartGitHubInstallationResponse,
+  UpgradeInstallationPermissionsResponse,
 } from '@/types/api';
 
 export async function listOrganizations(): Promise<OrganizationSummary[]> {
@@ -465,4 +468,62 @@ export async function listFindingAiAuditEvents(
     `/organizations/${organizationId}/projects/${projectId}/findings/${findingId}/ai/audit`
   );
   return res.events;
+}
+
+export async function getFindingGitHubCapability(
+  organizationId: string,
+  projectId: string,
+  findingId: string
+): Promise<GitHubRemediationCapability> {
+  const res = await apiRequest<{ capability: GitHubRemediationCapability }>(
+    `/organizations/${organizationId}/projects/${projectId}/findings/${findingId}/ai/github-capability`
+  );
+  return res.capability;
+}
+
+export async function listFindingPullRequests(
+  organizationId: string,
+  projectId: string,
+  findingId: string
+): Promise<PublicRemediationPullRequest[]> {
+  const res = await apiRequest<{ pullRequests: PublicRemediationPullRequest[] }>(
+    `/organizations/${organizationId}/projects/${projectId}/findings/${findingId}/ai/pull-requests`
+  );
+  return res.pullRequests;
+}
+
+export async function createFindingRemediationPr(
+  organizationId: string,
+  projectId: string,
+  findingId: string,
+  suggestionId: string,
+  input: { patchVersion: number; baseBranch?: string }
+): Promise<{ pullRequest: PublicRemediationPullRequest; created: boolean }> {
+  return await apiRequest<{ pullRequest: PublicRemediationPullRequest; created: boolean }>(
+    `/organizations/${organizationId}/projects/${projectId}/findings/${findingId}/ai/suggestions/${suggestionId}/create-pr`,
+    {
+      method: 'POST',
+      body: input,
+    }
+  );
+}
+
+export async function upgradeGitHubInstallationPermissions(
+  organizationId: string,
+  installationRecordId: string
+): Promise<UpgradeInstallationPermissionsResponse> {
+  return await apiRequest<UpgradeInstallationPermissionsResponse>(
+    `/organizations/${organizationId}/github/installations/${installationRecordId}/upgrade-permissions`,
+    { method: 'POST', body: {} }
+  );
+}
+
+export async function syncGitHubInstallationPermissions(
+  organizationId: string,
+  installationRecordId: string
+): Promise<{ grantedPermissions: Record<string, string>; writeSupported: boolean }> {
+  return await apiRequest<{ grantedPermissions: Record<string, string>; writeSupported: boolean }>(
+    `/organizations/${organizationId}/github/installations/${installationRecordId}/sync-permissions`,
+    { method: 'POST', body: {} }
+  );
 }
