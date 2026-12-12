@@ -15,6 +15,7 @@ import {
   createNotificationWebhook,
   createOrganizationInvitation,
   createProject,
+  createProjectCiToken,
   decideFindingSuggestion,
   disconnectProjectRepository,
   generateFindingSuggestion,
@@ -47,6 +48,8 @@ import {
   listOrganizations,
   listPolicyAuditLogs,
   listProjectFindings,
+  listProjectCiScans,
+  listProjectCiTokens,
   listProjects,
   listReportHistory,
   listReportTypes,
@@ -59,6 +62,7 @@ import {
   resendOrganizationInvitation,
   restoreProject,
   revokeOrganizationInvitation,
+  revokeProjectCiToken,
   startGitHubInstallation,
   syncGitHubInstallationPermissions,
   syncProjectRepository,
@@ -950,5 +954,56 @@ export function useGenerateReportMutation(organizationId: string | null) {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['report-history', organizationId] });
     },
+  });
+}
+
+export function useProjectCiTokensQuery(
+  organizationId: string | null,
+  projectId: string | null,
+  enabled = true
+) {
+  return useQuery({
+    queryKey: ['project-ci-tokens', organizationId, projectId],
+    queryFn: () => listProjectCiTokens(organizationId!, projectId!),
+    enabled: Boolean(organizationId && projectId) && enabled,
+  });
+}
+
+export function useCreateProjectCiTokenMutation(
+  organizationId: string | null,
+  projectId: string | null
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { name: string; expiresInDays?: number | null }) =>
+      createProjectCiToken(organizationId!, projectId!, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['project-ci-tokens', organizationId, projectId],
+      });
+    },
+  });
+}
+
+export function useRevokeProjectCiTokenMutation(
+  organizationId: string | null,
+  projectId: string | null
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (tokenId: string) => revokeProjectCiToken(organizationId!, projectId!, tokenId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['project-ci-tokens', organizationId, projectId],
+      });
+    },
+  });
+}
+
+export function useProjectCiScansQuery(organizationId: string | null, projectId: string | null) {
+  return useQuery({
+    queryKey: ['project-ci-scans', organizationId, projectId],
+    queryFn: () => listProjectCiScans(organizationId!, projectId!),
+    enabled: Boolean(organizationId && projectId),
   });
 }

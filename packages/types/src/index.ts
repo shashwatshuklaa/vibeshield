@@ -4,6 +4,7 @@ export * from './enums/scan-status.js';
 export * from './enums/finding.js';
 
 // Entities
+export * from './entities/ci-integration.js';
 export * from './entities/notification.js';
 export * from './entities/project.js';
 export * from './entities/scan-job.js';

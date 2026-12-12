@@ -1,0 +1,28 @@
+name: VibeShield Security Gate (Template)
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vibeshield-security-gate:
+    if: ${{ vars.VIBESHIELD_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run VibeShield CI Security Gate
+        env:
+          VIBESHIELD_API_URL: ${{ vars.VIBESHIELD_API_URL }}
+          VIBESHIELD_ORG_ID: ${{ vars.VIBESHIELD_ORG_ID }}
+          VIBESHIELD_PROJECT_ID: ${{ vars.VIBESHIELD_PROJECT_ID }}
+          VIBESHIELD_CI_TOKEN: ${{ secrets.VIBESHIELD_CI_TOKEN }}
+          VIBESHIELD_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          VIBESHIELD_BRANCH: ${{ github.head_ref || github.ref_name }}
+          VIBESHIELD_PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          npx --yes @vibeshield/ci-cli

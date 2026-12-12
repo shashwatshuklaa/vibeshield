@@ -90,6 +90,7 @@ export interface PublicScanRecord {
   maxAttempts: number;
   scannerStages: ScannerStageSummary[];
   findingSummary: ScanFindingSummary | null;
+  policySnapshot?: import('@vibeshield/types').ScanPolicySnapshot | null;
   failureCode: ScanFailureCode | null;
   failureMessage: string | null;
   queuedAt: string;
@@ -598,6 +599,10 @@ export type {
   ReportFormat,
   ReportType,
   ReportTypeDescriptor,
+  PublicCiScanMetadataView,
+  PublicCiTokenView,
+  SecurityGateOutcome,
+  SecurityGateResult,
 } from '@vibeshield/types';
 
 export interface PaginatedReportHistoryResponse {

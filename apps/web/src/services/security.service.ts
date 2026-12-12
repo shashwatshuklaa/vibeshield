@@ -47,6 +47,8 @@ import type {
   ReportFormat,
   ReportType,
   ReportTypeDescriptor,
+  PublicCiScanMetadataView,
+  PublicCiTokenView,
   ScanScheduleFrequency,
   PublicAiAuditLogEntry,
   PublicOrganizationAuditLog,
@@ -993,4 +995,47 @@ export async function downloadSecurityReport(
   const filename = match?.[1] ?? `vibeshield-report-${reportId}`;
   const blob = await response.blob();
   return { blob, filename };
+}
+
+export async function listProjectCiTokens(
+  organizationId: string,
+  projectId: string
+): Promise<PublicCiTokenView[]> {
+  const res = await apiRequest<{ tokens: PublicCiTokenView[] }>(
+    `/organizations/${organizationId}/projects/${projectId}/ci/tokens`
+  );
+  return res.tokens;
+}
+
+export async function createProjectCiToken(
+  organizationId: string,
+  projectId: string,
+  input: { name: string; expiresInDays?: number | null }
+): Promise<{ token: PublicCiTokenView; oneTimeToken: string }> {
+  return await apiRequest<{ token: PublicCiTokenView; oneTimeToken: string }>(
+    `/organizations/${organizationId}/projects/${projectId}/ci/tokens`,
+    { method: 'POST', body: input }
+  );
+}
+
+export async function revokeProjectCiToken(
+  organizationId: string,
+  projectId: string,
+  tokenId: string
+): Promise<PublicCiTokenView> {
+  const res = await apiRequest<{ token: PublicCiTokenView }>(
+    `/organizations/${organizationId}/projects/${projectId}/ci/tokens/${tokenId}`,
+    { method: 'DELETE' }
+  );
+  return res.token;
+}
+
+export async function listProjectCiScans(
+  organizationId: string,
+  projectId: string
+): Promise<PublicCiScanMetadataView[]> {
+  const res = await apiRequest<{ scans: PublicCiScanMetadataView[] }>(
+    `/organizations/${organizationId}/projects/${projectId}/ci/scans`
+  );
+  return res.scans;
 }

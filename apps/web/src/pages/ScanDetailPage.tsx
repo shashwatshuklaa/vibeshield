@@ -216,6 +216,36 @@ export function ScanDetailPage() {
       </div>
 
       {cancelError ? <ErrorState title="Cancellation failed" message={cancelError} /> : null}
+      {scan.policySnapshot ? (
+        <div className="rounded-md border border-zinc-800 bg-zinc-900/50 px-4 py-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-zinc-200">
+              Policy &amp; Security Gate (v{scan.policySnapshot.organizationPolicyVersion},{' '}
+              {scan.policySnapshot.enforcementMode})
+            </span>
+            <Badge
+              variant={
+                scan.policySnapshot.evaluationStatus === 'COMPLIANT'
+                  ? 'success'
+                  : scan.policySnapshot.evaluationStatus === 'WARNING'
+                    ? 'warning'
+                    : 'danger'
+              }
+            >
+              {scan.policySnapshot.evaluationStatus}
+            </Badge>
+          </div>
+          {scan.policySnapshot.violations.length > 0 ? (
+            <ul className="mt-2 space-y-1 text-zinc-300">
+              {scan.policySnapshot.violations.map((v, idx) => (
+                <li key={`${v.code}-${idx}`}>
+                  <span className="font-mono text-amber-300">{v.code}</span>: {v.message}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
       {cancelNotice ? (
         <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
           {cancelNotice}

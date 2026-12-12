@@ -275,3 +275,16 @@ export {
   type SecurityReportAttributes,
   type SecurityReportDocument,
 } from './security-report.model.js';
+
+export {
+  ciIntegrationTokenSchema,
+  CiIntegrationTokenModel,
+  toPublicCiTokenView,
+  ciScanMetadataSchema,
+  CiScanMetadataModel,
+  toPublicCiScanMetadataView,
+  type CiIntegrationTokenAttributes,
+  type CiIntegrationTokenDocument,
+  type CiScanMetadataAttributes,
+  type CiScanMetadataDocument,
+} from './ci-integration.model.js';

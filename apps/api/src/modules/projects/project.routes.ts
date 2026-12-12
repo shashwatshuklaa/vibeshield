@@ -9,6 +9,8 @@ import {
 import { OrganizationPermission } from '../organizations/organization.permissions.js';
 import { createScanRouter, type ScanRouterDependencies } from '../scans/scan.routes.js';
 import { createFindingRouter, type FindingRouterDependencies } from '../findings/finding.routes.js';
+import { createProjectCiRouter } from '../ci/ci.routes.js';
+import type { CiService } from '../ci/ci.service.js';
 import { createProjectPolicyAndScheduleRouter } from '../policies/policy.routes.js';
 import type { PolicyService } from '../policies/policy.service.js';
 import { createProjectController } from './project.controller.js';
@@ -26,6 +28,7 @@ export interface ProjectRouterDependencies {
   remediationPrService?: FindingRouterDependencies['remediationPrService'];
   aiConfig?: FindingRouterDependencies['aiConfig'];
   policyService?: PolicyService;
+  ciService?: CiService;
 }
 
 /**
@@ -135,6 +138,14 @@ export function createProjectRouter(dependencies: ProjectRouterDependencies): Ro
     createProjectPolicyAndScheduleRouter({
       requireOrgMembership,
       policyService: dependencies.policyService,
+    })
+  );
+
+  router.use(
+    '/:projectId/ci',
+    createProjectCiRouter({
+      requireOrgMembership,
+      ciService: dependencies.ciService,
     })
   );
 
