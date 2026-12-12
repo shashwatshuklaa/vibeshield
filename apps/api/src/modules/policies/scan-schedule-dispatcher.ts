@@ -1,5 +1,6 @@
 import {
   createQueuedScanWithOutbox,
+  emitOrganizationSecurityNotifications,
   formatSafeError,
   getEffectiveConnectionStatus,
   GitHubInstallationModel,
@@ -16,6 +17,7 @@ import {
   toProjectPolicyOverrideView,
   type ProjectScanScheduleAttributes,
 } from '@vibeshield/database';
+import { Severity } from '@vibeshield/types';
 import {
   buildScanPolicySnapshot,
   computeNextScheduledRunAt,
@@ -174,17 +176,32 @@ export async function processDueScanSchedule(
     });
 
     if (!evaluation.allowedToQueue) {
+      const skipMsg =
+        evaluation.violations[0]?.message ?? 'Scheduled scan blocked by security policy';
       await ProjectScanScheduleModel.updateOne(
         { _id: schedule._id },
         {
           $set: {
             lastRunAt: now,
             lastRunStatus: 'SKIPPED_POLICY',
-            lastRunMessage:
-              evaluation.violations[0]?.message ?? 'Scheduled scan blocked by security policy',
+            lastRunMessage: skipMsg,
           },
         }
       );
+      void emitOrganizationSecurityNotifications({
+        organizationId,
+        eventType: 'SCHEDULED_SCAN_SKIPPED',
+        category: 'POLICIES',
+        severity: Severity.MEDIUM,
+        priority: 'MEDIUM',
+        title: 'Scheduled scan skipped by policy',
+        message: skipMsg,
+        deduplicationKey: `sched:${scheduleId}:${Math.floor(now.getTime() / 60_000)}:skipped_policy`,
+        projectId,
+        resourceType: 'PROJECT',
+        resourceId: projectId,
+        targetHref: `/projects/${projectId}`,
+      });
       return 'SKIPPED';
     }
 
@@ -227,16 +244,31 @@ export async function processDueScanSchedule(
 
     return 'ENQUEUED';
   } catch (error) {
+    const safeErr = formatSafeError(error).slice(0, 450);
     await ProjectScanScheduleModel.updateOne(
       { _id: schedule._id },
       {
         $set: {
           lastRunAt: now,
           lastRunStatus: 'FAILED',
-          lastRunMessage: formatSafeError(error).slice(0, 450),
+          lastRunMessage: safeErr,
         },
       }
     ).catch(() => undefined);
+    void emitOrganizationSecurityNotifications({
+      organizationId,
+      eventType: 'SCHEDULED_SCAN_FAILED',
+      category: 'SCANS',
+      severity: Severity.HIGH,
+      priority: 'HIGH',
+      title: 'Scheduled scan failed to enqueue',
+      message: safeErr,
+      deduplicationKey: `sched:${scheduleId}:${Math.floor(now.getTime() / 60_000)}:failed`,
+      projectId,
+      resourceType: 'PROJECT',
+      resourceId: projectId,
+      targetHref: `/projects/${projectId}`,
+    });
     return 'FAILED';
   }
 }

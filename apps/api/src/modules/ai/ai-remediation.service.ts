@@ -1,9 +1,11 @@
 import {
+  emitOrganizationSecurityNotifications,
   isValidObjectId,
   redactGitHubSecrets,
   type PublicVulnerabilityFindingRecord,
   type StructuredRemediationPatch,
 } from '@vibeshield/database';
+import { Severity } from '@vibeshield/types';
 import {
   DEFAULT_AI_MAX_CONTEXT_CHARS,
   DEFAULT_AI_REQUEST_TIMEOUT_MS,
@@ -471,6 +473,21 @@ export function createAiRemediationService(
           confidence: saved.confidence,
           hasProposedChanges: saved.proposedChanges !== null,
         },
+      });
+
+      void emitOrganizationSecurityNotifications({
+        organizationId: input.organizationId,
+        eventType: 'REMEDIATION_SUGGESTION_CREATED',
+        category: 'REMEDIATION',
+        severity: Severity.INFO,
+        priority: 'LOW',
+        title: 'AI remediation suggestion created',
+        message: `New remediation suggestion "${saved.title}" is ready for review.`,
+        deduplicationKey: `suggestion:${saved.id}:created`,
+        projectId: input.projectId,
+        resourceType: 'FINDING',
+        resourceId: input.findingId,
+        targetHref: `/findings`,
       });
 
       return saved;

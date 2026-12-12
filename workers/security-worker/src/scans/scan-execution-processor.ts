@@ -3,6 +3,7 @@ import {
   claimQueuedScanForAcquisition,
   compareSeverityRank,
   completeScanWithLease,
+  emitOrganizationSecurityNotifications,
   failScanWithLease,
   findScanByIdInOrganization,
   loadScanExecutionTarget,
@@ -92,6 +93,7 @@ export interface SecurityScanLifecycleDeps {
   persistScanFindingsWithLease: typeof persistScanFindingsWithLease;
   completeScanWithLease: typeof completeScanWithLease;
   failScanWithLease: typeof failScanWithLease;
+  emitNotifications?: typeof emitOrganizationSecurityNotifications;
   cancelScanWithLease: typeof cancelScanWithLease;
   releaseScanLeaseForRetry: typeof releaseScanLeaseForRetry;
 }
@@ -780,6 +782,63 @@ export function createSecurityScanProcessor(
         return { status: 'LEASE_LOST', scanId };
       }
 
+      const emitNotifications =
+        lifecycle.emitNotifications ?? emitOrganizationSecurityNotifications;
+      const criticalCount = pipelineResult.findings.filter(
+        (f) => f.severity === Severity.CRITICAL
+      ).length;
+      const highCount = pipelineResult.findings.filter((f) => f.severity === Severity.HIGH).length;
+      const secretCount = pipelineResult.findings.filter((f) => f.category === 'SECRET').length;
+
+      void emitNotifications({
+        organizationId,
+        eventType: 'SCAN_COMPLETED',
+        category: 'SCANS',
+        severity: Severity.INFO,
+        priority: 'LOW',
+        title: 'Security scan completed',
+        message: `Scan completed with ${persistResult.persistedCount} finding(s) on ${target.requestedRef}.`,
+        deduplicationKey: `scan:${scanId}:completed`,
+        projectId,
+        resourceType: 'SCAN',
+        resourceId: scanId,
+        targetHref: `/scans/${scanId}`,
+      });
+
+      if (criticalCount + highCount > 0) {
+        void emitNotifications({
+          organizationId,
+          eventType: 'CRITICAL_HIGH_FINDINGS',
+          category: 'FINDINGS',
+          severity: criticalCount > 0 ? Severity.CRITICAL : Severity.HIGH,
+          priority: criticalCount > 0 ? 'CRITICAL' : 'HIGH',
+          title: `${criticalCount > 0 ? 'Critical' : 'High'} severity findings detected`,
+          message: `Scan detected ${criticalCount} critical and ${highCount} high severity finding(s).`,
+          deduplicationKey: `scan:${scanId}:critical_high`,
+          projectId,
+          resourceType: 'SCAN',
+          resourceId: scanId,
+          targetHref: `/scans/${scanId}`,
+        });
+      }
+
+      if (secretCount > 0) {
+        void emitNotifications({
+          organizationId,
+          eventType: 'NEW_SECRETS_DETECTED',
+          category: 'FINDINGS',
+          severity: Severity.CRITICAL,
+          priority: 'CRITICAL',
+          title: 'Secrets detected in repository scan',
+          message: `Scan detected ${secretCount} potential secret finding(s).`,
+          deduplicationKey: `scan:${scanId}:secrets`,
+          projectId,
+          resourceType: 'SCAN',
+          resourceId: scanId,
+          targetHref: `/scans/${scanId}`,
+        });
+      }
+
       return {
         status: 'COMPLETED',
         scanId,
@@ -869,6 +928,23 @@ export function createSecurityScanProcessor(
           failureMessage: classified.safeMessage,
         })
         .catch(() => null);
+
+      const emitNotifications =
+        lifecycle.emitNotifications ?? emitOrganizationSecurityNotifications;
+      void emitNotifications({
+        organizationId,
+        eventType: 'SCAN_FAILED',
+        category: 'SCANS',
+        severity: Severity.HIGH,
+        priority: 'HIGH',
+        title: 'Security scan failed',
+        message: `Scan failed (${classified.failureCode}): ${classified.safeMessage}`,
+        deduplicationKey: `scan:${scanId}:failed`,
+        projectId,
+        resourceType: 'SCAN',
+        resourceId: scanId,
+        targetHref: `/scans/${scanId}`,
+      });
 
       if (failResult?.status === 'CANCEL_REQUESTED') {
         await lifecycle

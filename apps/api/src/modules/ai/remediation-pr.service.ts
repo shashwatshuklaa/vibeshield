@@ -1,5 +1,6 @@
 import {
   AiRemediationAuditLogModel,
+  emitOrganizationSecurityNotifications,
   GitHubInstallationModel,
   GitHubInstallationStatusValue,
   InstallationAvailabilityValue,
@@ -12,6 +13,7 @@ import {
   type PullRequestState,
   type RemediationPrStatus,
 } from '@vibeshield/database';
+import { Severity } from '@vibeshield/types';
 import type { GitHubRuntimeConfig } from '../../config/env.js';
 import { createGitHubClient, type GitHubClient } from '../github/github.client.js';
 import { hasRemediationWritePermissions } from '../github/github.types.js';
@@ -797,6 +799,21 @@ export function createRemediationPrService(
           initiatedByUserId: input.actorUserId,
         });
 
+        void emitOrganizationSecurityNotifications({
+          organizationId: input.organizationId,
+          eventType: 'REMEDIATION_PR_CREATED',
+          category: 'REMEDIATION',
+          severity: Severity.INFO,
+          priority: 'MEDIUM',
+          title: 'Remediation pull request created',
+          message: `Pull request #${createdPr.number} opened for ${conn.fullName}.`,
+          deduplicationKey: `pr:${savedPr.id}:created`,
+          projectId: input.projectId,
+          resourceType: 'FINDING',
+          resourceId: input.findingId,
+          targetHref: `/findings`,
+        });
+
         await prStore.recordAuditEvent({
           organizationId: input.organizationId,
           projectId: input.projectId,
@@ -860,6 +877,21 @@ export function createRemediationPrService(
             patchVersion: input.patchVersion,
             failureCode,
           },
+        });
+
+        void emitOrganizationSecurityNotifications({
+          organizationId: input.organizationId,
+          eventType: 'REMEDIATION_PR_FAILED',
+          category: 'REMEDIATION',
+          severity: Severity.HIGH,
+          priority: 'HIGH',
+          title: 'Remediation pull request failed',
+          message: `Failed to open remediation PR (${failureCode}): ${failureMessage}`,
+          deduplicationKey: `pr_fail:${suggestion.id}:${Math.floor(Date.now() / 60_000)}`,
+          projectId: input.projectId,
+          resourceType: 'FINDING',
+          resourceId: input.findingId,
+          targetHref: `/findings`,
         });
 
         throw err;

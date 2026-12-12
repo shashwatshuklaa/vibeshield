@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { History, LogOut, MailPlus, Search, ShieldAlert, Trash2, UserCheck } from 'lucide-react';
+import { NotificationSettingsSection } from '@/components/notifications/NotificationSettingsSection';
 import { OrganizationSecurityPolicySection } from '@/components/policies/OrganizationSecurityPolicySection';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -608,7 +609,10 @@ export function SettingsPage() {
       </Card>
 
       {orgId && activeOrg ? (
-        <OrganizationSecurityPolicySection organizationId={orgId} actorRole={activeOrg.role} />
+        <>
+          <OrganizationSecurityPolicySection organizationId={orgId} actorRole={activeOrg.role} />
+          <NotificationSettingsSection organizationId={orgId} actorRole={activeOrg.role} />
+        </>
       ) : null}
     </div>
   );

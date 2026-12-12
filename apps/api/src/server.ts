@@ -48,6 +48,10 @@ import {
   createScanScheduleDispatcher,
   type ScanScheduleDispatcher,
 } from './modules/policies/scan-schedule-dispatcher.js';
+import {
+  createNotificationDispatcher,
+  type NotificationDispatcher,
+} from './modules/notifications/notification-dispatcher.js';
 
 export interface ServerLogger {
   info?: (message: string) => void;
@@ -96,6 +100,7 @@ let activeInternalServer: Server | null = null;
 let activeScanDispatcher: ScanOutboxDispatcher | null = null;
 let activeScanReconciler: ScanReconciler | null = null;
 let activeScanScheduleDispatcher: ScanScheduleDispatcher | null = null;
+let activeNotificationDispatcher: NotificationDispatcher | null = null;
 let activeDisconnectDb: () => Promise<void> = disconnectDatabase;
 let activeDisconnectQueue: () => Promise<void> = async () => undefined;
 let shutdownPromise: Promise<void> | null = null;
@@ -392,6 +397,13 @@ export async function startServer(dependencies: ServerDependencies = {}): Promis
   startedScheduleDispatcher.start();
   activeScanScheduleDispatcher = startedScheduleDispatcher;
 
+  const startedNotificationDispatcher = createNotificationDispatcher({
+    isDatabaseReady: isDatabaseConnected,
+    logger,
+  });
+  startedNotificationDispatcher.start();
+  activeNotificationDispatcher = startedNotificationDispatcher;
+
   return startedPublicServer;
 }
 
@@ -444,6 +456,7 @@ export function shutdownServer(
   const dispatcherToStop = activeScanDispatcher;
   const reconcilerToStop = activeScanReconciler;
   const scheduleDispatcherToStop = activeScanScheduleDispatcher;
+  const notificationDispatcherToStop = activeNotificationDispatcher;
 
   shutdownPromise = (async () => {
     let shutdownError: Error | null = null;
@@ -500,6 +513,20 @@ export function shutdownServer(
         }
         logger.error?.(
           `[VibeShield ScheduleDispatcher] Error while stopping schedule dispatcher: ${formatSafeError(error)}`
+        );
+      }
+    }
+
+    if (notificationDispatcherToStop) {
+      try {
+        await notificationDispatcherToStop.stop();
+        logger.info?.('[VibeShield NotificationDispatcher] Notification dispatcher stopped.');
+      } catch (error) {
+        if (!shutdownError) {
+          shutdownError = error instanceof Error ? error : new Error(formatSafeError(error));
+        }
+        logger.error?.(
+          `[VibeShield NotificationDispatcher] Error while stopping notification dispatcher: ${formatSafeError(error)}`
         );
       }
     }

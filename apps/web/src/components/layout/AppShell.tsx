@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
+import { NotificationCenter } from '@/components/notifications/NotificationCenter';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Select } from '@/components/ui/select';
@@ -306,6 +307,8 @@ export function AppShell() {
             ) : null}
 
             {activeOrg ? <Badge variant="neutral">{activeOrg.role}</Badge> : null}
+
+            <NotificationCenter organizationId={activeOrg?.id ?? null} />
 
             {user ? (
               <div className="flex items-center gap-2 border-l border-zinc-800 pl-2 sm:pl-3">

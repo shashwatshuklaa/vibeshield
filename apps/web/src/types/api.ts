@@ -586,6 +586,27 @@ export function canManagePolicies(role: OrganizationRole | null | undefined): bo
 }
 
 export type {
+  NotificationCategory,
+  NotificationDeliveryLogView,
+  NotificationDeliveryStatus,
+  NotificationEventType,
+  NotificationPreferenceView,
+  NotificationPriority,
+  PublicNotificationRecord,
+  PublicNotificationWebhookView,
+} from '@vibeshield/types';
+
+export interface PaginatedNotificationsResponse {
+  notifications: import('@vibeshield/types').PublicNotificationRecord[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}
+
+export type {
   EffectiveSecurityPolicy,
   OrganizationSecurityPolicyView,
   PolicyAuditLogView,

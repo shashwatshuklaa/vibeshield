@@ -6,3 +6,4 @@ export * from './models/index.js';
 export * from './scans/scan-lifecycle.js';
 export * from './scans/scan-findings.js';
 export * from './scans/scan-dispatch-outbox.js';
+export * from './notifications/emit-notification.js';

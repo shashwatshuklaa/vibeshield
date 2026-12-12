@@ -19,6 +19,7 @@ import type {
   OrganizationSecurityPolicyView,
   OrganizationSecurityPosture,
   OrganizationSummary,
+  PaginatedNotificationsResponse,
   PatchPreviewResult,
   PaginatedFindingsResponse,
   PaginatedGitHubRepositoriesResponse,
@@ -35,6 +36,12 @@ import type {
   ProjectEffectivePolicyBundle,
   ProjectRepositoryConnectionView,
   ProjectScanScheduleView,
+  NotificationCategory,
+  NotificationDeliveryLogView,
+  NotificationEventType,
+  NotificationPreferenceView,
+  PublicNotificationRecord,
+  PublicNotificationWebhookView,
   ScanScheduleFrequency,
   PublicAiAuditLogEntry,
   PublicOrganizationAuditLog,
@@ -785,4 +792,132 @@ export async function updateProjectScanSchedule(
     { method: 'PUT', body: input }
   );
   return res.schedule;
+}
+
+export async function listNotifications(
+  organizationId: string,
+  params: {
+    page?: number;
+    limit?: number;
+    eventType?: NotificationEventType;
+    severity?: Severity;
+    unreadOnly?: boolean;
+  } = {}
+): Promise<PaginatedNotificationsResponse> {
+  const qs = new URLSearchParams();
+  qs.set('page', String(params.page ?? 1));
+  qs.set('limit', String(params.limit ?? 15));
+  if (params.eventType) qs.set('eventType', params.eventType);
+  if (params.severity) qs.set('severity', params.severity);
+  if (params.unreadOnly) qs.set('unreadOnly', 'true');
+  return await apiRequest<PaginatedNotificationsResponse>(
+    `/organizations/${organizationId}/notifications?${qs.toString()}`
+  );
+}
+
+export async function getUnreadNotificationCount(organizationId: string): Promise<number> {
+  const res = await apiRequest<{ unreadCount: number }>(
+    `/organizations/${organizationId}/notifications/unread-count`
+  );
+  return res.unreadCount;
+}
+
+export async function markNotificationRead(
+  organizationId: string,
+  notificationId: string
+): Promise<PublicNotificationRecord> {
+  const res = await apiRequest<{ notification: PublicNotificationRecord }>(
+    `/organizations/${organizationId}/notifications/${notificationId}/read`,
+    { method: 'POST', body: {} }
+  );
+  return res.notification;
+}
+
+export async function markAllNotificationsRead(organizationId: string): Promise<number> {
+  const res = await apiRequest<{ updatedCount: number }>(
+    `/organizations/${organizationId}/notifications/read-all`,
+    { method: 'POST', body: {} }
+  );
+  return res.updatedCount;
+}
+
+export async function getNotificationPreferences(
+  organizationId: string
+): Promise<NotificationPreferenceView> {
+  const res = await apiRequest<{ preferences: NotificationPreferenceView }>(
+    `/organizations/${organizationId}/notifications/preferences`
+  );
+  return res.preferences;
+}
+
+export async function updateNotificationPreferences(
+  organizationId: string,
+  input: {
+    enabledCategories: Record<NotificationCategory, boolean>;
+    minimumSeverity: Severity;
+    inAppEnabled: boolean;
+    emailEnabled: boolean;
+    webhookRoutingEnabled: boolean;
+  }
+): Promise<NotificationPreferenceView> {
+  const res = await apiRequest<{ preferences: NotificationPreferenceView }>(
+    `/organizations/${organizationId}/notifications/preferences`,
+    { method: 'PUT', body: input }
+  );
+  return res.preferences;
+}
+
+export async function listNotificationWebhooks(
+  organizationId: string
+): Promise<PublicNotificationWebhookView[]> {
+  const res = await apiRequest<{ webhooks: PublicNotificationWebhookView[] }>(
+    `/organizations/${organizationId}/notifications/webhooks`
+  );
+  return res.webhooks;
+}
+
+export async function createNotificationWebhook(
+  organizationId: string,
+  input: {
+    name: string;
+    url: string;
+    eventTypes: NotificationEventType[];
+    minimumSeverity: Severity;
+    enabled: boolean;
+  }
+): Promise<{ webhook: PublicNotificationWebhookView; oneTimeSigningSecret: string }> {
+  return await apiRequest<{
+    webhook: PublicNotificationWebhookView;
+    oneTimeSigningSecret: string;
+  }>(`/organizations/${organizationId}/notifications/webhooks`, {
+    method: 'POST',
+    body: input,
+  });
+}
+
+export async function updateNotificationWebhook(
+  organizationId: string,
+  webhookId: string,
+  input: {
+    name?: string;
+    url?: string;
+    eventTypes?: NotificationEventType[];
+    minimumSeverity?: Severity;
+    enabled?: boolean;
+  }
+): Promise<PublicNotificationWebhookView> {
+  const res = await apiRequest<{ webhook: PublicNotificationWebhookView }>(
+    `/organizations/${organizationId}/notifications/webhooks/${webhookId}`,
+    { method: 'PATCH', body: input }
+  );
+  return res.webhook;
+}
+
+export async function listNotificationWebhookDeliveries(
+  organizationId: string
+): Promise<NotificationDeliveryLogView[]> {
+  const res = await apiRequest<{ deliveries: NotificationDeliveryLogView[] }>(
+    `/organizations/${organizationId}/notifications/webhooks/deliveries`
+  );
+  return res.deliveries;
 }

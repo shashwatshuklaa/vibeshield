@@ -1,4 +1,5 @@
 import {
+  emitOrganizationSecurityNotifications,
   GitHubInstallationStatusValue,
   InstallationAvailabilityValue,
   IntegrationAuditActionValue,
@@ -10,6 +11,7 @@ import {
   type IntegrationAuditAction,
   type RepositoryAccessState,
 } from '@vibeshield/database';
+import { Severity } from '@vibeshield/types';
 import type { GitHubRuntimeConfig } from '../../config/env.js';
 import {
   hasOrganizationPermission,
@@ -764,7 +766,7 @@ export function createGitHubRepositoryConnectionService(
 
       const disconnectTime = now();
 
-      return store.withTransaction(async (tx) => {
+      const disconnectedResult = await store.withTransaction(async (tx) => {
         const locked = await store.acquireOrganizationLock(organizationId, tx);
         if (!locked) {
           throw new OrganizationError(404, 'ORGANIZATION_NOT_FOUND', 'Organization not found');
@@ -841,6 +843,23 @@ export function createGitHubRepositoryConnectionService(
 
         return disconnected;
       });
+
+      void emitOrganizationSecurityNotifications({
+        organizationId,
+        eventType: 'GITHUB_INTEGRATION_DISCONNECTED',
+        category: 'INTEGRATIONS',
+        severity: Severity.HIGH,
+        priority: 'HIGH',
+        title: 'GitHub repository disconnected',
+        message: `Repository ${disconnectedResult.fullName} was disconnected from VibeShield.`,
+        deduplicationKey: `github_disconnect:${projectId}:${Math.floor(disconnectTime.getTime() / 60_000)}`,
+        projectId,
+        resourceType: 'PROJECT',
+        resourceId: projectId,
+        targetHref: `/projects/${projectId}`,
+      });
+
+      return disconnectedResult;
     },
 
     async listOrganizationConnections(organizationId, query) {

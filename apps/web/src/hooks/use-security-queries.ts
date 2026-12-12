@@ -12,6 +12,7 @@ import {
   cancelScan,
   connectProjectRepository,
   createFindingRemediationPr,
+  createNotificationWebhook,
   createOrganizationInvitation,
   createProject,
   decideFindingSuggestion,
@@ -20,6 +21,7 @@ import {
   getFinding,
   getFindingGitHubCapability,
   getLatestFindingAnalysis,
+  getNotificationPreferences,
   getOrganizationSecurityPolicy,
   getOrganizationSecurityPosture,
   getProject,
@@ -27,6 +29,7 @@ import {
   getProjectRepository,
   getProjectScanSchedule,
   getScan,
+  getUnreadNotificationCount,
   inspectOrganizationInvitation,
   leaveOrganization,
   listFindingAiAuditEvents,
@@ -34,6 +37,9 @@ import {
   listFindingSuggestions,
   listGitHubInstallations,
   listGitHubRepositories,
+  listNotifications,
+  listNotificationWebhookDeliveries,
+  listNotificationWebhooks,
   listOrganizationAuditLogs,
   listOrganizationInvitations,
   listOrganizationMembers,
@@ -43,6 +49,8 @@ import {
   listProjects,
   listScanOccurrences,
   listScans,
+  markAllNotificationsRead,
+  markNotificationRead,
   previewFindingSuggestionPatch,
   removeOrganizationMember,
   resendOrganizationInvitation,
@@ -53,6 +61,8 @@ import {
   syncProjectRepository,
   triggerScan,
   updateFindingStatus,
+  updateNotificationPreferences,
+  updateNotificationWebhook,
   updateOrganizationMemberRole,
   updateOrganizationSecurityPolicy,
   updateProject,
@@ -63,7 +73,7 @@ import {
   type ListScansFilters,
 } from '@/services/security.service';
 import { useAuthStore } from '@/stores/auth-store';
-import type { InvitationStatus, OrganizationRole } from '@/types/api';
+import type { InvitationStatus, NotificationEventType, OrganizationRole } from '@/types/api';
 
 export function useOrganizationsQuery(enabled = true) {
   const accessToken = useAuthStore((s) => s.accessToken);
@@ -784,5 +794,123 @@ export function useUpdateProjectScheduleMutation(
       });
       void queryClient.invalidateQueries({ queryKey: ['policy-audit-logs', organizationId] });
     },
+  });
+}
+
+export function useNotificationsQuery(
+  organizationId: string | null,
+  params: {
+    page?: number;
+    limit?: number;
+    eventType?: NotificationEventType;
+    severity?: Severity;
+    unreadOnly?: boolean;
+  } = {}
+) {
+  return useQuery({
+    queryKey: ['notifications', organizationId, params],
+    queryFn: () => listNotifications(organizationId!, params),
+    enabled: Boolean(organizationId),
+  });
+}
+
+export function useUnreadNotificationCountQuery(organizationId: string | null) {
+  return useQuery({
+    queryKey: ['notifications-unread-count', organizationId],
+    queryFn: () => getUnreadNotificationCount(organizationId!),
+    enabled: Boolean(organizationId),
+  });
+}
+
+export function useMarkNotificationReadMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (notificationId: string) => markNotificationRead(organizationId!, notificationId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', organizationId] });
+      void queryClient.invalidateQueries({
+        queryKey: ['notifications-unread-count', organizationId],
+      });
+    },
+  });
+}
+
+export function useMarkAllNotificationsReadMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => markAllNotificationsRead(organizationId!),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', organizationId] });
+      void queryClient.invalidateQueries({
+        queryKey: ['notifications-unread-count', organizationId],
+      });
+    },
+  });
+}
+
+export function useNotificationPreferencesQuery(organizationId: string | null) {
+  return useQuery({
+    queryKey: ['notification-preferences', organizationId],
+    queryFn: () => getNotificationPreferences(organizationId!),
+    enabled: Boolean(organizationId),
+  });
+}
+
+export function useUpdateNotificationPreferencesMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof updateNotificationPreferences>[1]) =>
+      updateNotificationPreferences(organizationId!, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['notification-preferences', organizationId],
+      });
+    },
+  });
+}
+
+export function useNotificationWebhooksQuery(organizationId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: ['notification-webhooks', organizationId],
+    queryFn: () => listNotificationWebhooks(organizationId!),
+    enabled: Boolean(organizationId) && enabled,
+  });
+}
+
+export function useCreateNotificationWebhookMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof createNotificationWebhook>[1]) =>
+      createNotificationWebhook(organizationId!, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notification-webhooks', organizationId] });
+    },
+  });
+}
+
+export function useUpdateNotificationWebhookMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      webhookId,
+      input,
+    }: {
+      webhookId: string;
+      input: Parameters<typeof updateNotificationWebhook>[2];
+    }) => updateNotificationWebhook(organizationId!, webhookId, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notification-webhooks', organizationId] });
+    },
+  });
+}
+
+export function useNotificationWebhookDeliveriesQuery(
+  organizationId: string | null,
+  enabled = true
+) {
+  return useQuery({
+    queryKey: ['notification-webhook-deliveries', organizationId],
+    queryFn: () => listNotificationWebhookDeliveries(organizationId!),
+    enabled: Boolean(organizationId) && enabled,
   });
 }
