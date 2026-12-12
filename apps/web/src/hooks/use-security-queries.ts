@@ -20,9 +20,12 @@ import {
   getFinding,
   getFindingGitHubCapability,
   getLatestFindingAnalysis,
+  getOrganizationSecurityPolicy,
   getOrganizationSecurityPosture,
   getProject,
+  getProjectEffectivePolicy,
   getProjectRepository,
+  getProjectScanSchedule,
   getScan,
   inspectOrganizationInvitation,
   leaveOrganization,
@@ -35,6 +38,7 @@ import {
   listOrganizationInvitations,
   listOrganizationMembers,
   listOrganizations,
+  listPolicyAuditLogs,
   listProjectFindings,
   listProjects,
   listScanOccurrences,
@@ -50,7 +54,10 @@ import {
   triggerScan,
   updateFindingStatus,
   updateOrganizationMemberRole,
+  updateOrganizationSecurityPolicy,
   updateProject,
+  updateProjectPolicyOverride,
+  updateProjectScanSchedule,
   upgradeGitHubInstallationPermissions,
   type ListFindingsFilters,
   type ListScansFilters,
@@ -694,6 +701,88 @@ export function useAcceptInvitationMutation() {
     mutationFn: (token: string) => acceptOrganizationInvitation(token),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['organizations'] });
+    },
+  });
+}
+
+export function useOrganizationPolicyQuery(organizationId: string | null) {
+  return useQuery({
+    queryKey: ['organization-policy', organizationId],
+    queryFn: () => getOrganizationSecurityPolicy(organizationId!),
+    enabled: Boolean(organizationId),
+  });
+}
+
+export function useUpdateOrganizationPolicyMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof updateOrganizationSecurityPolicy>[1]) =>
+      updateOrganizationSecurityPolicy(organizationId!, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['organization-policy', organizationId] });
+      void queryClient.invalidateQueries({ queryKey: ['policy-audit-logs', organizationId] });
+      void queryClient.invalidateQueries({ queryKey: ['project-policy', organizationId] });
+    },
+  });
+}
+
+export function usePolicyAuditLogsQuery(organizationId: string | null, projectId?: string) {
+  return useQuery({
+    queryKey: ['policy-audit-logs', organizationId, projectId ?? null],
+    queryFn: () => listPolicyAuditLogs(organizationId!, projectId),
+    enabled: Boolean(organizationId),
+  });
+}
+
+export function useProjectEffectivePolicyQuery(
+  organizationId: string | null,
+  projectId: string | null
+) {
+  return useQuery({
+    queryKey: ['project-policy', organizationId, projectId],
+    queryFn: () => getProjectEffectivePolicy(organizationId!, projectId!),
+    enabled: Boolean(organizationId && projectId),
+  });
+}
+
+export function useUpdateProjectPolicyOverrideMutation(
+  organizationId: string | null,
+  projectId: string | null
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof updateProjectPolicyOverride>[2]) =>
+      updateProjectPolicyOverride(organizationId!, projectId!, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['project-policy', organizationId, projectId],
+      });
+      void queryClient.invalidateQueries({ queryKey: ['policy-audit-logs', organizationId] });
+    },
+  });
+}
+
+export function useProjectScheduleQuery(organizationId: string | null, projectId: string | null) {
+  return useQuery({
+    queryKey: ['project-schedule', organizationId, projectId],
+    queryFn: () => getProjectScanSchedule(organizationId!, projectId!),
+    enabled: Boolean(organizationId && projectId),
+  });
+}
+
+export function useUpdateProjectScheduleMutation(
+  organizationId: string | null,
+  projectId: string | null
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof updateProjectScanSchedule>[2]) =>
+      updateProjectScanSchedule(organizationId!, projectId!, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['project-schedule', organizationId, projectId],
+      });
+      void queryClient.invalidateQueries({ queryKey: ['policy-audit-logs', organizationId] });
     },
   });
 }

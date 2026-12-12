@@ -8,10 +8,16 @@ import {
   isValidObjectId,
   listScansPagedByProjectInOrganization,
   OrganizationMembershipModel,
+  OrganizationSecurityPolicyModel,
   ProjectModel,
+  ProjectPolicyOverrideModel,
   ProjectRepositoryConnectionModel,
   requestScanCancellation,
+  resolveEffectiveSecurityPolicy,
   runInTransaction,
+  ScanModel,
+  toOrganizationSecurityPolicyView,
+  toProjectPolicyOverrideView,
 } from '@vibeshield/database';
 
 type TransactionSession = Parameters<Parameters<typeof runInTransaction>[0]>[0];
@@ -22,6 +28,10 @@ import {
 } from '../organizations/organization.permissions.js';
 import { OrganizationError } from '../organizations/organization.types.js';
 import type { PublicScanRecord } from '@vibeshield/types';
+import {
+  buildScanPolicySnapshot,
+  evaluatePreQueuePolicy,
+} from '../policies/policy-evaluation.service.js';
 import { ScanError } from './scan.types.js';
 import type {
   CreateScanInput,
@@ -240,6 +250,49 @@ export function createScanService(dependencies: ScanServiceDependencies = {}): S
             );
           }
 
+          // 4b. Evaluate effective security policy before queueing
+          const [orgPolicyDoc, projectOverrideDoc] = await Promise.all([
+            OrganizationSecurityPolicyModel.findOne({ organizationId }).session(session).lean(),
+            ProjectPolicyOverrideModel.findOne({ organizationId, projectId })
+              .session(session)
+              .lean(),
+          ]);
+          const effectivePolicy = resolveEffectiveSecurityPolicy(
+            toOrganizationSecurityPolicyView(organizationId, orgPolicyDoc),
+            toProjectPolicyOverrideView(organizationId, projectId, projectOverrideDoc)
+          );
+          const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000);
+          const [scansInLastHour, activeScanCount] = await Promise.all([
+            ScanModel.countDocuments({
+              organizationId,
+              projectId,
+              queuedAt: { $gte: oneHourAgo },
+            }).session(session),
+            ScanModel.countDocuments({
+              organizationId,
+              projectId,
+              isActive: true,
+            }).session(session),
+          ]);
+          const policyEvaluation = evaluatePreQueuePolicy({
+            policy: effectivePolicy,
+            triggerSource: 'manual',
+            requestedRef: input.requestedRef,
+            defaultBranch: connection.defaultBranch ?? null,
+            scansInLastHour,
+            activeScanCount,
+            now,
+          });
+          if (!policyEvaluation.allowedToQueue) {
+            throw new ScanError(
+              422,
+              'POLICY_VIOLATION',
+              policyEvaluation.violations[0]?.message ?? 'Scan rejected by security policy',
+              { evaluation: policyEvaluation }
+            );
+          }
+          const policySnapshot = buildScanPolicySnapshot(effectivePolicy, policyEvaluation);
+
           // 5. Atomically create scan + outbox record
           const result = await createQueuedScanWithOutbox(
             {
@@ -253,6 +306,7 @@ export function createScanService(dependencies: ScanServiceDependencies = {}): S
               createdByUserId: actorUserId,
               idempotencyKey: input.idempotencyKey ?? null,
               correlationId: input.correlationId ?? null,
+              policySnapshot,
               now,
             },
             session

@@ -14,9 +14,11 @@ import {
   type FindingCategory,
   type ScanFailureCode,
   type ScanLifecycleStatus,
+  type ScanPolicySnapshot,
   type ScanTriggerSource,
   type ScannerStageStatus,
 } from '@vibeshield/types';
+import { scanPolicySnapshotSchema } from './security-policy.model.js';
 import { redactMongoUri } from '../connection.js';
 import { getOrCreateModel } from '../utils/normalization.js';
 import { sanitizeSingleLineSafeText } from '../utils/redaction.js';
@@ -157,6 +159,7 @@ export interface ScanAttributes {
   acquisition: ScanAcquisitionAttributes | null;
   scannerStages: ScanScannerStageAttributes[];
   findingSummary: ScanFindingSummaryAttributes | null;
+  policySnapshot?: ScanPolicySnapshot | null;
   failureCode: ScanFailureCode | null;
   failureMessage: string | null;
   queuedAt: Date;
@@ -590,6 +593,10 @@ export const scanSchema = new Schema<ScanAttributes>(
     },
     findingSummary: {
       type: scanFindingSummarySchema,
+      default: null,
+    },
+    policySnapshot: {
+      type: scanPolicySnapshotSchema,
       default: null,
     },
     failureCode: {

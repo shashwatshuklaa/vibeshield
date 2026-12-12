@@ -16,6 +16,7 @@ import type {
   InvitationStatus,
   OrganizationMemberView,
   OrganizationRole,
+  OrganizationSecurityPolicyView,
   OrganizationSecurityPosture,
   OrganizationSummary,
   PatchPreviewResult,
@@ -26,7 +27,15 @@ import type {
   PaginatedProjectsResponse,
   PaginatedScanOccurrencesResponse,
   PaginatedScansResponse,
+  PolicyAuditLogView,
+  PolicyEnforcementMode,
+  PolicyFailureHandlingMode,
+  PolicyMandatoryRestrictions,
+  PolicyScannerName,
+  ProjectEffectivePolicyBundle,
   ProjectRepositoryConnectionView,
+  ProjectScanScheduleView,
+  ScanScheduleFrequency,
   PublicAiAuditLogEntry,
   PublicOrganizationAuditLog,
   PublicOrganizationInvitation,
@@ -658,4 +667,122 @@ export async function listOrganizationAuditLogs(
     `/organizations/${organizationId}/audit-logs`
   );
   return res.events;
+}
+
+export async function getOrganizationSecurityPolicy(
+  organizationId: string
+): Promise<OrganizationSecurityPolicyView> {
+  const res = await apiRequest<{ policy: OrganizationSecurityPolicyView }>(
+    `/organizations/${organizationId}/policies`
+  );
+  return res.policy;
+}
+
+export async function updateOrganizationSecurityPolicy(
+  organizationId: string,
+  input: {
+    scanners: {
+      enabled: Record<PolicyScannerName, boolean>;
+      required: Record<PolicyScannerName, boolean>;
+    };
+    severity: {
+      minimumAlertSeverity: Severity;
+      blockingSeverity: Severity | null;
+      thresholds: {
+        CRITICAL: number | null;
+        HIGH: number | null;
+        MEDIUM: number | null;
+        LOW: number | null;
+      };
+    };
+    scan: {
+      allowedTriggerSources: ScanTriggerSource[];
+      defaultBranchOnly: boolean;
+      maxScansPerHour: number | null;
+      maxConcurrentScans: number | null;
+      failureHandling: PolicyFailureHandlingMode;
+      staleScanThresholdDays: number;
+    };
+    enforcementMode: PolicyEnforcementMode;
+    mandatoryRestrictions: PolicyMandatoryRestrictions;
+  }
+): Promise<OrganizationSecurityPolicyView> {
+  const res = await apiRequest<{ policy: OrganizationSecurityPolicyView }>(
+    `/organizations/${organizationId}/policies`,
+    { method: 'PUT', body: input }
+  );
+  return res.policy;
+}
+
+export async function listPolicyAuditLogs(
+  organizationId: string,
+  projectId?: string
+): Promise<PolicyAuditLogView[]> {
+  const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+  const res = await apiRequest<{ events: PolicyAuditLogView[] }>(
+    `/organizations/${organizationId}/policies/history${qs}`
+  );
+  return res.events;
+}
+
+export async function getProjectEffectivePolicy(
+  organizationId: string,
+  projectId: string
+): Promise<ProjectEffectivePolicyBundle> {
+  return await apiRequest<ProjectEffectivePolicyBundle>(
+    `/organizations/${organizationId}/projects/${projectId}/policy`
+  );
+}
+
+export async function updateProjectPolicyOverride(
+  organizationId: string,
+  projectId: string,
+  input: {
+    scanners?: { enabled?: Partial<Record<PolicyScannerName, boolean>> };
+    severity?: {
+      minimumAlertSeverity?: Severity;
+      blockingSeverity?: Severity | null;
+    };
+    scan?: {
+      defaultBranchOnly?: boolean;
+      maxScansPerHour?: number | null;
+      maxConcurrentScans?: number | null;
+      staleScanThresholdDays?: number;
+    };
+    enforcementMode?: PolicyEnforcementMode;
+  }
+): Promise<ProjectEffectivePolicyBundle> {
+  return await apiRequest<ProjectEffectivePolicyBundle>(
+    `/organizations/${organizationId}/projects/${projectId}/policy`,
+    { method: 'PUT', body: input }
+  );
+}
+
+export async function getProjectScanSchedule(
+  organizationId: string,
+  projectId: string
+): Promise<ProjectScanScheduleView> {
+  const res = await apiRequest<{ schedule: ProjectScanScheduleView }>(
+    `/organizations/${organizationId}/projects/${projectId}/schedule`
+  );
+  return res.schedule;
+}
+
+export async function updateProjectScanSchedule(
+  organizationId: string,
+  projectId: string,
+  input: {
+    enabled: boolean;
+    frequency: ScanScheduleFrequency;
+    dayOfWeek: number | null;
+    timeOfDay: string;
+    timezone: string;
+    branch: string | null;
+  }
+): Promise<ProjectScanScheduleView> {
+  const res = await apiRequest<{ schedule: ProjectScanScheduleView }>(
+    `/organizations/${organizationId}/projects/${projectId}/schedule`,
+    { method: 'PUT', body: input }
+  );
+  return res.schedule;
 }

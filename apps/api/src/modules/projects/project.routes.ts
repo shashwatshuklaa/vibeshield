@@ -9,6 +9,8 @@ import {
 import { OrganizationPermission } from '../organizations/organization.permissions.js';
 import { createScanRouter, type ScanRouterDependencies } from '../scans/scan.routes.js';
 import { createFindingRouter, type FindingRouterDependencies } from '../findings/finding.routes.js';
+import { createProjectPolicyAndScheduleRouter } from '../policies/policy.routes.js';
+import type { PolicyService } from '../policies/policy.service.js';
 import { createProjectController } from './project.controller.js';
 import { createProjectService, type ProjectService } from './project.service.js';
 
@@ -23,6 +25,7 @@ export interface ProjectRouterDependencies {
   aiRemediationService?: FindingRouterDependencies['aiRemediationService'];
   remediationPrService?: FindingRouterDependencies['remediationPrService'];
   aiConfig?: FindingRouterDependencies['aiConfig'];
+  policyService?: PolicyService;
 }
 
 /**
@@ -123,6 +126,15 @@ export function createProjectRouter(dependencies: ProjectRouterDependencies): Ro
       remediationPrService: dependencies.remediationPrService,
       aiConfig: dependencies.aiConfig,
       githubConfig: dependencies.githubConfig,
+    })
+  );
+
+  // Mount project policy override and scan schedule routes under /:projectId
+  router.use(
+    '/:projectId',
+    createProjectPolicyAndScheduleRouter({
+      requireOrgMembership,
+      policyService: dependencies.policyService,
     })
   );
 

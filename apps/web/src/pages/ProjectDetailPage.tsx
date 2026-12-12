@@ -10,6 +10,7 @@ import {
   Unlink,
 } from 'lucide-react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { ProjectPolicyAndScheduleSection } from '@/components/policies/ProjectPolicyAndScheduleSection';
 import { TriggerScanForm } from '@/components/scans/TriggerScanForm';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -363,6 +364,14 @@ export function ProjectDetailPage() {
           )}
         </CardContent>
       </Card>
+
+      {activeOrg && project ? (
+        <ProjectPolicyAndScheduleSection
+          organizationId={activeOrg.id}
+          projectId={project.id}
+          actorRole={activeOrg.role}
+        />
+      ) : null}
     </div>
   );
 }

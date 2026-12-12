@@ -1,4 +1,5 @@
 import type { ScanFindingSummary, ScannerStageSummary } from './vulnerability-finding.js';
+import type { ScanPolicySnapshot } from './security-policy.js';
 import {
   type ScanFailureCode,
   type ScanLifecycleStatus,
@@ -124,6 +125,7 @@ export interface PublicScanRecord {
   acquisition: ScanAcquisitionMetadata | null;
   scannerStages?: ScannerStageSummary[];
   findingSummary?: ScanFindingSummary | null;
+  policySnapshot?: ScanPolicySnapshot | null;
   failureCode: ScanFailureCode | null;
   failureMessage: string | null;
   queuedAt: Date | string;

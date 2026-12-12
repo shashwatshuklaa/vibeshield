@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { History, LogOut, MailPlus, Search, ShieldAlert, Trash2, UserCheck } from 'lucide-react';
+import { OrganizationSecurityPolicySection } from '@/components/policies/OrganizationSecurityPolicySection';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -605,6 +606,10 @@ export function SettingsPage() {
           )}
         </CardContent>
       </Card>
+
+      {orgId && activeOrg ? (
+        <OrganizationSecurityPolicySection organizationId={orgId} actorRole={activeOrg.role} />
+      ) : null}
     </div>
   );
 }

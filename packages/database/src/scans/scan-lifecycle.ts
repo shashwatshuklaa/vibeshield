@@ -9,6 +9,7 @@ import {
   type ScanAcquisitionMetadata,
   type ScanFailureCode,
   type ScanLifecycleStatus,
+  type ScanPolicySnapshot,
   type ScanTriggerSource,
 } from '@vibeshield/types';
 import { redactMongoUri, runInTransaction } from '../connection.js';
@@ -118,6 +119,7 @@ export interface CreateQueuedScanInput {
   createdByUserId?: string | null;
   correlationId?: string | null;
   idempotencyKey?: string | null;
+  policySnapshot?: ScanPolicySnapshot | null;
   maxAttempts?: number;
   now?: Date;
 }
@@ -233,6 +235,7 @@ export function toPublicScanRecord(
           infoCount: doc.findingSummary.infoCount,
         }
       : null,
+    ...(doc.policySnapshot ? { policySnapshot: doc.policySnapshot } : {}),
     failureCode: doc.failureCode ?? null,
     failureMessage: doc.failureMessage ?? null,
     queuedAt: doc.queuedAt,
@@ -287,6 +290,7 @@ export async function createQueuedScan(
         createdByUserId: input.createdByUserId ?? null,
         correlationId: input.correlationId ?? null,
         idempotencyKey: input.idempotencyKey ?? null,
+        policySnapshot: input.policySnapshot ?? null,
         attemptCount: 0,
         maxAttempts: input.maxAttempts ?? 3,
         lease: null,
@@ -2608,4 +2612,53 @@ export async function listScansPagedByProjectInOrganization(
     scans: docs.map(toPublicScanRecord),
     total,
   };
+}
+
+/**
+ * Persists an updated policy evaluation snapshot on an active scan under strict worker lease fencing.
+ */
+export async function updateScanPolicySnapshotWithLease(input: {
+  scanId: string;
+  organizationId: string;
+  projectId: string;
+  leaseToken: string;
+  policySnapshot: ScanPolicySnapshot;
+  now?: Date;
+}): Promise<FencedScanMutationResult> {
+  if (
+    !isValidObjectId(input.scanId) ||
+    !isValidObjectId(input.organizationId) ||
+    !isValidObjectId(input.projectId)
+  ) {
+    return { status: 'STALE_OR_CONFLICT', scan: null };
+  }
+  const now = input.now ?? new Date();
+  const updated = await ScanModel.findOneAndUpdate(
+    {
+      _id: input.scanId,
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+      isActive: true,
+      'lease.token': input.leaseToken,
+      'lease.expiresAt': { $gt: now },
+    },
+    {
+      $set: {
+        policySnapshot: {
+          ...input.policySnapshot,
+          evaluatedAt:
+            input.policySnapshot.evaluatedAt instanceof Date
+              ? input.policySnapshot.evaluatedAt
+              : new Date(input.policySnapshot.evaluatedAt),
+        },
+      },
+    },
+    { returnDocument: 'after' }
+  );
+
+  if (!updated) {
+    return { status: 'STALE_OR_CONFLICT', scan: null };
+  }
+
+  return { status: 'UPDATED', scan: toPublicScanRecord(updated) };
 }

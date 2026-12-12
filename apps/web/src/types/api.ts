@@ -580,3 +580,27 @@ export function canArchiveProjects(role: OrganizationRole | null | undefined): b
 export function canManageGitHubIntegrations(role: OrganizationRole | null | undefined): boolean {
   return role === 'OWNER' || role === 'ADMIN';
 }
+
+export function canManagePolicies(role: OrganizationRole | null | undefined): boolean {
+  return role === 'OWNER' || role === 'ADMIN';
+}
+
+export type {
+  EffectiveSecurityPolicy,
+  OrganizationSecurityPolicyView,
+  PolicyAuditLogView,
+  PolicyEnforcementMode,
+  PolicyEvaluationResult,
+  PolicyFailureHandlingMode,
+  PolicyMandatoryRestrictions,
+  PolicyScannerName,
+  ProjectPolicyOverrideView,
+  ProjectScanScheduleView,
+  ScanScheduleFrequency,
+} from '@vibeshield/types';
+
+export interface ProjectEffectivePolicyBundle {
+  organizationPolicy: import('@vibeshield/types').OrganizationSecurityPolicyView;
+  projectOverride: import('@vibeshield/types').ProjectPolicyOverrideView;
+  effectivePolicy: import('@vibeshield/types').EffectiveSecurityPolicy;
+}

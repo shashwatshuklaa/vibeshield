@@ -1,6 +1,7 @@
 import {
   cancelScanWithLease,
   claimQueuedScanForAcquisition,
+  compareSeverityRank,
   completeScanWithLease,
   failScanWithLease,
   findScanByIdInOrganization,
@@ -9,6 +10,7 @@ import {
   releaseScanLeaseForRetry,
   renewScanWorkerLease,
   transitionScanToInProgress,
+  updateScanPolicySnapshotWithLease,
   updateScanScannerStagesWithLease,
 } from '@vibeshield/database';
 import {
@@ -18,10 +20,13 @@ import {
   type ScanQueueJobPayload,
 } from '@vibeshield/queue';
 import {
+  Severity,
   ScanFailureCodeValue,
+  type PolicyViolationRecord,
   type ScanFailureCode,
   type ScanLifecycleStatus,
   type ScannerStageSummary,
+  type ScanPolicySnapshot,
 } from '@vibeshield/types';
 import {
   ArchiveExtractionError,
@@ -40,6 +45,7 @@ import {
 import type { WorkerConfig } from '../config/env.js';
 import type { SecurityScanJobProcessor } from '../runtime/security-worker.js';
 import {
+  createDefaultScannerAdapters,
   runScannerPipeline,
   type ScannerAdapter,
   type ScannerCommandExecutor,
@@ -82,6 +88,7 @@ export interface SecurityScanLifecycleDeps {
   renewScanWorkerLease: typeof renewScanWorkerLease;
   transitionScanToInProgress: typeof transitionScanToInProgress;
   updateScanScannerStagesWithLease: typeof updateScanScannerStagesWithLease;
+  updateScanPolicySnapshotWithLease?: typeof updateScanPolicySnapshotWithLease;
   persistScanFindingsWithLease: typeof persistScanFindingsWithLease;
   completeScanWithLease: typeof completeScanWithLease;
   failScanWithLease: typeof failScanWithLease;
@@ -294,6 +301,7 @@ export function createSecurityScanProcessor(
     renewScanWorkerLease,
     transitionScanToInProgress,
     updateScanScannerStagesWithLease,
+    updateScanPolicySnapshotWithLease,
     persistScanFindingsWithLease,
     completeScanWithLease,
     failScanWithLease,
@@ -616,12 +624,38 @@ export function createSecurityScanProcessor(
         return { status: 'LEASE_LOST', scanId };
       }
 
+      const policySnapshot = scanAfterAcquire?.policySnapshot ?? null;
+      const workerEnabledScanners = new Set(
+        config.enabledScanners ?? ['semgrep', 'gitleaks', 'trivy', 'osv']
+      );
+      let resolvedAdapters = options.scannerAdapters;
+      if (!resolvedAdapters && policySnapshot) {
+        for (const requiredScanner of policySnapshot.requiredScanners) {
+          if (!workerEnabledScanners.has(requiredScanner)) {
+            throw new ScannerPipelineFailureError(
+              `Required scanner "${requiredScanner}" is unavailable in worker configuration.`,
+              false
+            );
+          }
+        }
+        const effectiveEnabled = policySnapshot.enabledScanners.filter((name) =>
+          workerEnabledScanners.has(name)
+        );
+        if (effectiveEnabled.length === 0) {
+          throw new ScannerPipelineFailureError(
+            'Security policy left no enabled scanners available for execution.',
+            false
+          );
+        }
+        resolvedAdapters = createDefaultScannerAdapters(effectiveEnabled);
+      }
+
       const pipelineResult = await runScannerPipeline({
         workspacePath: workspaceHandle.workspacePath,
         config,
         signal: executionAbortController.signal,
         logger,
-        adapters: options.scannerAdapters,
+        adapters: resolvedAdapters,
         executor: options.scannerExecutor,
         secretsToRedact,
         onStagesUpdated: async (stages) => {
@@ -682,6 +716,51 @@ export function createSecurityScanProcessor(
       if (persistResult.status !== 'PERSISTED') {
         leaseLost = true;
         return { status: 'LEASE_LOST', scanId };
+      }
+
+      if (policySnapshot && lifecycle.updateScanPolicySnapshotWithLease) {
+        const postViolations: PolicyViolationRecord[] = [...policySnapshot.violations];
+        for (const requiredScanner of policySnapshot.requiredScanners) {
+          const stage = pipelineResult.stages.find((s) => s.scannerName === requiredScanner);
+          if (!stage || stage.status !== 'COMPLETED') {
+            postViolations.push({
+              code: 'REQUIRED_SCANNER_FAILED',
+              scannerName: requiredScanner,
+              message: `Required scanner "${requiredScanner}" did not complete successfully`,
+            });
+          }
+        }
+        if (policySnapshot.blockingSeverity) {
+          const blockingRank = policySnapshot.blockingSeverity;
+          const blockingMatch = pipelineResult.findings.find(
+            (f) => compareSeverityRank(f.severity as Severity, blockingRank) >= 0
+          );
+          if (blockingMatch) {
+            postViolations.push({
+              code: 'BLOCKING_SEVERITY_EXCEEDED',
+              severity: blockingMatch.severity as Severity,
+              message: `Scan detected findings at or above blocking severity ${blockingRank}`,
+            });
+          }
+        }
+        const updatedSnapshot: ScanPolicySnapshot = {
+          ...policySnapshot,
+          evaluationStatus:
+            postViolations.length === 0
+              ? 'COMPLIANT'
+              : policySnapshot.enforcementMode === 'ENFORCED'
+                ? 'VIOLATED'
+                : 'WARNING',
+          violations: postViolations,
+          evaluatedAt: new Date(),
+        };
+        await lifecycle.updateScanPolicySnapshotWithLease({
+          scanId,
+          organizationId,
+          projectId,
+          leaseToken,
+          policySnapshot: updatedSnapshot,
+        });
       }
 
       const completeResult = await lifecycle.completeScanWithLease({

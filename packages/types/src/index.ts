@@ -6,4 +6,5 @@ export * from './enums/finding.js';
 // Entities
 export * from './entities/project.js';
 export * from './entities/scan-job.js';
+export * from './entities/security-policy.js';
 export * from './entities/vulnerability-finding.js';

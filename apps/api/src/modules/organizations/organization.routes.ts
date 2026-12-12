@@ -11,6 +11,8 @@ import type { AuthService } from '../auth/auth.service.js';
 import { createAuthService } from '../auth/auth.service.js';
 import type { AuthRuntimeConfig } from '../auth/auth.types.js';
 import { createGitHubRouter } from '../github/github.routes.js';
+import { createOrganizationPolicyRouter } from '../policies/policy.routes.js';
+import type { PolicyService } from '../policies/policy.service.js';
 import type { GitHubService } from '../github/github.service.js';
 import type { GitHubRepositoryConnectionService } from '../github/github-connection.service.js';
 import { createProjectRouter } from '../projects/project.routes.js';
@@ -40,6 +42,7 @@ import { OrganizationError } from './organization.types.js';
 export interface OrganizationRouterDependencies {
   organizationService?: OrganizationService;
   organizationTeamService?: OrganizationTeamService;
+  policyService?: PolicyService;
   invitationRateLimiter?: RequestHandler;
   securityPostureService?: SecurityPostureService;
   projectService?: ProjectService;
@@ -435,6 +438,15 @@ export function createOrganizationRouter(
       aiRemediationService: dependencies.aiRemediationService,
       remediationPrService: dependencies.remediationPrService,
       aiConfig: dependencies.aiConfig,
+      policyService: dependencies.policyService,
+    })
+  );
+
+  router.use(
+    '/:organizationId/policies',
+    createOrganizationPolicyRouter({
+      requireOrgMembership,
+      policyService: dependencies.policyService,
     })
   );
 

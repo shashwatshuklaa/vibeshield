@@ -44,6 +44,10 @@ import {
   type ScanReconcilerDependencies,
   type ScanReconcilerQueueLike,
 } from './modules/scans/scan-reconciler.js';
+import {
+  createScanScheduleDispatcher,
+  type ScanScheduleDispatcher,
+} from './modules/policies/scan-schedule-dispatcher.js';
 
 export interface ServerLogger {
   info?: (message: string) => void;
@@ -91,6 +95,7 @@ let activeServer: Server | null = null;
 let activeInternalServer: Server | null = null;
 let activeScanDispatcher: ScanOutboxDispatcher | null = null;
 let activeScanReconciler: ScanReconciler | null = null;
+let activeScanScheduleDispatcher: ScanScheduleDispatcher | null = null;
 let activeDisconnectDb: () => Promise<void> = disconnectDatabase;
 let activeDisconnectQueue: () => Promise<void> = async () => undefined;
 let shutdownPromise: Promise<void> | null = null;
@@ -380,6 +385,13 @@ export async function startServer(dependencies: ServerDependencies = {}): Promis
   }
   activeScanReconciler = startedReconciler;
 
+  const startedScheduleDispatcher = createScanScheduleDispatcher({
+    isDatabaseReady: isDatabaseConnected,
+    logger,
+  });
+  startedScheduleDispatcher.start();
+  activeScanScheduleDispatcher = startedScheduleDispatcher;
+
   return startedPublicServer;
 }
 
@@ -431,6 +443,7 @@ export function shutdownServer(
   const internalServerToClose = activeInternalServer;
   const dispatcherToStop = activeScanDispatcher;
   const reconcilerToStop = activeScanReconciler;
+  const scheduleDispatcherToStop = activeScanScheduleDispatcher;
 
   shutdownPromise = (async () => {
     let shutdownError: Error | null = null;
@@ -473,6 +486,20 @@ export function shutdownServer(
         }
         logger.error?.(
           `[VibeShield OutboxDispatcher] Error while stopping outbox dispatcher: ${formatSafeError(error)}`
+        );
+      }
+    }
+
+    if (scheduleDispatcherToStop) {
+      try {
+        await scheduleDispatcherToStop.stop();
+        logger.info?.('[VibeShield ScheduleDispatcher] Scan schedule dispatcher stopped.');
+      } catch (error) {
+        if (!shutdownError) {
+          shutdownError = error instanceof Error ? error : new Error(formatSafeError(error));
+        }
+        logger.error?.(
+          `[VibeShield ScheduleDispatcher] Error while stopping schedule dispatcher: ${formatSafeError(error)}`
         );
       }
     }
