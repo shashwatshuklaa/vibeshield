@@ -5,6 +5,7 @@ import {
   disconnectDatabase,
   formatSafeError,
   isDatabaseConnected,
+  syncAllDatabaseIndexes,
 } from '@vibeshield/database';
 import {
   closeQueueResources,
@@ -62,6 +63,7 @@ export interface ServerLogger {
 export interface ServerDependencies {
   envSource?: Record<string, string | undefined>;
   connectDb?: (uri: string) => Promise<void>;
+  syncIndexes?: () => Promise<unknown>;
   disconnectDb?: () => Promise<void>;
   connectQueue?: (config: QueueRuntimeConfig) => Promise<void>;
   disconnectQueue?: () => Promise<void>;
@@ -129,6 +131,7 @@ export async function startServer(dependencies: ServerDependencies = {}): Promis
   const {
     envSource,
     connectDb = (uri: string) => connectDatabase(uri),
+    syncIndexes = dependencies.connectDb ? async () => [] : () => syncAllDatabaseIndexes(),
     disconnectDb = () => disconnectDatabase(),
     connectQueue,
     disconnectQueue,
@@ -149,8 +152,14 @@ export async function startServer(dependencies: ServerDependencies = {}): Promis
   const config = getApiConfig(envSource);
   const internalConfig = toInternalApiConfig(config);
 
-  // 2. Establish MongoDB connection before binding HTTP ports
+  // 2. Establish MongoDB connection and synchronize schema indexes before binding HTTP ports
   await connectDb(config.MONGODB_URI);
+  try {
+    await syncIndexes();
+  } catch (indexError) {
+    await disconnectDb().catch(() => undefined);
+    throw indexError;
+  }
 
   // 3. Initialize optional Redis & BullMQ foundation explicitly when enabled
   const queueConfig = toQueueConfig(config);

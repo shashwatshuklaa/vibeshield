@@ -1,0 +1,152 @@
+services:
+  mongodb:
+    image: mongo:7
+    command: ['mongod', '--replSet', 'rs0', '--bind_all']
+    restart: unless-stopped
+    volumes:
+      - mongodb_data:/data/db
+    networks:
+      - vibeshield-internal
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'mongosh',
+          '--quiet',
+          '--eval',
+          "try { if (rs.status().ok === 1) quit(0); } catch (e) {} try { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'mongodb:27017' }] }); } catch (e) {} quit(rs.status().ok === 1 ? 0 : 1);",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  redis:
+    image: redis:7-alpine
+    command: ['redis-server', '--appendonly', 'yes']
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    networks:
+      - vibeshield-internal
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 4000
+      API_PREFIX: /api/v1
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongodb:27017/vibeshield?replicaSet=rs0}
+      QUEUE_ENABLED: 'true'
+      QUEUE_REQUIRED: 'true'
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      CORS_ORIGIN: ${CORS_ORIGIN:?CORS_ORIGIN is required}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET is required}
+      JWT_ACCESS_TTL: ${JWT_ACCESS_TTL:-15m}
+      JWT_ISSUER: ${JWT_ISSUER:-vibeshield-api}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-vibeshield-clients}
+      AUTH_REFRESH_TOKEN_TTL: ${AUTH_REFRESH_TOKEN_TTL:-7d}
+      INTERNAL_API_ENABLED: ${INTERNAL_API_ENABLED:-true}
+      INTERNAL_API_HOST: 0.0.0.0
+      INTERNAL_API_PORT: ${INTERNAL_API_PORT:-4001}
+      INTERNAL_WORKER_AUTH_SECRET: ${INTERNAL_WORKER_AUTH_SECRET:?INTERNAL_WORKER_AUTH_SECRET is required}
+    networks:
+      - vibeshield-internal
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:4000/api/v1/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api/v1}
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - '${WEB_PORT:-8080}:8080'
+    networks:
+      - vibeshield-internal
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:8080/']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  worker:
+    build:
+      context: .
+      dockerfile: workers/security-worker/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongodb:27017/vibeshield?replicaSet=rs0}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      INTERNAL_API_BASE_URL: ${INTERNAL_API_BASE_URL:-http://api:4001}
+      INTERNAL_WORKER_AUTH_SECRET: ${INTERNAL_WORKER_AUTH_SECRET:?INTERNAL_WORKER_AUTH_SECRET is required}
+      WORKER_WORKSPACE_DIR: /tmp/vibeshield-worker
+      SCANNER_EXECUTION_MODE: ${SCANNER_EXECUTION_MODE:-docker}
+      SCANNER_ENABLED_SCANNERS: ${SCANNER_ENABLED_SCANNERS:-semgrep,gitleaks,trivy,osv}
+      SCANNER_CACHE_DIR: /app/.scanner-cache
+      SCANNER_TRIVY_CACHE_DIR: /app/.scanner-cache/trivy-cache
+      SCANNER_OSV_LOCAL_DB_DIR: /app/.scanner-cache/osv-db
+      SCANNER_SEMGREP_RULES_DIR: /app/.scanner-cache/semgrep-rules
+      SCANNER_PROVISION_MANIFEST_PATH: /app/.scanner-cache/provision-manifest.json
+    volumes:
+      - scanner_cache:/app/.scanner-cache:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - vibeshield-internal
+    healthcheck:
+      test: ['CMD', 'node', 'scripts/scanners/diagnose-scanners.mjs']
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  mongodb_data:
+  redis_data:
+  scanner_cache:
+
+networks:
+  vibeshield-internal:
+    driver: bridge

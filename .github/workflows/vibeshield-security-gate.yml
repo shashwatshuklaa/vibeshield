@@ -12,7 +12,11 @@ permissions:
 
 jobs:
   vibeshield-security-gate:
-    if: ${{ vars.VIBESHIELD_ENABLED == 'true' }}
+    # Skip fork pull requests safely: GitHub Actions does not pass repository secrets to fork PRs,
+    # and we intentionally avoid pull_request_target so untrusted fork code never runs with secrets.
+    if: >-
+      vars.VIBESHIELD_ENABLED == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     steps:
       - name: Run VibeShield CI Security Gate
