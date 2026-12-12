@@ -1,5 +1,6 @@
 import {
   EMAIL_REGEX,
+  INVITATION_STATUSES,
   isValidObjectId,
   MEMBERSHIP_STATUSES,
   normalizeEmail,
@@ -91,5 +92,29 @@ export const transferOwnershipSchema = z
       .refine((value) => isValidObjectId(value), {
         message: 'Must be a valid user identifier',
       }),
+  })
+  .strict();
+
+export const listMembersQuerySchema = z
+  .object({
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(25),
+    search: z.string().trim().max(100).optional(),
+  })
+  .strict();
+
+export const createInvitationSchema = addOrganizationMemberSchema;
+
+export const listInvitationsQuerySchema = z
+  .object({
+    status: z.enum(INVITATION_STATUSES).optional(),
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(25),
+  })
+  .strict();
+
+export const invitationTokenBodySchema = z
+  .object({
+    token: z.string().trim().min(16).max(256),
   })
   .strict();

@@ -453,6 +453,85 @@ export interface UpgradeInstallationPermissionsResponse {
   reason: string;
 }
 
+export interface OrganizationMemberView {
+  membershipId: string;
+  userId: string;
+  email: string;
+  displayName: string;
+  role: OrganizationRole;
+  status: 'ACTIVE' | 'INVITED' | 'SUSPENDED';
+  createdAt: string;
+}
+
+export interface PaginatedMembersResponse {
+  members: OrganizationMemberView[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}
+
+export type InvitationStatus = 'PENDING' | 'ACCEPTED' | 'REVOKED' | 'EXPIRED';
+
+export interface PublicOrganizationInvitation {
+  id: string;
+  organizationId: string;
+  email: string;
+  role: OrganizationRole;
+  status: InvitationStatus;
+  invitedByUserId: string;
+  expiresAt: string;
+  lastSentAt: string;
+  acceptedAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaginatedInvitationsResponse {
+  invitations: PublicOrganizationInvitation[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}
+
+export interface InvitationDeliveryResult {
+  delivered: boolean;
+  mode: 'configured' | 'not_configured';
+  reason?: string;
+}
+
+export interface InspectedInvitationView {
+  organizationName: string;
+  organizationSlug: string;
+  role: OrganizationRole;
+  invitedEmailMasked: string;
+  status: InvitationStatus;
+  expiresAt: string;
+}
+
+export interface PublicOrganizationAuditLog {
+  id: string;
+  organizationId: string;
+  actorUserId: string;
+  action: string;
+  targetUserId: string | null;
+  targetInvitationId: string | null;
+  previousRole: OrganizationRole | null;
+  newRole: OrganizationRole | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export function canManageMembers(role: OrganizationRole | null | undefined): boolean {
+  return role === 'OWNER' || role === 'ADMIN';
+}
+
 export interface PublicRemediationSuggestion {
   id: string;
   organizationId: string;

@@ -6,11 +6,13 @@ import {
   type Severity,
 } from '@vibeshield/types';
 import {
+  acceptOrganizationInvitation,
   analyzeFindingWithAi,
   archiveProject,
   cancelScan,
   connectProjectRepository,
   createFindingRemediationPr,
+  createOrganizationInvitation,
   createProject,
   decideFindingSuggestion,
   disconnectProjectRepository,
@@ -22,29 +24,39 @@ import {
   getProject,
   getProjectRepository,
   getScan,
+  inspectOrganizationInvitation,
+  leaveOrganization,
   listFindingAiAuditEvents,
   listFindingPullRequests,
   listFindingSuggestions,
   listGitHubInstallations,
   listGitHubRepositories,
+  listOrganizationAuditLogs,
+  listOrganizationInvitations,
+  listOrganizationMembers,
   listOrganizations,
   listProjectFindings,
   listProjects,
   listScanOccurrences,
   listScans,
   previewFindingSuggestionPatch,
+  removeOrganizationMember,
+  resendOrganizationInvitation,
   restoreProject,
+  revokeOrganizationInvitation,
   startGitHubInstallation,
   syncGitHubInstallationPermissions,
   syncProjectRepository,
   triggerScan,
   updateFindingStatus,
+  updateOrganizationMemberRole,
   updateProject,
   upgradeGitHubInstallationPermissions,
   type ListFindingsFilters,
   type ListScansFilters,
 } from '@/services/security.service';
 import { useAuthStore } from '@/stores/auth-store';
+import type { InvitationStatus, OrganizationRole } from '@/types/api';
 
 export function useOrganizationsQuery(enabled = true) {
   const accessToken = useAuthStore((s) => s.accessToken);
@@ -558,6 +570,130 @@ export function useSyncInstallationPermissionsMutation(organizationId: string | 
       void queryClient.invalidateQueries({
         queryKey: ['finding-github-capability', organizationId],
       });
+    },
+  });
+}
+
+export function useOrganizationMembersQuery(
+  organizationId: string | null,
+  params: { page?: number; limit?: number; search?: string } = {}
+) {
+  return useQuery({
+    queryKey: ['organization-members', organizationId, params],
+    queryFn: () => listOrganizationMembers(organizationId!, params),
+    enabled: Boolean(organizationId),
+  });
+}
+
+export function useOrganizationInvitationsQuery(
+  organizationId: string | null,
+  params: { status?: InvitationStatus; page?: number; limit?: number } = {}
+) {
+  return useQuery({
+    queryKey: ['organization-invitations', organizationId, params],
+    queryFn: () => listOrganizationInvitations(organizationId!, params),
+    enabled: Boolean(organizationId),
+  });
+}
+
+export function useOrganizationAuditLogsQuery(organizationId: string | null) {
+  return useQuery({
+    queryKey: ['organization-audit-logs', organizationId],
+    queryFn: () => listOrganizationAuditLogs(organizationId!),
+    enabled: Boolean(organizationId),
+  });
+}
+
+export function useCreateInvitationMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { email: string; role: OrganizationRole }) =>
+      createOrganizationInvitation(organizationId!, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['organization-invitations', organizationId],
+      });
+      void queryClient.invalidateQueries({ queryKey: ['organization-audit-logs', organizationId] });
+    },
+  });
+}
+
+export function useResendInvitationMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (invitationId: string) =>
+      resendOrganizationInvitation(organizationId!, invitationId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['organization-invitations', organizationId],
+      });
+      void queryClient.invalidateQueries({ queryKey: ['organization-audit-logs', organizationId] });
+    },
+  });
+}
+
+export function useRevokeInvitationMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (invitationId: string) =>
+      revokeOrganizationInvitation(organizationId!, invitationId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['organization-invitations', organizationId],
+      });
+      void queryClient.invalidateQueries({ queryKey: ['organization-audit-logs', organizationId] });
+    },
+  });
+}
+
+export function useUpdateMemberRoleMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ membershipId, role }: { membershipId: string; role: OrganizationRole }) =>
+      updateOrganizationMemberRole(organizationId!, membershipId, role),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['organization-members', organizationId] });
+      void queryClient.invalidateQueries({ queryKey: ['organization-audit-logs', organizationId] });
+    },
+  });
+}
+
+export function useRemoveMemberMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (membershipId: string) => removeOrganizationMember(organizationId!, membershipId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['organization-members', organizationId] });
+      void queryClient.invalidateQueries({ queryKey: ['organization-audit-logs', organizationId] });
+    },
+  });
+}
+
+export function useLeaveOrganizationMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => leaveOrganization(organizationId!),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['organizations'] });
+    },
+  });
+}
+
+export function useInspectInvitationQuery(token: string | null) {
+  return useQuery({
+    queryKey: ['organization-invitation-inspect', token],
+    queryFn: () => inspectOrganizationInvitation(token!),
+    enabled: Boolean(token && token.trim().length > 0),
+    retry: false,
+  });
+}
+
+export function useAcceptInvitationMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (token: string) => acceptOrganizationInvitation(token),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['organizations'] });
     },
   });
 }

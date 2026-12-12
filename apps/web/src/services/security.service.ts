@@ -11,16 +11,25 @@ import type {
   DiscoverUserInstallationsResponse,
   GitHubInstallationView,
   GitHubRemediationCapability,
+  InspectedInvitationView,
+  InvitationDeliveryResult,
+  InvitationStatus,
+  OrganizationMemberView,
+  OrganizationRole,
   OrganizationSecurityPosture,
   OrganizationSummary,
   PatchPreviewResult,
   PaginatedFindingsResponse,
   PaginatedGitHubRepositoriesResponse,
+  PaginatedInvitationsResponse,
+  PaginatedMembersResponse,
   PaginatedProjectsResponse,
   PaginatedScanOccurrencesResponse,
   PaginatedScansResponse,
   ProjectRepositoryConnectionView,
   PublicAiAuditLogEntry,
+  PublicOrganizationAuditLog,
+  PublicOrganizationInvitation,
   PublicProject,
   PublicRemediationPullRequest,
   PublicRemediationSuggestion,
@@ -526,4 +535,127 @@ export async function syncGitHubInstallationPermissions(
     `/organizations/${organizationId}/github/installations/${installationRecordId}/sync-permissions`,
     { method: 'POST', body: {} }
   );
+}
+
+export async function listOrganizationMembers(
+  organizationId: string,
+  params: { page?: number; limit?: number; search?: string } = {}
+): Promise<PaginatedMembersResponse> {
+  const qs = new URLSearchParams();
+  qs.set('page', String(params.page ?? 1));
+  qs.set('limit', String(params.limit ?? 25));
+  if (params.search?.trim()) qs.set('search', params.search.trim());
+  return await apiRequest<PaginatedMembersResponse>(
+    `/organizations/${organizationId}/members?${qs.toString()}`
+  );
+}
+
+export async function updateOrganizationMemberRole(
+  organizationId: string,
+  membershipId: string,
+  role: OrganizationRole
+): Promise<OrganizationMemberView> {
+  const res = await apiRequest<{ member: OrganizationMemberView }>(
+    `/organizations/${organizationId}/members/${membershipId}`,
+    { method: 'PATCH', body: { role } }
+  );
+  return res.member;
+}
+
+export async function removeOrganizationMember(
+  organizationId: string,
+  membershipId: string
+): Promise<void> {
+  await apiRequest<{ message: string }>(
+    `/organizations/${organizationId}/members/${membershipId}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function leaveOrganization(organizationId: string): Promise<void> {
+  await apiRequest<{ message: string }>(`/organizations/${organizationId}/leave`, {
+    method: 'POST',
+    body: {},
+  });
+}
+
+export async function createOrganizationInvitation(
+  organizationId: string,
+  input: { email: string; role: OrganizationRole }
+): Promise<{
+  invitation: PublicOrganizationInvitation;
+  delivery: InvitationDeliveryResult;
+  oneTimeInviteToken?: string;
+}> {
+  return await apiRequest(`/organizations/${organizationId}/invitations`, {
+    method: 'POST',
+    body: input,
+  });
+}
+
+export async function listOrganizationInvitations(
+  organizationId: string,
+  params: { status?: InvitationStatus; page?: number; limit?: number } = {}
+): Promise<PaginatedInvitationsResponse> {
+  const qs = new URLSearchParams();
+  if (params.status) qs.set('status', params.status);
+  if (params.page !== undefined) qs.set('page', String(params.page));
+  if (params.limit !== undefined) qs.set('limit', String(params.limit));
+  const query = qs.toString();
+  return await apiRequest<PaginatedInvitationsResponse>(
+    `/organizations/${organizationId}/invitations${query ? `?${query}` : ''}`
+  );
+}
+
+export async function resendOrganizationInvitation(
+  organizationId: string,
+  invitationId: string
+): Promise<{
+  invitation: PublicOrganizationInvitation;
+  delivery: InvitationDeliveryResult;
+  oneTimeInviteToken?: string;
+}> {
+  return await apiRequest(`/organizations/${organizationId}/invitations/${invitationId}/resend`, {
+    method: 'POST',
+    body: {},
+  });
+}
+
+export async function revokeOrganizationInvitation(
+  organizationId: string,
+  invitationId: string
+): Promise<PublicOrganizationInvitation> {
+  const res = await apiRequest<{ invitation: PublicOrganizationInvitation }>(
+    `/organizations/${organizationId}/invitations/${invitationId}/revoke`,
+    { method: 'POST', body: {} }
+  );
+  return res.invitation;
+}
+
+export async function inspectOrganizationInvitation(
+  token: string
+): Promise<InspectedInvitationView> {
+  const res = await apiRequest<{ invitation: InspectedInvitationView }>(
+    '/organizations/invitations/inspect',
+    { method: 'POST', body: { token } }
+  );
+  return res.invitation;
+}
+
+export async function acceptOrganizationInvitation(
+  token: string
+): Promise<{ organizationId: string; membershipId: string; role: OrganizationRole }> {
+  const res = await apiRequest<{
+    membership: { organizationId: string; membershipId: string; role: OrganizationRole };
+  }>('/organizations/invitations/accept', { method: 'POST', body: { token } });
+  return res.membership;
+}
+
+export async function listOrganizationAuditLogs(
+  organizationId: string
+): Promise<PublicOrganizationAuditLog[]> {
+  const res = await apiRequest<{ events: PublicOrganizationAuditLog[] }>(
+    `/organizations/${organizationId}/audit-logs`
+  );
+  return res.events;
 }

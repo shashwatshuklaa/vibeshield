@@ -63,6 +63,43 @@ function createMockFetch(role: 'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER' = 'MEMBER
       );
     }
 
+    if (url.includes('/organizations/org-1/members')) {
+      return new Response(
+        JSON.stringify({
+          members: [
+            {
+              membershipId: 'mem-1',
+              userId: 'u1',
+              email: 'alex@vibeshield.dev',
+              displayName: 'Alex Rivera',
+              role,
+              status: 'ACTIVE',
+              createdAt: '2026-12-01T00:00:00Z',
+            },
+          ],
+          pagination: { page: 1, limit: 10, total: 1, totalPages: 1 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('/organizations/org-1/invitations')) {
+      return new Response(
+        JSON.stringify({
+          invitations: [],
+          pagination: { page: 1, limit: 25, total: 0, totalPages: 0 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('/organizations/org-1/audit-logs')) {
+      return new Response(JSON.stringify({ events: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
     if (url.includes('/organizations/org-1/security-posture')) {
       return new Response(
         JSON.stringify({

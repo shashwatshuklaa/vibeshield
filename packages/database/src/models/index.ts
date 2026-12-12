@@ -196,3 +196,16 @@ export {
   type RemediationPullRequestAttributes,
   type RemediationPullRequestDocument,
 } from './remediation-pull-request.model.js';
+
+export {
+  INVITATION_STATUSES,
+  InvitationStatusValue,
+  ORGANIZATION_AUDIT_ACTIONS,
+  OrganizationInvitationModel,
+  OrganizationAuditLogModel,
+  type InvitationStatus,
+  type OrganizationAuditAction,
+  type OrganizationInvitationAttributes,
+  type OrganizationInvitationDocument,
+  type OrganizationAuditLogAttributes,
+} from './organization-team.model.js';

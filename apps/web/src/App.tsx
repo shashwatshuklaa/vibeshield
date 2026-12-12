@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppShell } from '@/components/layout/AppShell';
 import { AppErrorBoundary, LoadingState } from '@/components/ui/state-panels';
+import { AcceptInvitationPage } from '@/pages/AcceptInvitationPage';
 import { FindingsPage } from '@/pages/FindingsPage';
 import { GitHubCallbackPage } from '@/pages/GitHubCallbackPage';
 import { IntegrationsPage } from '@/pages/IntegrationsPage';
@@ -76,6 +77,7 @@ export function AppRoutes() {
         <Route path="findings" element={<FindingsPage />} />
         <Route path="integrations" element={<IntegrationsPage />} />
         <Route path="integrations/github/callback" element={<GitHubCallbackPage />} />
+        <Route path="invitations/accept" element={<AcceptInvitationPage />} />
         <Route path="settings" element={<SettingsPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
