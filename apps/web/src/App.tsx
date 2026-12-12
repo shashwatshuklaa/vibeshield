@@ -12,6 +12,7 @@ import { OverviewPage } from '@/pages/OverviewPage';
 import { ProjectCreatePage } from '@/pages/ProjectCreatePage';
 import { ProjectDetailPage } from '@/pages/ProjectDetailPage';
 import { ProjectsPage } from '@/pages/ProjectsPage';
+import { ReportsPage } from '@/pages/ReportsPage';
 import { ScanDetailPage } from '@/pages/ScanDetailPage';
 import { ScansPage } from '@/pages/ScansPage';
 import { SettingsPage } from '@/pages/SettingsPage';
@@ -75,6 +76,7 @@ export function AppRoutes() {
         <Route path="scans" element={<ScansPage />} />
         <Route path="scans/:scanId" element={<ScanDetailPage />} />
         <Route path="findings" element={<FindingsPage />} />
+        <Route path="reports" element={<ReportsPage />} />
         <Route path="integrations" element={<IntegrationsPage />} />
         <Route path="integrations/github/callback" element={<GitHubCallbackPage />} />
         <Route path="invitations/accept" element={<AcceptInvitationPage />} />

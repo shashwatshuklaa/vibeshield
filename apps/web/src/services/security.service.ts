@@ -20,6 +20,7 @@ import type {
   OrganizationSecurityPosture,
   OrganizationSummary,
   PaginatedNotificationsResponse,
+  PaginatedReportHistoryResponse,
   PatchPreviewResult,
   PaginatedFindingsResponse,
   PaginatedGitHubRepositoriesResponse,
@@ -42,6 +43,10 @@ import type {
   NotificationPreferenceView,
   PublicNotificationRecord,
   PublicNotificationWebhookView,
+  GeneratedReportView,
+  ReportFormat,
+  ReportType,
+  ReportTypeDescriptor,
   ScanScheduleFrequency,
   PublicAiAuditLogEntry,
   PublicOrganizationAuditLog,
@@ -920,4 +925,72 @@ export async function listNotificationWebhookDeliveries(
     `/organizations/${organizationId}/notifications/webhooks/deliveries`
   );
   return res.deliveries;
+}
+
+export async function listReportTypes(organizationId: string): Promise<ReportTypeDescriptor[]> {
+  const res = await apiRequest<{ reportTypes: ReportTypeDescriptor[] }>(
+    `/organizations/${organizationId}/reports/types`
+  );
+  return res.reportTypes;
+}
+
+export async function listReportHistory(
+  organizationId: string,
+  params: { page?: number; limit?: number; reportType?: ReportType } = {}
+): Promise<PaginatedReportHistoryResponse> {
+  const qs = new URLSearchParams();
+  qs.set('page', String(params.page ?? 1));
+  qs.set('limit', String(params.limit ?? 20));
+  if (params.reportType) qs.set('reportType', params.reportType);
+  return await apiRequest<PaginatedReportHistoryResponse>(
+    `/organizations/${organizationId}/reports/history?${qs.toString()}`
+  );
+}
+
+export async function generateSecurityReport(
+  organizationId: string,
+  input: {
+    reportType: ReportType;
+    format: ReportFormat;
+    fromDate?: string;
+    toDate?: string;
+    projectId?: string;
+    scanId?: string;
+    branch?: string;
+    severity?: Severity;
+    scanner?: PolicyScannerName;
+  }
+): Promise<GeneratedReportView> {
+  const res = await apiRequest<{ report: GeneratedReportView }>(
+    `/organizations/${organizationId}/reports/generate`,
+    { method: 'POST', body: input }
+  );
+  return res.report;
+}
+
+export async function downloadSecurityReport(
+  organizationId: string,
+  reportId: string,
+  accessToken: string | null
+): Promise<{ blob: Blob; filename: string }> {
+  const headers: Record<string, string> = {};
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
+  const response = await fetch(
+    `/api/v1/organizations/${organizationId}/reports/${reportId}/download`,
+    {
+      method: 'GET',
+      credentials: 'include',
+      headers,
+    }
+  );
+  if (!response.ok) {
+    throw new Error(`Failed to download report (HTTP ${response.status})`);
+  }
+  const disposition = response.headers.get('Content-Disposition') ?? '';
+  const match = /filename="([^"]+)"/.exec(disposition);
+  const filename = match?.[1] ?? `vibeshield-report-${reportId}`;
+  const blob = await response.blob();
+  return { blob, filename };
 }

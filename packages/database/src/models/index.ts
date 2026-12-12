@@ -265,3 +265,13 @@ export {
   type NotificationDeliveryOutboxAttributes,
   type NotificationDeliveryLogAttributes,
 } from './notification.model.js';
+
+export {
+  REPORT_RETENTION_DAYS,
+  MAX_REPORT_ARTIFACT_BYTES,
+  securityReportSchema,
+  SecurityReportModel,
+  toGeneratedReportView,
+  type SecurityReportAttributes,
+  type SecurityReportDocument,
+} from './security-report.model.js';

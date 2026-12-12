@@ -18,6 +18,7 @@ import {
   decideFindingSuggestion,
   disconnectProjectRepository,
   generateFindingSuggestion,
+  generateSecurityReport,
   getFinding,
   getFindingGitHubCapability,
   getLatestFindingAnalysis,
@@ -47,6 +48,8 @@ import {
   listPolicyAuditLogs,
   listProjectFindings,
   listProjects,
+  listReportHistory,
+  listReportTypes,
   listScanOccurrences,
   listScans,
   markAllNotificationsRead,
@@ -73,7 +76,12 @@ import {
   type ListScansFilters,
 } from '@/services/security.service';
 import { useAuthStore } from '@/stores/auth-store';
-import type { InvitationStatus, NotificationEventType, OrganizationRole } from '@/types/api';
+import type {
+  InvitationStatus,
+  NotificationEventType,
+  OrganizationRole,
+  ReportType,
+} from '@/types/api';
 
 export function useOrganizationsQuery(enabled = true) {
   const accessToken = useAuthStore((s) => s.accessToken);
@@ -912,5 +920,35 @@ export function useNotificationWebhookDeliveriesQuery(
     queryKey: ['notification-webhook-deliveries', organizationId],
     queryFn: () => listNotificationWebhookDeliveries(organizationId!),
     enabled: Boolean(organizationId) && enabled,
+  });
+}
+
+export function useReportTypesQuery(organizationId: string | null) {
+  return useQuery({
+    queryKey: ['report-types', organizationId],
+    queryFn: () => listReportTypes(organizationId!),
+    enabled: Boolean(organizationId),
+  });
+}
+
+export function useReportHistoryQuery(
+  organizationId: string | null,
+  params: { page?: number; limit?: number; reportType?: ReportType } = {}
+) {
+  return useQuery({
+    queryKey: ['report-history', organizationId, params],
+    queryFn: () => listReportHistory(organizationId!, params),
+    enabled: Boolean(organizationId),
+  });
+}
+
+export function useGenerateReportMutation(organizationId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof generateSecurityReport>[1]) =>
+      generateSecurityReport(organizationId!, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['report-history', organizationId] });
+    },
   });
 }

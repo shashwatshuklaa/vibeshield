@@ -3,6 +3,7 @@ import {
   Activity,
   ChevronLeft,
   ChevronRight,
+  FileText,
   FolderGit2,
   GitBranch,
   LayoutDashboard,
@@ -35,6 +36,7 @@ const NAV_ITEMS: NavItem[] = [
   { label: 'Projects', to: '/projects', icon: FolderGit2 },
   { label: 'Scans', to: '/scans', icon: Activity },
   { label: 'Findings', to: '/findings', icon: ShieldAlert },
+  { label: 'Reports', to: '/reports', icon: FileText },
   { label: 'Integrations', to: '/integrations', icon: GitBranch },
   { label: 'Settings', to: '/settings', icon: Settings },
 ];

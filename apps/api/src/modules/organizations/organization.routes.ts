@@ -15,6 +15,8 @@ import { createNotificationRouter } from '../notifications/notification.routes.j
 import type { NotificationService } from '../notifications/notification.service.js';
 import { createOrganizationPolicyRouter } from '../policies/policy.routes.js';
 import type { PolicyService } from '../policies/policy.service.js';
+import { createReportRouter } from '../reports/report.routes.js';
+import type { ReportService } from '../reports/report.service.js';
 import type { GitHubService } from '../github/github.service.js';
 import type { GitHubRepositoryConnectionService } from '../github/github-connection.service.js';
 import { createProjectRouter } from '../projects/project.routes.js';
@@ -46,6 +48,7 @@ export interface OrganizationRouterDependencies {
   organizationTeamService?: OrganizationTeamService;
   policyService?: PolicyService;
   notificationService?: NotificationService;
+  reportService?: ReportService;
   invitationRateLimiter?: RequestHandler;
   securityPostureService?: SecurityPostureService;
   projectService?: ProjectService;
@@ -458,6 +461,14 @@ export function createOrganizationRouter(
     createNotificationRouter({
       requireOrgMembership,
       notificationService: dependencies.notificationService,
+    })
+  );
+
+  router.use(
+    '/:organizationId/reports',
+    createReportRouter({
+      requireOrgMembership,
+      reportService: dependencies.reportService,
     })
   );
 

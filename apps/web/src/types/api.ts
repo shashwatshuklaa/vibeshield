@@ -594,7 +594,21 @@ export type {
   NotificationPriority,
   PublicNotificationRecord,
   PublicNotificationWebhookView,
+  GeneratedReportView,
+  ReportFormat,
+  ReportType,
+  ReportTypeDescriptor,
 } from '@vibeshield/types';
+
+export interface PaginatedReportHistoryResponse {
+  reports: import('@vibeshield/types').GeneratedReportView[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}
 
 export interface PaginatedNotificationsResponse {
   notifications: import('@vibeshield/types').PublicNotificationRecord[];
