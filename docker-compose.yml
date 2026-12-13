@@ -129,15 +129,18 @@ services:
       INTERNAL_API_BASE_URL: ${INTERNAL_API_BASE_URL:-http://api:4001}
       INTERNAL_WORKER_AUTH_SECRET: ${INTERNAL_WORKER_AUTH_SECRET:?INTERNAL_WORKER_AUTH_SECRET is required}
       WORKER_WORKSPACE_DIR: /tmp/vibeshield-worker
+      WORKER_WORKSPACE_HOST_DIR: ${WORKER_WORKSPACE_HOST_DIR:?WORKER_WORKSPACE_HOST_DIR is required}
       SCANNER_EXECUTION_MODE: ${SCANNER_EXECUTION_MODE:-docker}
       SCANNER_ENABLED_SCANNERS: ${SCANNER_ENABLED_SCANNERS:-semgrep,gitleaks,trivy,osv}
       SCANNER_CACHE_DIR: /app/.scanner-cache
+      SCANNER_CACHE_HOST_DIR: ${SCANNER_CACHE_HOST_DIR:?SCANNER_CACHE_HOST_DIR is required}
       SCANNER_TRIVY_CACHE_DIR: /app/.scanner-cache/trivy-cache
       SCANNER_OSV_LOCAL_DB_DIR: /app/.scanner-cache/osv-db
       SCANNER_SEMGREP_RULES_DIR: /app/.scanner-cache/semgrep-rules
       SCANNER_PROVISION_MANIFEST_PATH: /app/.scanner-cache/provision-manifest.json
     volumes:
-      - scanner_cache:/app/.scanner-cache:ro
+      - ${SCANNER_CACHE_HOST_DIR:?SCANNER_CACHE_HOST_DIR is required}:/app/.scanner-cache:ro
+      - ${WORKER_WORKSPACE_HOST_DIR:?WORKER_WORKSPACE_HOST_DIR is required}:/tmp/vibeshield-worker:rw
       - /var/run/docker.sock:/var/run/docker.sock
     group_add:
       - '${DOCKER_GID:-989}'
@@ -153,7 +156,6 @@ services:
 volumes:
   mongodb_data:
   redis_data:
-  scanner_cache:
 
 networks:
   vibeshield-internal:

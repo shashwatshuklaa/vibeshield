@@ -93,15 +93,19 @@ async function waitForRedis(containerName, port, password) {
   throw new Error(`Timed out waiting for Redis readiness in container ${containerName}`);
 }
 
-async function runVitestE2E(envOverrides) {
+async function runVitestE2E(envOverrides, extraArgs = []) {
   return new Promise((resolve, reject) => {
-    const child = spawn('pnpm', ['exec', 'vitest', 'run', '--config', 'vitest.e2e.config.mts'], {
-      stdio: 'inherit',
-      env: {
-        ...process.env,
-        ...envOverrides,
-      },
-    });
+    const child = spawn(
+      'pnpm',
+      ['exec', 'vitest', 'run', '--config', 'vitest.e2e.config.mts', ...extraArgs],
+      {
+        stdio: 'inherit',
+        env: {
+          ...process.env,
+          ...envOverrides,
+        },
+      }
+    );
 
     child.on('error', reject);
     child.on('exit', (code) => {
@@ -111,9 +115,10 @@ async function runVitestE2E(envOverrides) {
 }
 
 async function main() {
+  const extraVitestArgs = process.argv.slice(2);
   if (process.env.MONGODB_INTEGRATION_URI && process.env.REDIS_INTEGRATION_URI) {
     console.log('[e2e] Using pre-configured MONGODB_INTEGRATION_URI and REDIS_INTEGRATION_URI.');
-    const exitCode = await runVitestE2E({});
+    const exitCode = await runVitestE2E({}, extraVitestArgs);
     process.exit(exitCode);
   }
 
@@ -204,10 +209,13 @@ async function main() {
     const replicaUri = `mongodb://127.0.0.1:${rsPort}/vibeshield_e2e?replicaSet=rs0`;
     const redisUri = `redis://:${EPHEMERAL_REDIS_PASSWORD}@127.0.0.1:${redisPort}/0`;
 
-    const exitCode = await runVitestE2E({
-      MONGODB_INTEGRATION_URI: replicaUri,
-      REDIS_INTEGRATION_URI: redisUri,
-    });
+    const exitCode = await runVitestE2E(
+      {
+        MONGODB_INTEGRATION_URI: replicaUri,
+        REDIS_INTEGRATION_URI: redisUri,
+      },
+      extraVitestArgs
+    );
     process.exitCode = exitCode;
   } finally {
     console.log('[e2e] Cleaning up ephemeral MongoDB and Redis containers...');

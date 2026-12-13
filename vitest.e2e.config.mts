@@ -9,7 +9,7 @@ export default defineConfig({
       'workers/**/*.e2e.{test,spec}.ts',
     ],
     exclude: ['**/node_modules/**', '**/dist/**', '**/build/**', '**/.turbo/**', '**/.next/**'],
-    testTimeout: 60_000,
+    testTimeout: 120_000,
     hookTimeout: 60_000,
     fileParallelism: false,
   },

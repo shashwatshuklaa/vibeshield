@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, realpath, rename, rm, rmdir, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { isDatabaseConnected, ScanModel } from '@vibeshield/database';
@@ -680,8 +680,12 @@ export async function cleanupOrphanedWorkspaces(
       continue;
     }
 
-    // Pass C: Direct/legacy `vs-ws-*` workspace directories in base root
-    if (!entry.startsWith(WORKSPACE_DIR_PREFIX)) {
+    // Pass C: Direct/legacy `vs-ws-*` workspace directories and expired scanner scratch dirs in base root
+    const isLegacyScanWorkspace = entry.startsWith(WORKSPACE_DIR_PREFIX);
+    const isEphemeralScannerScratch =
+      entry.startsWith('vs-scanner-out-') || entry.startsWith('vs-trivy-db-');
+
+    if (!isLegacyScanWorkspace && !isEphemeralScannerScratch) {
       continue;
     }
 
@@ -694,18 +698,31 @@ export async function cleanupOrphanedWorkspaces(
         continue;
       }
 
-      const scanMatch = WORKSPACE_SCAN_ID_PREFIX_REGEX.exec(entry);
-      if (scanMatch) {
-        if (await hasActiveScanLeaseInDb(scanMatch[1]!)) {
-          skippedActiveCount += 1;
-          continue;
+      if (isLegacyScanWorkspace) {
+        const scanMatch = WORKSPACE_SCAN_ID_PREFIX_REGEX.exec(entry);
+        if (scanMatch) {
+          if (await hasActiveScanLeaseInDb(scanMatch[1]!)) {
+            skippedActiveCount += 1;
+            continue;
+          }
+        } else if (usingDefaultScanVerifier && !isDatabaseConnected()) {
+          throw new Error('MongoDB connection unavailable for workspace lease verification.');
         }
-      } else if (usingDefaultScanVerifier && !isDatabaseConnected()) {
-        throw new Error('MongoDB connection unavailable for workspace lease verification.');
-      }
 
-      const outcome = await cleanupWorkspaceDirectory(candidatePath, baseRealpath);
-      if (!outcome.alreadyCleaned) {
+        const outcome = await cleanupWorkspaceDirectory(candidatePath, baseRealpath);
+        if (!outcome.alreadyCleaned) {
+          removedCount += 1;
+        }
+      } else {
+        const scratchRealpath = await realpath(candidatePath);
+        if (path.dirname(scratchRealpath) !== baseRealpath) {
+          throw new ArchiveExtractionError(
+            'WORKSPACE_CONTAINMENT_ERROR',
+            'Scanner scratch directory escaped base workspace root.',
+            [baseRealpath, scratchRealpath]
+          );
+        }
+        await rm(scratchRealpath, { recursive: true, force: false });
         removedCount += 1;
       }
     } catch (error) {

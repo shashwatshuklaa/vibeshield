@@ -5,6 +5,11 @@ import {
   type NormalizedFindingPersistenceInput,
 } from '@vibeshield/types';
 import { verifyProvisionedScannerImage } from './diagnostics.js';
+import {
+  prepareDockerScannerExecutionContext,
+  readScannerOutputFileOrStdout,
+  type PreparedDockerScannerMounts,
+} from './docker-paths.js';
 import { buildIsolatedDockerRunArgs, defaultScannerCommandExecutor } from './scanner-runner.js';
 import {
   boundDescription,
@@ -174,6 +179,7 @@ export const gitleaksAdapter: ScannerAdapter = {
     const maxOutputBytes = context.config.scannerMaxOutputBytes ?? 16_777_216;
 
     const targetPath = mode === 'docker' ? '/workspace' : context.workspacePath;
+    const reportPath = mode === 'docker' ? '/output/report.json' : '/dev/stdout';
     const gitleaksArgs = [
       'detect',
       '--no-git',
@@ -182,7 +188,7 @@ export const gitleaksAdapter: ScannerAdapter = {
       '--report-format',
       'json',
       '--report-path',
-      '/dev/stdout',
+      reportPath,
       '--log-level',
       'error',
       '--redact',
@@ -206,28 +212,54 @@ export const gitleaksAdapter: ScannerAdapter = {
       dockerImageRef = verified.verifiedImageRef;
     }
 
-    const command = mode === 'docker' ? 'docker' : 'gitleaks';
-    const args =
-      mode === 'docker'
-        ? buildIsolatedDockerRunArgs({
-            image: dockerImageRef,
-            workspacePath: context.workspacePath,
-            memory: context.config.scannerContainerMemory ?? '1024m',
-            cpus: context.config.scannerContainerCpus ?? '1.0',
-            pidsLimit: context.config.scannerContainerPidsLimit ?? 128,
-            containerArgs: gitleaksArgs,
-          })
-        : gitleaksArgs;
+    let dockerMounts: PreparedDockerScannerMounts | null = null;
+    let result;
+    let rawReport = '';
+    try {
+      if (mode === 'docker') {
+        dockerMounts = await prepareDockerScannerExecutionContext({
+          scannerName: 'gitleaks',
+          workspacePath: context.workspacePath,
+          config: context.config,
+          verifyRealWorkspaceOnDisk: context.executor === defaultScannerCommandExecutor,
+        });
+      }
 
-    const result = await context.executor({
-      scannerName: 'gitleaks',
-      command,
-      args,
-      cwd: context.workspacePath,
-      timeoutMs,
-      maxOutputBytes,
-      signal: context.signal,
-    });
+      const command = mode === 'docker' ? 'docker' : 'gitleaks';
+      const args =
+        mode === 'docker' && dockerMounts
+          ? buildIsolatedDockerRunArgs({
+              image: dockerImageRef,
+              workspacePath: dockerMounts.hostWorkspacePath,
+              outputPath: dockerMounts.hostOutputPath,
+              memory: context.config.scannerContainerMemory ?? '1024m',
+              cpus: context.config.scannerContainerCpus ?? '1.0',
+              pidsLimit: context.config.scannerContainerPidsLimit ?? 128,
+              containerArgs: gitleaksArgs,
+            })
+          : gitleaksArgs;
+
+      result = await context.executor({
+        scannerName: 'gitleaks',
+        command,
+        args,
+        cwd: context.workspacePath,
+        timeoutMs,
+        maxOutputBytes,
+        signal: context.signal,
+      });
+
+      if (!result.aborted && !result.timedOut && (result.exitCode === 0 || result.exitCode === 1)) {
+        rawReport = await readScannerOutputFileOrStdout({
+          outputHandle: dockerMounts?.outputHandle ?? null,
+          fallbackStdout: result.stdout,
+          maxOutputBytes,
+          scannerName: 'gitleaks',
+        });
+      }
+    } finally {
+      await dockerMounts?.cleanup();
+    }
 
     if (result.aborted) {
       throw new ScannerExecutionError('gitleaks', 'SCANNER_ABORTED', 'Gitleaks execution aborted.');
@@ -248,7 +280,7 @@ export const gitleaksAdapter: ScannerAdapter = {
       );
     }
 
-    const parsed = parseGitleaksReport(result.stdout, context.workspacePath);
+    const parsed = parseGitleaksReport(rawReport, context.workspacePath);
     const finishedAt = now();
     return {
       stage: {

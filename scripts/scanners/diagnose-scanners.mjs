@@ -32,6 +32,9 @@ const report = await runScannerRuntimeDiagnostics({
       path.join(defaultCache, 'provision-manifest.json'),
     scannerSemgrepRuleset: process.env.SCANNER_SEMGREP_RULESET || '/semgrep-rules',
     workspaceParentDir: process.env.WORKER_WORKSPACE_DIR,
+    workspaceHostParentDir: process.env.WORKER_WORKSPACE_HOST_DIR,
+    scannerCacheDir: process.env.SCANNER_CACHE_DIR,
+    scannerCacheHostDir: process.env.SCANNER_CACHE_HOST_DIR,
   },
 });
 

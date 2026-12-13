@@ -47,6 +47,9 @@ cp .env.example .env
 - `JWT_ACCESS_SECRET`: Random secret, minimum 32 characters (`openssl rand -hex 32`).
 - `INTERNAL_API_ENABLED=true` and `INTERNAL_WORKER_AUTH_SECRET`: Random HMAC secret, minimum 32 characters (`openssl rand -hex 32`), shared between `api` and `worker`.
 - `INTERNAL_API_BASE_URL=http://api:4001` (for `worker` inside Docker Compose).
+- `WORKER_WORKSPACE_HOST_DIR`: Absolute non-root host directory path bind-mounted into `worker` at `/tmp/vibeshield-worker` (must exist on host, be owned by UID `1000` (`node` in worker container), and must **not** be a symlink or group/world-writable). Example setup: `install -d -m 0700 -o 1000 -g 1000 /var/lib/vibeshield/workspaces`.
+- `SCANNER_CACHE_HOST_DIR`: Absolute non-root host directory path containing provisioned offline caches and `provision-manifest.json`, bind-mounted read-only into `worker` at `/app/.scanner-cache`.
+- `DOCKER_GID`: Numeric group ID owning `/var/run/docker.sock` on the Docker host (e.g. `stat -c '%g' /var/run/docker.sock`; Compose defaults to `989`).
 
 ### Reverse Proxy, Cookies, and HTTPS
 
@@ -62,7 +65,7 @@ cp .env.example .env
 
 ---
 
-## 4. Scanner Image & Offline Database Provisioning
+## 4. Scanner Image, Shared Workspace & Offline Database Provisioning
 
 Before starting `worker` in `SCANNER_EXECUTION_MODE=docker`, provision the pinned scanner images, offline Trivy/OSV vulnerability databases, and local Semgrep ruleset:
 
@@ -71,9 +74,25 @@ pnpm scanners:provision
 pnpm scanners:diagnose
 ```
 
-For Docker Compose deployments using the `scanner_cache` named volume, copy `.scanner-cache` into the `scanner_cache` volume or bind-mount your provisioned `.scanner-cache` directory read-only into `worker` at `/app/.scanner-cache`.
+### Container-to-Host Shared Workspace & Cache Architecture
 
-The worker container healthcheck runs `node scripts/scanners/diagnose-scanners.mjs` and reports unhealthy if Docker, any configured scanner image, offline database, or the Semgrep ruleset is missing or mismatched.
+In Docker Compose deployments, `worker` invokes sibling scanner containers through `/var/run/docker.sock` on the **host Docker daemon**. The host daemon resolves `--mount=type=bind,src=...` paths on the **host filesystem**, not inside the `worker` container's filesystem:
+
+1. **Shared Workspace Mount (`WORKER_WORKSPACE_DIR` <-> `WORKER_WORKSPACE_HOST_DIR`):**
+   - `worker` extracts untrusted repository archives into isolated `0700` per-scan directories and allocates separate `0700` per-execution `/output` and ephemeral Trivy DB directories under `WORKER_WORKSPACE_DIR` (`/tmp/vibeshield-worker`).
+   - Docker Compose bind-mounts `${WORKER_WORKSPACE_HOST_DIR}:/tmp/vibeshield-worker:rw`.
+   - Before invoking `docker run`, `worker` verifies non-symlink/containment constraints (`lstat`, `realpath`, no `..`, no commas/control characters) and translates `/tmp/vibeshield-worker/...` to `${WORKER_WORKSPACE_HOST_DIR}/...`.
+2. **Offline Cache Mount (`SCANNER_CACHE_DIR` <-> `SCANNER_CACHE_HOST_DIR`):**
+   - Docker Compose bind-mounts `${SCANNER_CACHE_HOST_DIR}:/app/.scanner-cache:ro`.
+   - `worker` translates `/app/.scanner-cache/semgrep-rules`, `trivy-cache`, and `osv-db` into `${SCANNER_CACHE_HOST_DIR}/...` when mounting read-only caches into scanner containers.
+3. **Scanner Container Isolation Boundaries:**
+   - Source code is mounted read-only at `/workspace` (`dst=/workspace,readonly`).
+   - Scanner reports are written strictly to a separate per-execution `0700` directory mounted at `/output`, which is removed on success, failure, timeout, cancellation, and startup orphan sweeps (`vs-scanner-out-*`, `vs-trivy-db-*`).
+   - Every scanner container runs with `--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--pids-limit`, `--memory`, `--cpus`, scrubbed subprocess environment variables, non-root `--user`, and **never** mounts `/var/run/docker.sock`.
+4. **Docker Socket Permissions & Security Implications:**
+   - Mounting `/var/run/docker.sock` into `worker` grants container-creation access on the host Docker daemon (`DOCKER_GID` via `group_add`). Treat `worker` as a privileged control-plane boundary: never expose ports on `worker`, never share its filesystem with `api`/`web`, and keep repository untrusted code strictly confined to `--network=none --read-only` sibling scanner containers.
+
+The worker container healthcheck runs `node scripts/scanners/diagnose-scanners.mjs` and reports unhealthy (`NOT_READY`) if Docker, any pinned image, offline database, Semgrep ruleset, or required container-to-host path mapping (`WORKER_WORKSPACE_HOST_DIR` / `SCANNER_CACHE_HOST_DIR`) is missing or invalid.
 
 ---
 
@@ -125,6 +144,7 @@ Run the automated end-to-end acceptance suite (spins up ephemeral MongoDB replic
 
 ```bash
 pnpm run test:e2e
+pnpm run test:e2e:docker
 ```
 
 Run real isolated Docker scanner smoke tests (requires `pnpm scanners:provision`):
@@ -133,8 +153,13 @@ Run real isolated Docker scanner smoke tests (requires `pnpm scanners:provision`
 pnpm scanners:smoke
 ```
 
-## 9. Backup, Recovery, and Known Limitations
+## 9. Troubleshooting, Backup, and Known Limitations
 
+- **Troubleshooting `worker` Docker scanner mounts**:
+  - **`docker-workspace-host-mapping` / `docker-cache-host-mapping` failed**: Ensure `WORKER_WORKSPACE_DIR` + `WORKER_WORKSPACE_HOST_DIR` and `SCANNER_CACHE_DIR` + `SCANNER_CACHE_HOST_DIR` are all set to absolute non-root paths without commas, `..`, or NUL bytes.
+  - **`WORKSPACE_CONTAINMENT_ERROR` on startup**: Ensure `WORKER_WORKSPACE_HOST_DIR` exists on the host, is **not** a symlink, is owned by UID `1000` (matching `USER node` inside `worker`), and has restrictive permissions (`0700` or `0755`, not group/world writable without sticky bit).
+  - **`permission denied` on `/var/run/docker.sock`**: Check `stat -c '%g' /var/run/docker.sock` on the host and set `DOCKER_GID` in `.env` accordingly.
+  - **`bind source path does not exist` from host Docker**: Verify `${WORKER_WORKSPACE_HOST_DIR}` and `${SCANNER_CACHE_HOST_DIR}` point to the real paths on the Docker daemon host (not paths valid only inside another container).
 - **Backups**: Back up the `mongodb_data` volume (using `mongodump` on a consistent snapshot) and `redis_data` (`appendonly.aof` / RDB snapshots). Store backups encrypted off-host.
-- **Worker Docker socket**: `SCANNER_EXECUTION_MODE=docker` requires `worker` to access `/var/run/docker.sock` to launch isolated sibling containers (`--network=none`). For stricter host isolation in multi-tenant environments, run `worker` against a dedicated rootless Docker daemon or DinD sidecar.
+- **Worker Docker socket (residual risk)**: `SCANNER_EXECUTION_MODE=docker` requires `worker` to access `/var/run/docker.sock` to launch isolated sibling containers (`--network=none`). Because host Docker socket access is equivalent to host root control over Docker, run `worker` on dedicated single-purpose hosts, or against a dedicated rootless Docker daemon / isolated DinD runtime for multi-tenant isolation (note: if running Docker-in-Docker on another host/container, `WORKER_WORKSPACE_HOST_DIR` must still match the path namespace visible to that target Docker daemon).
 - **Zero-downtime rotation**: Rotate `JWT_ACCESS_SECRET` and `INTERNAL_WORKER_AUTH_SECRET` during maintenance windows; `GITHUB_WEBHOOK_SECRET_PREVIOUS` supports zero-downtime GitHub webhook secret rotation.

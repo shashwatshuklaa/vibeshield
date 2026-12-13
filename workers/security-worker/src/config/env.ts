@@ -21,7 +21,12 @@ export function isValidWorkspaceParentDir(rawDir: string): boolean {
     return false;
   }
   const trimmed = rawDir.trim();
-  if (trimmed.length === 0 || trimmed.includes('\0') || !path.isAbsolute(trimmed)) {
+  if (
+    trimmed.length === 0 ||
+    /[\0\r\n,]/.test(trimmed) ||
+    !path.isAbsolute(trimmed) ||
+    trimmed.split(/[\\/]+/).includes('..')
+  ) {
     return false;
   }
   const resolved = path.resolve(trimmed);
@@ -229,7 +234,16 @@ const workerEnvSchema = baseEnvSchema
       .trim()
       .refine(isValidWorkspaceParentDir, {
         message:
-          'WORKER_WORKSPACE_DIR must be an absolute non-root directory path without NUL bytes.',
+          'WORKER_WORKSPACE_DIR must be an absolute non-root directory path without NUL bytes, commas, or traversal segments.',
+      })
+      .transform((value) => path.resolve(value))
+      .optional(),
+    WORKER_WORKSPACE_HOST_DIR: z
+      .string()
+      .trim()
+      .refine(isValidWorkspaceParentDir, {
+        message:
+          'WORKER_WORKSPACE_HOST_DIR must be an absolute non-root directory path without NUL bytes, commas, or traversal segments.',
       })
       .transform((value) => path.resolve(value))
       .optional(),
@@ -351,6 +365,24 @@ const workerEnvSchema = baseEnvSchema
       })
       .transform((value) => path.resolve(value))
       .optional(),
+    SCANNER_CACHE_DIR: z
+      .string()
+      .trim()
+      .refine(isValidWorkspaceParentDir, {
+        message:
+          'SCANNER_CACHE_DIR must be an absolute non-root directory path without NUL bytes, commas, or traversal segments.',
+      })
+      .transform((value) => path.resolve(value))
+      .optional(),
+    SCANNER_CACHE_HOST_DIR: z
+      .string()
+      .trim()
+      .refine(isValidWorkspaceParentDir, {
+        message:
+          'SCANNER_CACHE_HOST_DIR must be an absolute non-root directory path without NUL bytes, commas, or traversal segments.',
+      })
+      .transform((value) => path.resolve(value))
+      .optional(),
     SCANNER_ENABLED_SCANNERS: z
       .string()
       .trim()
@@ -422,6 +454,22 @@ const workerEnvSchema = baseEnvSchema
       });
     }
 
+    if (env.WORKER_WORKSPACE_HOST_DIR !== undefined && env.WORKER_WORKSPACE_DIR === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['WORKER_WORKSPACE_HOST_DIR'],
+        message: 'WORKER_WORKSPACE_DIR is required when WORKER_WORKSPACE_HOST_DIR is configured.',
+      });
+    }
+
+    if (env.SCANNER_CACHE_HOST_DIR !== undefined && env.SCANNER_CACHE_DIR === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['SCANNER_CACHE_HOST_DIR'],
+        message: 'SCANNER_CACHE_DIR is required when SCANNER_CACHE_HOST_DIR is configured.',
+      });
+    }
+
     if (env.INTERNAL_WORKER_AUTH_SECRET !== undefined) {
       const forbiddenMatches = [
         env.JWT_ACCESS_SECRET,
@@ -466,6 +514,7 @@ export interface WorkerConfig {
   shutdownGraceMs: number;
   queuePrefix: string;
   workspaceParentDir?: string;
+  workspaceHostParentDir?: string;
   internalApiBaseUrl?: string;
   readonly internalWorkerAuthSecret?: string;
   scannerExecutionMode?: ScannerExecutionMode;
@@ -480,6 +529,8 @@ export interface WorkerConfig {
   scannerSemgrepRuleset?: string;
   scannerTrivyCacheDir?: string;
   scannerOsvLocalDbDir?: string;
+  scannerCacheDir?: string;
+  scannerCacheHostDir?: string;
   enabledScanners?: SupportedScannerName[];
 }
 
@@ -514,6 +565,9 @@ export function loadWorkerConfig(
     ...(parsed.WORKER_WORKSPACE_DIR !== undefined
       ? { workspaceParentDir: parsed.WORKER_WORKSPACE_DIR }
       : {}),
+    ...(parsed.WORKER_WORKSPACE_HOST_DIR !== undefined
+      ? { workspaceHostParentDir: parsed.WORKER_WORKSPACE_HOST_DIR }
+      : {}),
     ...(parsed.INTERNAL_API_BASE_URL !== undefined
       ? { internalApiBaseUrl: parsed.INTERNAL_API_BASE_URL }
       : {}),
@@ -541,6 +595,12 @@ export function loadWorkerConfig(
       : {}),
     ...(parsed.SCANNER_OSV_LOCAL_DB_DIR !== undefined
       ? { scannerOsvLocalDbDir: parsed.SCANNER_OSV_LOCAL_DB_DIR }
+      : {}),
+    ...(parsed.SCANNER_CACHE_DIR !== undefined
+      ? { scannerCacheDir: parsed.SCANNER_CACHE_DIR }
+      : {}),
+    ...(parsed.SCANNER_CACHE_HOST_DIR !== undefined
+      ? { scannerCacheHostDir: parsed.SCANNER_CACHE_HOST_DIR }
       : {}),
     enabledScanners: parseEnabledScannersList(parsed.SCANNER_ENABLED_SCANNERS),
   };

@@ -1,5 +1,9 @@
 import { spawn } from 'node:child_process';
 import {
+  assertSafeDockerMountSourcePath,
+  assertSeparateWorkspaceAndOutputPaths,
+} from './docker-paths.js';
+import {
   ScannerExecutionError,
   type ScannerCommandExecutor,
   type ScannerCommandRequest,
@@ -12,6 +16,11 @@ const SAFE_SUBPROCESS_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
 export interface IsolatedDockerRunOptions {
   image: string;
   workspacePath: string;
+  /**
+   * Separate controlled writable host directory mounted exclusively at `/output`.
+   * Must never equal or overlap with `workspacePath`.
+   */
+  outputPath?: string;
   memory: string;
   cpus: string;
   pidsLimit: number;
@@ -29,6 +38,16 @@ export interface IsolatedDockerRunOptions {
  * untrusted-repository scanners in an isolated container sandbox.
  */
 export function buildIsolatedDockerRunArgs(options: IsolatedDockerRunOptions): string[] {
+  const safeWorkspacePath = assertSafeDockerMountSourcePath(
+    options.workspacePath,
+    'Docker workspace path'
+  );
+  let safeOutputPath: string | undefined;
+  if (options.outputPath !== undefined) {
+    safeOutputPath = assertSafeDockerMountSourcePath(options.outputPath, 'Docker output path');
+    assertSeparateWorkspaceAndOutputPaths(safeWorkspacePath, safeOutputPath);
+  }
+
   const hostUid = typeof process.getuid === 'function' ? process.getuid() : 65532;
   const hostGid = typeof process.getgid === 'function' ? process.getgid() : 65532;
   const containerUser = hostUid !== 0 ? `${hostUid}:${hostGid}` : '65532:65532';
@@ -47,18 +66,61 @@ export function buildIsolatedDockerRunArgs(options: IsolatedDockerRunOptions): s
     `--user=${containerUser}`,
     '--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m',
     '--workdir=/workspace',
-    `--mount=type=bind,src=${options.workspacePath},dst=/workspace,readonly`,
+    `--mount=type=bind,src=${safeWorkspacePath},dst=/workspace,readonly`,
   ];
+
+  if (safeOutputPath !== undefined) {
+    args.push(`--mount=type=bind,src=${safeOutputPath},dst=/output`);
+  }
 
   if (options.extraReadOnlyMounts) {
     for (const mount of options.extraReadOnlyMounts) {
-      args.push(`--mount=type=bind,src=${mount.source},dst=${mount.target},readonly`);
+      const safeSource = assertSafeDockerMountSourcePath(
+        mount.source,
+        'Docker read-only mount source'
+      );
+      if (/[\0\r\n,]/.test(mount.target) || !mount.target.startsWith('/')) {
+        throw new ScannerExecutionError(
+          'semgrep',
+          'SCANNER_EXECUTION_FAILED',
+          'Docker mount target must be an absolute path without unsafe characters.'
+        );
+      }
+      args.push(`--mount=type=bind,src=${safeSource},dst=${mount.target},readonly`);
     }
   }
 
   if (options.extraWritableMounts) {
     for (const mount of options.extraWritableMounts) {
-      args.push(`--mount=type=bind,src=${mount.source},dst=${mount.target}`);
+      const safeSource = assertSafeDockerMountSourcePath(
+        mount.source,
+        'Docker writable mount source'
+      );
+      if (/[\0\r\n,]/.test(mount.target) || !mount.target.startsWith('/')) {
+        throw new ScannerExecutionError(
+          'semgrep',
+          'SCANNER_EXECUTION_FAILED',
+          'Docker writable mount target must be an absolute path without unsafe characters.'
+        );
+      }
+      if (mount.target === '/workspace' || mount.target.startsWith('/workspace/')) {
+        throw new ScannerExecutionError(
+          'semgrep',
+          'SCANNER_EXECUTION_FAILED',
+          'Writable mounts must never target the read-only /workspace directory.'
+        );
+      }
+      if (
+        safeOutputPath !== undefined &&
+        (mount.target === '/output' || mount.target.startsWith('/output/'))
+      ) {
+        throw new ScannerExecutionError(
+          'semgrep',
+          'SCANNER_EXECUTION_FAILED',
+          'Extra writable mounts must not overlap with /output.'
+        );
+      }
+      args.push(`--mount=type=bind,src=${safeSource},dst=${mount.target}`);
     }
   }
 

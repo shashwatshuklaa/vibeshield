@@ -5,6 +5,12 @@ import {
   type NormalizedFindingPersistenceInput,
 } from '@vibeshield/types';
 import { verifyOsvOfflineDb, verifyProvisionedScannerImage } from './diagnostics.js';
+import {
+  prepareDockerScannerExecutionContext,
+  readScannerOutputFileOrStdout,
+  translateWorkerPathToHostDockerPath,
+  type PreparedDockerScannerMounts,
+} from './docker-paths.js';
 import { buildIsolatedDockerRunArgs, defaultScannerCommandExecutor } from './scanner-runner.js';
 import {
   boundDescription,
@@ -239,6 +245,7 @@ export const osvAdapter: ScannerAdapter = {
       '--format',
       'json',
       '--experimental-offline-vulnerabilities',
+      ...(mode === 'docker' ? ['--output', '/output/report.json'] : []),
       '-r',
       targetPath,
     ];
@@ -259,38 +266,71 @@ export const osvAdapter: ScannerAdapter = {
       dockerImageRef = verified.verifiedImageRef;
     }
 
-    const command = mode === 'docker' ? 'docker' : 'osv-scanner';
-    const args =
-      mode === 'docker'
-        ? buildIsolatedDockerRunArgs({
-            image: dockerImageRef,
-            workspacePath: context.workspacePath,
-            memory: context.config.scannerContainerMemory ?? '1024m',
-            cpus: context.config.scannerContainerCpus ?? '1.0',
-            pidsLimit: context.config.scannerContainerPidsLimit ?? 128,
-            extraReadOnlyMounts: [
-              {
-                source: context.config.scannerOsvLocalDbDir,
-                target: `${CONTAINER_OSV_DB_DIR}/osv-scanner`,
-              },
-            ],
-            envVars: {
-              HOME: '/tmp',
-              XDG_CACHE_HOME: CONTAINER_OSV_DB_DIR,
-            },
-            containerArgs: osvArgs,
-          })
-        : osvArgs;
+    let dockerMounts: PreparedDockerScannerMounts | null = null;
+    let result;
+    let rawReport = '';
+    try {
+      let hostOsvDbDir: string | undefined;
+      if (mode === 'docker') {
+        dockerMounts = await prepareDockerScannerExecutionContext({
+          scannerName: 'osv',
+          workspacePath: context.workspacePath,
+          config: context.config,
+          verifyRealWorkspaceOnDisk: context.executor === defaultScannerCommandExecutor,
+        });
+        hostOsvDbDir = translateWorkerPathToHostDockerPath({
+          pathInWorker: context.config.scannerOsvLocalDbDir!,
+          purpose: 'osv-db',
+          config: context.config,
+          scannerName: 'osv',
+        });
+      }
 
-    const result = await context.executor({
-      scannerName: 'osv',
-      command,
-      args,
-      cwd: context.workspacePath,
-      timeoutMs,
-      maxOutputBytes,
-      signal: context.signal,
-    });
+      const command = mode === 'docker' ? 'docker' : 'osv-scanner';
+      const args =
+        mode === 'docker' && dockerMounts && hostOsvDbDir
+          ? buildIsolatedDockerRunArgs({
+              image: dockerImageRef,
+              workspacePath: dockerMounts.hostWorkspacePath,
+              outputPath: dockerMounts.hostOutputPath,
+              memory: context.config.scannerContainerMemory ?? '1024m',
+              cpus: context.config.scannerContainerCpus ?? '1.0',
+              pidsLimit: context.config.scannerContainerPidsLimit ?? 128,
+              extraReadOnlyMounts: [
+                {
+                  source: hostOsvDbDir,
+                  target: `${CONTAINER_OSV_DB_DIR}/osv-scanner`,
+                },
+              ],
+              envVars: {
+                HOME: '/tmp',
+                XDG_CACHE_HOME: CONTAINER_OSV_DB_DIR,
+              },
+              containerArgs: osvArgs,
+            })
+          : osvArgs;
+
+      result = await context.executor({
+        scannerName: 'osv',
+        command,
+        args,
+        cwd: context.workspacePath,
+        timeoutMs,
+        maxOutputBytes,
+        signal: context.signal,
+      });
+
+      if (!result.aborted && !result.timedOut && (result.exitCode === 0 || result.exitCode === 1)) {
+        rawReport = await readScannerOutputFileOrStdout({
+          outputHandle: dockerMounts?.outputHandle ?? null,
+          fallbackStdout: result.stdout,
+          maxOutputBytes,
+          scannerName: 'osv',
+        });
+      }
+    } finally {
+      await dockerMounts?.cleanup();
+    }
 
     if (result.aborted) {
       throw new ScannerExecutionError('osv', 'SCANNER_ABORTED', 'OSV-Scanner execution aborted.');
@@ -325,7 +365,7 @@ export const osvAdapter: ScannerAdapter = {
       );
     }
 
-    const parsed = parseOsvReport(result.stdout, context.workspacePath);
+    const parsed = parseOsvReport(rawReport, context.workspacePath);
     const finishedAt = now();
     return {
       stage: {

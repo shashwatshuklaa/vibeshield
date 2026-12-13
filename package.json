@@ -13,6 +13,7 @@
     "scanners:smoke": "RUN_SCANNER_SMOKE_TESTS=1 vitest run workers/security-worker/src/__tests__/scanners.smoke.test.ts",
     "test": "vitest run",
     "test:e2e": "node scripts/run-e2e-acceptance.mjs",
+    "test:e2e:docker": "node scripts/run-e2e-acceptance.mjs apps/api/src/__tests__/docker-scanner.e2e.test.ts",
     "test:integration": "node scripts/run-mongo-integration.mjs",
     "test:integration:redis": "node scripts/run-redis-integration.mjs",
     "test:watch": "vitest",

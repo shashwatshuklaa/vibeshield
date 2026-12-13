@@ -7,6 +7,7 @@ import {
   type SupportedScannerName,
   type WorkerConfig,
 } from '../config/env.js';
+import { assertSafeDockerMountSourcePath, isRunningInsideContainer } from './docker-paths.js';
 import { createScrubbedScannerEnv } from './scanner-runner.js';
 import { ScannerExecutionError } from './types.js';
 
@@ -388,6 +389,9 @@ export async function runScannerRuntimeDiagnostics(options: {
     | 'scannerProvisionManifestPath'
     | 'scannerSemgrepRuleset'
     | 'workspaceParentDir'
+    | 'workspaceHostParentDir'
+    | 'scannerCacheDir'
+    | 'scannerCacheHostDir'
   >;
   commandRunner?: DiagnosticCommandRunner;
   executionVerification?: Partial<Record<SupportedScannerName, 'PASS' | 'FAIL' | 'NOT_RUN'>>;
@@ -576,7 +580,72 @@ export async function runScannerRuntimeDiagnostics(options: {
     });
   }
 
-  const configCheckIds = new Set(['docker-daemon', 'workspace-parent-dir']);
+  const inContainer = isRunningInsideContainer();
+  if (executionMode === 'docker' && (inContainer || config.workspaceHostParentDir !== undefined)) {
+    if (!config.workspaceParentDir || !config.workspaceHostParentDir) {
+      checks.push({
+        id: 'docker-workspace-host-mapping',
+        status: 'FAIL',
+        summary:
+          'Containerized Docker worker requires both WORKER_WORKSPACE_DIR and WORKER_WORKSPACE_HOST_DIR for host bind-mount resolution.',
+      });
+    } else {
+      try {
+        assertSafeDockerMountSourcePath(config.workspaceHostParentDir, 'WORKER_WORKSPACE_HOST_DIR');
+        checks.push({
+          id: 'docker-workspace-host-mapping',
+          status: 'PASS',
+          summary: 'Host-visible shared workspace path mapping is configured.',
+        });
+      } catch {
+        checks.push({
+          id: 'docker-workspace-host-mapping',
+          status: 'FAIL',
+          summary: 'WORKER_WORKSPACE_HOST_DIR is invalid for Docker bind mounts.',
+        });
+      }
+    }
+  }
+
+  const needsCacheMounts = enabledScanners.some(
+    (name) => name === 'semgrep' || name === 'trivy' || name === 'osv'
+  );
+  if (
+    executionMode === 'docker' &&
+    needsCacheMounts &&
+    (inContainer || config.scannerCacheHostDir !== undefined)
+  ) {
+    if (!config.scannerCacheDir || !config.scannerCacheHostDir) {
+      checks.push({
+        id: 'docker-cache-host-mapping',
+        status: 'FAIL',
+        summary:
+          'Containerized Docker worker requires both SCANNER_CACHE_DIR and SCANNER_CACHE_HOST_DIR for scanner rules/DB mounts.',
+      });
+    } else {
+      try {
+        assertSafeDockerMountSourcePath(config.scannerCacheHostDir, 'SCANNER_CACHE_HOST_DIR');
+        checks.push({
+          id: 'docker-cache-host-mapping',
+          status: 'PASS',
+          summary: 'Host-visible scanner cache path mapping is configured.',
+        });
+      } catch {
+        checks.push({
+          id: 'docker-cache-host-mapping',
+          status: 'FAIL',
+          summary: 'SCANNER_CACHE_HOST_DIR is invalid for Docker bind mounts.',
+        });
+      }
+    }
+  }
+
+  const configCheckIds = new Set([
+    'docker-daemon',
+    'workspace-parent-dir',
+    'docker-workspace-host-mapping',
+    'docker-cache-host-mapping',
+  ]);
   const configurationStatus = checks.some((c) => configCheckIds.has(c.id) && c.status === 'FAIL')
     ? 'NOT_READY'
     : 'READY';

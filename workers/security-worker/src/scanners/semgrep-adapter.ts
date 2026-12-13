@@ -6,6 +6,12 @@ import {
   type NormalizedFindingPersistenceInput,
 } from '@vibeshield/types';
 import { verifyProvisionedScannerImage, verifySemgrepLocalRules } from './diagnostics.js';
+import {
+  prepareDockerScannerExecutionContext,
+  readScannerOutputFileOrStdout,
+  translateWorkerPathToHostDockerPath,
+  type PreparedDockerScannerMounts,
+} from './docker-paths.js';
 import { buildIsolatedDockerRunArgs, defaultScannerCommandExecutor } from './scanner-runner.js';
 import {
   boundDescription,
@@ -233,6 +239,7 @@ export const semgrepAdapter: ScannerAdapter = {
       '--metrics=off',
       '--config',
       ruleset,
+      ...(mode === 'docker' ? ['--output', '/output/report.json'] : []),
       targetPath,
     ];
 
@@ -251,39 +258,72 @@ export const semgrepAdapter: ScannerAdapter = {
       dockerImageRef = verified.verifiedImageRef;
     }
 
-    const command = mode === 'docker' ? 'docker' : 'semgrep';
-    const args =
-      mode === 'docker'
-        ? buildIsolatedDockerRunArgs({
-            image: dockerImageRef,
-            workspacePath: context.workspacePath,
-            memory: context.config.scannerContainerMemory ?? '1024m',
-            cpus: context.config.scannerContainerCpus ?? '1.0',
-            pidsLimit: context.config.scannerContainerPidsLimit ?? 128,
-            extraReadOnlyMounts: [
-              {
-                source: context.config.scannerSemgrepRulesDir!,
-                target: '/semgrep-rules',
-              },
-            ],
-            containerArgs: ['semgrep', ...semgrepArgs],
-            envVars: {
-              HOME: '/tmp',
-              SEMGREP_SEND_METRICS: 'off',
-              SEMGREP_ENABLE_VERSION_CHECK: '0',
-            },
-          })
-        : semgrepArgs;
+    let dockerMounts: PreparedDockerScannerMounts | null = null;
+    let result;
+    let rawReport = '';
+    try {
+      let hostRulesDir: string | undefined;
+      if (mode === 'docker') {
+        dockerMounts = await prepareDockerScannerExecutionContext({
+          scannerName: 'semgrep',
+          workspacePath: context.workspacePath,
+          config: context.config,
+          verifyRealWorkspaceOnDisk: context.executor === defaultScannerCommandExecutor,
+        });
+        hostRulesDir = translateWorkerPathToHostDockerPath({
+          pathInWorker: context.config.scannerSemgrepRulesDir!,
+          purpose: 'semgrep-rules',
+          config: context.config,
+          scannerName: 'semgrep',
+        });
+      }
 
-    const result = await context.executor({
-      scannerName: 'semgrep',
-      command,
-      args,
-      cwd: context.workspacePath,
-      timeoutMs,
-      maxOutputBytes,
-      signal: context.signal,
-    });
+      const command = mode === 'docker' ? 'docker' : 'semgrep';
+      const args =
+        mode === 'docker' && dockerMounts && hostRulesDir
+          ? buildIsolatedDockerRunArgs({
+              image: dockerImageRef,
+              workspacePath: dockerMounts.hostWorkspacePath,
+              outputPath: dockerMounts.hostOutputPath,
+              memory: context.config.scannerContainerMemory ?? '1024m',
+              cpus: context.config.scannerContainerCpus ?? '1.0',
+              pidsLimit: context.config.scannerContainerPidsLimit ?? 128,
+              extraReadOnlyMounts: [
+                {
+                  source: hostRulesDir,
+                  target: '/semgrep-rules',
+                },
+              ],
+              containerArgs: ['semgrep', ...semgrepArgs],
+              envVars: {
+                HOME: '/tmp',
+                SEMGREP_SEND_METRICS: 'off',
+                SEMGREP_ENABLE_VERSION_CHECK: '0',
+              },
+            })
+          : semgrepArgs;
+
+      result = await context.executor({
+        scannerName: 'semgrep',
+        command,
+        args,
+        cwd: context.workspacePath,
+        timeoutMs,
+        maxOutputBytes,
+        signal: context.signal,
+      });
+
+      if (!result.aborted && !result.timedOut && (result.exitCode === 0 || result.exitCode === 1)) {
+        rawReport = await readScannerOutputFileOrStdout({
+          outputHandle: dockerMounts?.outputHandle ?? null,
+          fallbackStdout: result.stdout,
+          maxOutputBytes,
+          scannerName: 'semgrep',
+        });
+      }
+    } finally {
+      await dockerMounts?.cleanup();
+    }
 
     if (result.aborted) {
       throw new ScannerExecutionError('semgrep', 'SCANNER_ABORTED', 'Semgrep execution aborted.');
@@ -304,7 +344,7 @@ export const semgrepAdapter: ScannerAdapter = {
       );
     }
 
-    const parsed = parseSemgrepReport(result.stdout, context.workspacePath);
+    const parsed = parseSemgrepReport(rawReport, context.workspacePath);
     const finishedAt = now();
     return {
       stage: {

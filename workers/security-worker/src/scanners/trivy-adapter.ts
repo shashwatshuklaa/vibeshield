@@ -5,6 +5,12 @@ import {
   type NormalizedFindingPersistenceInput,
 } from '@vibeshield/types';
 import { verifyProvisionedScannerImage, verifyTrivyOfflineDb } from './diagnostics.js';
+import {
+  prepareDockerScannerExecutionContext,
+  readScannerOutputFileOrStdout,
+  translateWorkerPathToHostDockerPath,
+  type PreparedDockerScannerMounts,
+} from './docker-paths.js';
 import { buildIsolatedDockerRunArgs, defaultScannerCommandExecutor } from './scanner-runner.js';
 import { prepareEphemeralTrivyDbCopy, type EphemeralTrivyDbHandle } from './trivy-ephemeral-db.js';
 import {
@@ -314,6 +320,7 @@ export const trivyAdapter: ScannerAdapter = {
       '--skip-java-db-update',
       '--cache-dir',
       cacheDir,
+      ...(mode === 'docker' ? ['--output', '/output/report.json'] : []),
       '--exit-code',
       '0',
       '--quiet',
@@ -336,48 +343,73 @@ export const trivyAdapter: ScannerAdapter = {
       dockerImageRef = verified.verifiedImageRef;
     }
 
-    if (mode === 'docker' && context.executor === defaultScannerCommandExecutor) {
-      ephemeralDb = await prepareEphemeralTrivyDbCopy({
-        sourceCacheDir: context.config.scannerTrivyCacheDir,
-        tempParentDir: context.config.workspaceParentDir,
-      });
-    }
-
-    const command = mode === 'docker' ? 'docker' : 'trivy';
-    const args =
-      mode === 'docker'
-        ? buildIsolatedDockerRunArgs({
-            image: dockerImageRef,
-            workspacePath: context.workspacePath,
-            memory: context.config.scannerContainerMemory ?? '1024m',
-            cpus: context.config.scannerContainerCpus ?? '1.0',
-            pidsLimit: context.config.scannerContainerPidsLimit ?? 128,
-            ...(ephemeralDb
-              ? {
-                  extraWritableMounts: [
-                    {
-                      source: ephemeralDb.tempCacheDir,
-                      target: CONTAINER_TRIVY_CACHE_DIR,
-                    },
-                  ],
-                }
-              : {
-                  extraReadOnlyMounts: [
-                    {
-                      source: context.config.scannerTrivyCacheDir,
-                      target: CONTAINER_TRIVY_CACHE_DIR,
-                    },
-                  ],
-                }),
-            envVars: {
-              HOME: '/tmp',
-            },
-            containerArgs: trivyArgs,
-          })
-        : trivyArgs;
-
+    let dockerMounts: PreparedDockerScannerMounts | null = null;
     let result;
+    let rawReport = '';
     try {
+      let hostTrivyMountPath: string | undefined;
+      if (mode === 'docker') {
+        dockerMounts = await prepareDockerScannerExecutionContext({
+          scannerName: 'trivy',
+          workspacePath: context.workspacePath,
+          config: context.config,
+          verifyRealWorkspaceOnDisk: context.executor === defaultScannerCommandExecutor,
+        });
+        if (context.executor === defaultScannerCommandExecutor) {
+          ephemeralDb = await prepareEphemeralTrivyDbCopy({
+            sourceCacheDir: context.config.scannerTrivyCacheDir,
+            tempParentDir: context.config.workspaceParentDir,
+          });
+          hostTrivyMountPath = translateWorkerPathToHostDockerPath({
+            pathInWorker: ephemeralDb.tempCacheDir,
+            purpose: 'ephemeral-db',
+            config: context.config,
+            scannerName: 'trivy',
+          });
+        } else {
+          hostTrivyMountPath = translateWorkerPathToHostDockerPath({
+            pathInWorker: context.config.scannerTrivyCacheDir!,
+            purpose: 'trivy-cache-ro',
+            config: context.config,
+            scannerName: 'trivy',
+          });
+        }
+      }
+
+      const command = mode === 'docker' ? 'docker' : 'trivy';
+      const args =
+        mode === 'docker' && dockerMounts && hostTrivyMountPath
+          ? buildIsolatedDockerRunArgs({
+              image: dockerImageRef,
+              workspacePath: dockerMounts.hostWorkspacePath,
+              outputPath: dockerMounts.hostOutputPath,
+              memory: context.config.scannerContainerMemory ?? '1024m',
+              cpus: context.config.scannerContainerCpus ?? '1.0',
+              pidsLimit: context.config.scannerContainerPidsLimit ?? 128,
+              ...(ephemeralDb
+                ? {
+                    extraWritableMounts: [
+                      {
+                        source: hostTrivyMountPath,
+                        target: CONTAINER_TRIVY_CACHE_DIR,
+                      },
+                    ],
+                  }
+                : {
+                    extraReadOnlyMounts: [
+                      {
+                        source: hostTrivyMountPath,
+                        target: CONTAINER_TRIVY_CACHE_DIR,
+                      },
+                    ],
+                  }),
+              envVars: {
+                HOME: '/tmp',
+              },
+              containerArgs: trivyArgs,
+            })
+          : trivyArgs;
+
       result = await context.executor({
         scannerName: 'trivy',
         command,
@@ -387,7 +419,17 @@ export const trivyAdapter: ScannerAdapter = {
         maxOutputBytes,
         signal: context.signal,
       });
+
+      if (!result.aborted && !result.timedOut && result.exitCode === 0) {
+        rawReport = await readScannerOutputFileOrStdout({
+          outputHandle: dockerMounts?.outputHandle ?? null,
+          fallbackStdout: result.stdout,
+          maxOutputBytes,
+          scannerName: 'trivy',
+        });
+      }
     } finally {
+      await dockerMounts?.cleanup();
       if (ephemeralDb) {
         await ephemeralDb.cleanup();
       }
@@ -424,7 +466,7 @@ export const trivyAdapter: ScannerAdapter = {
       );
     }
 
-    const parsed = parseTrivyReport(result.stdout, context.workspacePath);
+    const parsed = parseTrivyReport(rawReport, context.workspacePath);
     const finishedAt = now();
     return {
       stage: {
