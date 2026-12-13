@@ -21,6 +21,7 @@ export default defineConfig({
       '**/.turbo/**',
       '**/.next/**',
       '**/*.integration.{test,spec}.ts',
+      '**/*.e2e.{test,spec}.ts',
     ],
   },
 });

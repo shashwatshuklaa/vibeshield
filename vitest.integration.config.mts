@@ -15,6 +15,7 @@ export default defineConfig({
       '**/.turbo/**',
       '**/.next/**',
       '**/*.redis.integration.{test,spec}.ts',
+      '**/*.e2e.{test,spec}.ts',
     ],
     testTimeout: 30_000,
     hookTimeout: 60_000,

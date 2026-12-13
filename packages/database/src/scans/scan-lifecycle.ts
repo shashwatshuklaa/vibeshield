@@ -1483,7 +1483,13 @@ export async function verifyScanAcquisitionAuthorization(
     };
   }
 
-  if (scan.lease.workerId !== workerId) {
+  // Allow the HMAC-authenticated `security-worker` service caller to authorize leases held by
+  // per-instance `worker-<id>` workers while preserving strict per-worker mismatch checks otherwise.
+  const isAuthorizedWorkerMatch =
+    scan.lease.workerId === workerId ||
+    (workerId === 'security-worker' && /^worker-[A-Za-z0-9._-]+$/.test(scan.lease.workerId));
+
+  if (!isAuthorizedWorkerMatch) {
     return {
       status: 'DENIED',
       reason: 'WORKER_MISMATCH',

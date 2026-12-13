@@ -43,7 +43,7 @@ cp .env.example .env
 - `CORS_ORIGIN`: Exact HTTPS frontend origin(s), comma-separated (e.g., `https://vibeshield.example.com`). Do **not** leave the `http://localhost:5173` default in production.
 - `MONGODB_URI`: MongoDB replica-set URI (e.g., `mongodb://mongodb:27017/vibeshield?replicaSet=rs0`).
 - `REDIS_URL`: Redis connection URL (e.g., `redis://redis:6379`).
-- `QUEUE_ENABLED=true` and `QUEUE_REQUIRED=true`
+- `QUEUE_ENABLED=true` and `REDIS_REQUIRED=true`
 - `JWT_ACCESS_SECRET`: Random secret, minimum 32 characters (`openssl rand -hex 32`).
 - `INTERNAL_API_ENABLED=true` and `INTERNAL_WORKER_AUTH_SECRET`: Random HMAC secret, minimum 32 characters (`openssl rand -hex 32`), shared between `api` and `worker`.
 - `INTERNAL_API_BASE_URL=http://api:4001` (for `worker` inside Docker Compose).
@@ -104,7 +104,7 @@ docker compose ps
 
 - **Automatic index synchronization**: On startup, `apps/api` connects to MongoDB and runs `syncAllDatabaseIndexes()` across all 33 Mongoose models before binding HTTP ports. Startup fails loudly if any index fails to synchronize.
 - **Liveness** (`GET /api/v1/health/live`): Returns `200` when the Node.js HTTP process is responsive (independent of database state).
-- **Readiness** (`GET /api/v1/health/ready`): Returns `200` only when MongoDB is connected and (when `QUEUE_REQUIRED=true`) Redis/BullMQ is connected; otherwise returns `503`.
+- **Readiness** (`GET /api/v1/health/ready`): Returns `200` only when MongoDB is connected and (when `REDIS_REQUIRED=true`) Redis/BullMQ is connected; otherwise returns `503`.
 
 ---
 
@@ -119,7 +119,21 @@ Configure repository variables (`VIBESHIELD_ENABLED=true`, `VIBESHIELD_API_URL`,
 
 ---
 
-## 8. Backup, Recovery, and Known Limitations
+## 8. End-to-End Acceptance & Scanner Smoke Verification
+
+Run the automated end-to-end acceptance suite (spins up ephemeral MongoDB replica set and Redis containers via Docker, boots the real API, internal acquisition proxy, outbox/schedule/notification dispatchers, and BullMQ security worker with deterministic mocks for external GitHub/AI providers):
+
+```bash
+pnpm run test:e2e
+```
+
+Run real isolated Docker scanner smoke tests (requires `pnpm scanners:provision`):
+
+```bash
+pnpm scanners:smoke
+```
+
+## 9. Backup, Recovery, and Known Limitations
 
 - **Backups**: Back up the `mongodb_data` volume (using `mongodump` on a consistent snapshot) and `redis_data` (`appendonly.aof` / RDB snapshots). Store backups encrypted off-host.
 - **Worker Docker socket**: `SCANNER_EXECUTION_MODE=docker` requires `worker` to access `/var/run/docker.sock` to launch isolated sibling containers (`--network=none`). For stricter host isolation in multi-tenant environments, run `worker` against a dedicated rootless Docker daemon or DinD sidecar.

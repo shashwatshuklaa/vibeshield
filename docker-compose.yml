@@ -1,7 +1,7 @@
 services:
   mongodb:
     image: mongo:7
-    command: ['mongod', '--replSet', 'rs0', '--bind_all']
+    command: ['mongod', '--replSet', 'rs0', '--bind_ip_all']
     restart: unless-stopped
     volumes:
       - mongodb_data:/data/db
@@ -56,7 +56,7 @@ services:
       API_PREFIX: /api/v1
       MONGODB_URI: ${MONGODB_URI:-mongodb://mongodb:27017/vibeshield?replicaSet=rs0}
       QUEUE_ENABLED: 'true'
-      QUEUE_REQUIRED: 'true'
+      REDIS_REQUIRED: 'true'
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
       CORS_ORIGIN: ${CORS_ORIGIN:?CORS_ORIGIN is required}
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET is required}
@@ -65,9 +65,15 @@ services:
       JWT_AUDIENCE: ${JWT_AUDIENCE:-vibeshield-clients}
       AUTH_REFRESH_TOKEN_TTL: ${AUTH_REFRESH_TOKEN_TTL:-7d}
       INTERNAL_API_ENABLED: ${INTERNAL_API_ENABLED:-true}
-      INTERNAL_API_HOST: 0.0.0.0
       INTERNAL_API_PORT: ${INTERNAL_API_PORT:-4001}
       INTERNAL_WORKER_AUTH_SECRET: ${INTERNAL_WORKER_AUTH_SECRET:?INTERNAL_WORKER_AUTH_SECRET is required}
+    command:
+      - sh
+      - -c
+      - |
+        INTERNAL_API_HOST="$$(node -e 'const os=require("os");const ip=Object.values(os.networkInterfaces()).flat().find(n=>n&&n.family==="IPv4"&&!n.internal)?.address;if(!ip)process.exit(1);process.stdout.write(ip);')"
+        export INTERNAL_API_HOST
+        exec node apps/api/dist/server.js
     networks:
       - vibeshield-internal
     healthcheck:
@@ -133,6 +139,8 @@ services:
     volumes:
       - scanner_cache:/app/.scanner-cache:ro
       - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - '${DOCKER_GID:-989}'
     networks:
       - vibeshield-internal
     healthcheck:
