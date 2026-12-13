@@ -7,7 +7,6 @@ import {
   MembershipStatusValue,
   normalizeEmail,
   normalizeSlug,
-  OrganizationRoleValue,
   ProjectRepositoryConnectionModel,
   ScanModel,
   UserStatusValue,

@@ -25,8 +25,42 @@ const TEST_AUTH_CONFIG: AuthRuntimeConfig = {
   refreshTokenTtlSeconds: 7 * 24 * 60 * 60,
   isProduction: false,
   cookiePath: '/api/v1/auth',
-  cookieSameSite: 'lax',
 };
+
+function formatSafeFailure(step: string, res: { status: number; body: unknown }): string {
+  const body =
+    res.body && typeof res.body === 'object' && !Array.isArray(res.body)
+      ? (res.body as Record<string, unknown>)
+      : null;
+  const errorObj =
+    body?.error && typeof body.error === 'object' && !Array.isArray(body.error)
+      ? (body.error as Record<string, unknown>)
+      : null;
+  const code = errorObj?.code ?? body?.code ?? 'UNKNOWN';
+  const message = errorObj?.message ?? body?.message ?? 'No error message';
+  return `${step} failed with HTTP ${res.status} (${String(code)}: ${String(message)})`;
+}
+
+async function registerAndLogin(
+  app: ReturnType<typeof createApp>,
+  input: { email: string; displayName: string; password: string }
+): Promise<{ userId: string; accessToken: string }> {
+  const regRes = await request(app).post('/api/v1/auth/register').send(input);
+  expect(regRes.status, formatSafeFailure('POST /api/v1/auth/register', regRes)).toBe(201);
+  const userId = (regRes.body as { user?: { id?: unknown } })?.user?.id;
+  expect(typeof userId, 'Register response missing user.id').toBe('string');
+
+  const loginRes = await request(app).post('/api/v1/auth/login').send({
+    email: input.email,
+    password: input.password,
+  });
+  expect(loginRes.status, formatSafeFailure('POST /api/v1/auth/login', loginRes)).toBe(200);
+  const accessToken = (loginRes.body as { accessToken?: unknown })?.accessToken;
+  expect(typeof accessToken, 'Login response missing accessToken').toBe('string');
+  expect((accessToken as string).length).toBeGreaterThan(0);
+
+  return { userId: userId as string, accessToken: accessToken as string };
+}
 
 describe.skipIf(!REPLICA_URI)(
   'Organization Team & Invitation Lifecycle — Real MongoDB Integration Tests',
@@ -61,32 +95,32 @@ describe.skipIf(!REPLICA_URI)(
     it('enforces full invitation lifecycle, token hashing, concurrent acceptance, role changes, and leave', async () => {
       const app = createApp({ authConfig: TEST_AUTH_CONFIG });
 
-      const ownerReg = await request(app).post('/api/v1/auth/register').send({
+      const { accessToken: ownerToken } = await registerAndLogin(app, {
         email: 'owner-team@vibeshield.dev',
         displayName: 'Owner',
         password: 'StrongPassword123!',
       });
-      const ownerToken = ownerReg.body.accessToken as string;
 
-      const inviteeReg = await request(app).post('/api/v1/auth/register').send({
+      const { accessToken: inviteeToken } = await registerAndLogin(app, {
         email: 'invitee-team@vibeshield.dev',
         displayName: 'Invitee',
         password: 'StrongPassword123!',
       });
-      const inviteeToken = inviteeReg.body.accessToken as string;
 
-      const wrongReg = await request(app).post('/api/v1/auth/register').send({
+      const { accessToken: wrongToken } = await registerAndLogin(app, {
         email: 'wrong-team@vibeshield.dev',
         displayName: 'Wrong User',
         password: 'StrongPassword123!',
       });
-      const wrongToken = wrongReg.body.accessToken as string;
 
       const orgRes = await request(app)
         .post('/api/v1/organizations')
         .set('Authorization', `Bearer ${ownerToken}`)
         .send({ name: 'Team Org', slug: 'team-org' });
-      const orgId = orgRes.body.organization.id as string;
+      expect(orgRes.status, formatSafeFailure('POST /api/v1/organizations', orgRes)).toBe(201);
+      const orgId = (orgRes.body as { organization?: { id?: unknown } })?.organization
+        ?.id as string;
+      expect(typeof orgId, 'Organization creation response missing organization.id').toBe('string');
 
       // Create invitation
       const inviteRes = await request(app)

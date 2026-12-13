@@ -39,8 +39,42 @@ const TEST_AUTH_CONFIG: AuthRuntimeConfig = {
   refreshTokenTtlSeconds: 7 * 24 * 60 * 60,
   isProduction: false,
   cookiePath: '/api/v1/auth',
-  cookieSameSite: 'lax',
 };
+
+function formatSafeFailure(step: string, res: { status: number; body: unknown }): string {
+  const body =
+    res.body && typeof res.body === 'object' && !Array.isArray(res.body)
+      ? (res.body as Record<string, unknown>)
+      : null;
+  const errorObj =
+    body?.error && typeof body.error === 'object' && !Array.isArray(body.error)
+      ? (body.error as Record<string, unknown>)
+      : null;
+  const code = errorObj?.code ?? body?.code ?? 'UNKNOWN';
+  const message = errorObj?.message ?? body?.message ?? 'No error message';
+  return `${step} failed with HTTP ${res.status} (${String(code)}: ${String(message)})`;
+}
+
+async function registerAndLogin(
+  app: ReturnType<typeof createApp>,
+  input: { email: string; displayName: string; password: string }
+): Promise<{ userId: string; accessToken: string }> {
+  const regRes = await request(app).post('/api/v1/auth/register').send(input);
+  expect(regRes.status, formatSafeFailure('POST /api/v1/auth/register', regRes)).toBe(201);
+  const userId = (regRes.body as { user?: { id?: unknown } })?.user?.id;
+  expect(typeof userId, 'Register response missing user.id').toBe('string');
+
+  const loginRes = await request(app).post('/api/v1/auth/login').send({
+    email: input.email,
+    password: input.password,
+  });
+  expect(loginRes.status, formatSafeFailure('POST /api/v1/auth/login', loginRes)).toBe(200);
+  const accessToken = (loginRes.body as { accessToken?: unknown })?.accessToken;
+  expect(typeof accessToken, 'Login response missing accessToken').toBe('string');
+  expect((accessToken as string).length).toBeGreaterThan(0);
+
+  return { userId: userId as string, accessToken: accessToken as string };
+}
 
 describe.skipIf(!REPLICA_URI)(
   'Organization Security Posture API — Real MongoDB Integration Tests',
@@ -83,29 +117,33 @@ describe.skipIf(!REPLICA_URI)(
     it('aggregates organization posture with strict tenant isolation and open-finding semantics', async () => {
       const app = createApp({ authConfig: TEST_AUTH_CONFIG });
 
-      const regA = await request(app).post('/api/v1/auth/register').send({
+      const ownerA = await registerAndLogin(app, {
         email: 'posture-a@vibeshield.dev',
         displayName: 'Org A Owner',
         password: 'StrongPassword123!',
       });
-      expect(regA.status).toBe(201);
-      const tokenA = regA.body.accessToken as string;
-      const userAId = regA.body.user.id as string;
+      const tokenA = ownerA.accessToken;
+      const userAId = ownerA.userId;
 
       const regB = await request(app).post('/api/v1/auth/register').send({
         email: 'posture-b@vibeshield.dev',
         displayName: 'Org B Owner',
         password: 'StrongPassword123!',
       });
-      expect(regB.status).toBe(201);
-      const userBId = regB.body.user.id as string;
+      expect(regB.status, formatSafeFailure('POST /api/v1/auth/register (Org B)', regB)).toBe(201);
+      const userBId = (regB.body as { user?: { id?: unknown } })?.user?.id as string;
+      expect(typeof userBId, 'Org B register response missing user.id').toBe('string');
 
       const orgARes = await request(app)
         .post('/api/v1/organizations')
         .set('Authorization', `Bearer ${tokenA}`)
         .send({ name: 'Org A', slug: 'org-a-posture' });
-      expect(orgARes.status).toBe(201);
-      const orgAId = orgARes.body.organization.id as string;
+      expect(orgARes.status, formatSafeFailure('POST /api/v1/organizations', orgARes)).toBe(201);
+      const orgAId = (orgARes.body as { organization?: { id?: unknown } })?.organization
+        ?.id as string;
+      expect(typeof orgAId, 'Organization creation response missing organization.id').toBe(
+        'string'
+      );
 
       const orgBDoc = await OrganizationModel.create({
         name: 'Org B',
@@ -156,12 +194,15 @@ describe.skipIf(!REPLICA_URI)(
       const instA = await GitHubInstallationModel.create({
         organizationId: orgAId,
         githubInstallationId: 1001,
+        githubAppId: 99_999,
         accountLogin: 'org-a',
         accountId: 2001,
         accountType: 'Organization',
         repositorySelection: 'all',
+        grantedPermissions: { contents: 'read', metadata: 'read' },
         status: GitHubInstallationStatusValue.ACTIVE,
-        linkedByUserId: userAId,
+        isActive: true,
+        connectedByUserId: userAId,
       });
 
       const connA1 = await ProjectRepositoryConnectionModel.create({
@@ -200,13 +241,13 @@ describe.skipIf(!REPLICA_URI)(
       const fp2 = createHash('sha256').update('fp-2').digest('hex');
       const fpB = createHash('sha256').update('fp-b').digest('hex');
 
-      await VulnerabilityFindingModel.create([
+      const [findingA1] = await VulnerabilityFindingModel.create([
         {
           organizationId: orgAId,
           projectId: projA1._id,
           branchKey: 'main',
           fingerprint: fp1,
-          scanner: { name: 'semgrep', version: '1.99.0' },
+          scanner: { scannerName: 'semgrep', scannerVersion: '1.99.0' },
           ruleId: 'sql-injection',
           category: FindingCategoryValue.SAST,
           severity: Severity.CRITICAL,
@@ -224,7 +265,7 @@ describe.skipIf(!REPLICA_URI)(
           projectId: projA1._id,
           branchKey: 'main',
           fingerprint: fp2,
-          scanner: { name: 'gitleaks', version: '8.21.2' },
+          scanner: { scannerName: 'gitleaks', scannerVersion: '8.21.2' },
           ruleId: 'generic-secret',
           category: FindingCategoryValue.SECRET,
           severity: Severity.HIGH,
@@ -244,7 +285,7 @@ describe.skipIf(!REPLICA_URI)(
           projectId: projB1._id,
           branchKey: 'main',
           fingerprint: fpB,
-          scanner: { name: 'trivy', version: '0.58.1' },
+          scanner: { scannerName: 'trivy', scannerVersion: '0.58.1' },
           ruleId: 'CVE-2026-0001',
           category: FindingCategoryValue.SCA,
           severity: Severity.HIGH,
@@ -262,17 +303,18 @@ describe.skipIf(!REPLICA_URI)(
         organizationId: orgAId,
         projectId: projA1._id,
         scanId: scanA1._id,
-        findingId: projA1._id,
+        findingId: findingA1!._id,
         attemptCount: 1,
-        branchKey: 'main',
+        commitSha: 'a'.repeat(40),
         fingerprint: fp1,
-        scanner: { name: 'semgrep', version: '1.99.0' },
+        scanner: { scannerName: 'semgrep', scannerVersion: '1.99.0' },
         ruleId: 'sql-injection',
         category: FindingCategoryValue.SAST,
         severity: Severity.CRITICAL,
         title: 'SQL Injection',
-        description: 'Historical occurrence',
         location: { filePath: 'src/db.ts', startLine: 10 },
+        evidence: { redactedExcerpt: null, digestSha256: null },
+        detectedAt: new Date(),
       });
 
       const postureRes = await request(app)

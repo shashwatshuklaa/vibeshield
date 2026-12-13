@@ -451,12 +451,6 @@ const AUTH_MULTI_PARAM_KEY_REGEX = new RegExp(`^([A-Za-z0-9_.-]+\\*?)${HWS}*=${H
 const AUTH_MULTI_PARAM_UNQUOTED_REGEX = new RegExp(
   `^(?:[^\\s\\r\\n\\u0085\\u2028\\u2029,;"']|'(?=[^\\s,;}\\]])|;(?!$|[\\s,;])(?![A-Za-z0-9_-]+\\*?${HWS}*[:=]))*`
 );
-const AUTH_COMMA_OR_SPACE_SEP_REGEX = new RegExp(
-  `^${HWS}*,${HWS}*(?=[A-Za-z0-9_.-]+\\*?${HWS}*=)|^${HWS}+(?=[A-Za-z0-9_.-]+\\*?${HWS}*=)`
-);
-const AUTH_SEMICOLON_PARAM_SEP_REGEX = new RegExp(
-  `^${HWS}*;${HWS}*(?=[A-Za-z0-9_.-]+\\*?${HWS}*=)`
-);
 
 const AUTH_MALFORMED_PARAM_KEY_REGEX = new RegExp(`^([^\\s=;,"':]{1,64})${HWS}*=${HWS}*`);
 const AUTH_ADJACENT_HEADER_REGEX = new RegExp(`^[A-Za-z0-9-]+${HWS}*:`);

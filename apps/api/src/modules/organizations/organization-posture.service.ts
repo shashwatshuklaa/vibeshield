@@ -231,7 +231,9 @@ export function createOrganizationPostureService(): SecurityPostureService {
             {
               $project: {
                 hasConnectedRepo: { $gt: [{ $size: '$activeConn' }, 0] },
-                latestScan: { $arrayElemAt: ['$latestScanArr', 0] },
+                latestScan: {
+                  $ifNull: [{ $arrayElemAt: ['$latestScanArr', 0] }, null],
+                },
               },
             },
             {

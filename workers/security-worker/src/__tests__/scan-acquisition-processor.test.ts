@@ -15,8 +15,17 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EnvValidationError } from '@vibeshield/env';
-import { UnrecoverableError, type Job, type ScanQueueJobPayload } from '@vibeshield/queue';
-import { ScanFailureCodeValue, ScanLifecycleStatusValue } from '@vibeshield/types';
+import {
+  UnrecoverableError,
+  type Job,
+  type ManagedWorkerHandle,
+  type ScanQueueJobPayload,
+} from '@vibeshield/queue';
+import {
+  ScanFailureCodeValue,
+  ScanLifecycleStatusValue,
+  type PublicScanRecord,
+} from '@vibeshield/types';
 import {
   acquireWorkerWorkspaceLease,
   ArchiveExtractionError,
@@ -33,6 +42,7 @@ import {
   type AcquiredRepositoryArchive,
   type ExtractedWorkspaceHandle,
   type ScanAcquisitionLifecycleDeps,
+  type ScanAcquisitionProcessorResult,
   type WorkerConfig,
   type WorkerDatabaseManagerLike,
 } from '../index.js';
@@ -69,16 +79,18 @@ function makeConfig(overrides: Partial<WorkerConfig> = {}): WorkerConfig {
   };
 }
 
-function makeFakeJob(scanId = SCAN_ID): Job<ScanQueueJobPayload, any, 'scan'> {
+function makeFakeJob(
+  scanId = SCAN_ID
+): Job<ScanQueueJobPayload, ScanAcquisitionProcessorResult, 'scan'> {
   return {
     id: `scan-${scanId}-1`,
     name: 'scan',
     data: { scanId },
     attemptsMade: 0,
-  } as unknown as Job<ScanQueueJobPayload, any, 'scan'>;
+  } as unknown as Job<ScanQueueJobPayload, ScanAcquisitionProcessorResult, 'scan'>;
 }
 
-function makePublicScan(overrides: Record<string, unknown> = {}) {
+function makePublicScan(overrides: Partial<PublicScanRecord> = {}): PublicScanRecord {
   const now = new Date();
   return {
     id: SCAN_ID,
@@ -87,19 +99,16 @@ function makePublicScan(overrides: Record<string, unknown> = {}) {
     repositoryConnectionId: CONN_ID,
     githubInstallationId: 101,
     githubRepositoryId: 202,
-    repositoryOwner: 'acme',
-    repositoryName: 'app',
     requestedRef: 'main',
     requestedCommitHash: null,
     resolvedCommitSha: COMMIT_SHA,
     status: ScanLifecycleStatusValue.ACQUIRING,
     isActive: true,
     triggerSource: 'manual',
-    requestedByUserId: '507f1f77bcf86cd799439015',
-    idempotencyKey: null,
+    createdByUserId: '507f1f77bcf86cd799439015',
+    correlationId: null,
     attemptCount: 1,
     maxAttempts: 3,
-    dispatchRevision: 1,
     lease: {
       workerId: 'worker-test-1',
       acquiredAt: now,
@@ -117,6 +126,7 @@ function makePublicScan(overrides: Record<string, unknown> = {}) {
     queuedAt: now,
     startedAt: now,
     acquiringAt: now,
+    preparedAt: null,
     inProgressAt: null,
     completedAt: null,
     failedAt: null,
@@ -158,12 +168,12 @@ function makeLifecycleMocks(
     })),
     claimQueuedScanForAcquisition: vi.fn(async () => ({
       status: 'CLAIMED' as const,
-      scan: makePublicScan({ resolvedCommitSha: null }) as any,
+      scan: makePublicScan({ resolvedCommitSha: null }),
       leaseToken: LEASE_TOKEN,
     })),
     renewScanWorkerLease: vi.fn(async () => ({
       status: 'UPDATED' as const,
-      scan: makePublicScan() as any,
+      scan: makePublicScan(),
     })),
     completeAcquisitionPreparedWithLease: vi.fn(async () => ({
       status: 'PREPARED' as const,
@@ -173,19 +183,19 @@ function makeLifecycleMocks(
         preparedAt: new Date(),
         completedAt: null,
         lease: null,
-      }) as any,
+      }),
     })),
     failScanWithLease: vi.fn(async () => ({
       status: 'UPDATED' as const,
-      scan: makePublicScan({ status: ScanLifecycleStatusValue.FAILED, isActive: false }) as any,
+      scan: makePublicScan({ status: ScanLifecycleStatusValue.FAILED, isActive: false }),
     })),
     cancelScanWithLease: vi.fn(async () => ({
       status: 'UPDATED' as const,
-      scan: makePublicScan({ status: ScanLifecycleStatusValue.CANCELLED, isActive: false }) as any,
+      scan: makePublicScan({ status: ScanLifecycleStatusValue.CANCELLED, isActive: false }),
     })),
     releaseScanLeaseForRetry: vi.fn(async () => ({
       status: 'RELEASED' as const,
-      scan: makePublicScan({ status: ScanLifecycleStatusValue.QUEUED, lease: null }) as any,
+      scan: makePublicScan({ status: ScanLifecycleStatusValue.QUEUED, lease: null }),
     })),
     ...overrides,
   };
@@ -627,7 +637,7 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
           name: 'scan',
           data: { scanId: SCAN_ID, organizationId: ORG_ID, repositoryUrl: 'https://evil.example' },
           attemptsMade: 0,
-        } as unknown as Job<ScanQueueJobPayload, any, 'scan'>)
+        } as unknown as Job<ScanQueueJobPayload, ScanAcquisitionProcessorResult, 'scan'>)
       ).rejects.toBeInstanceOf(UnrecoverableError);
     });
 
@@ -661,7 +671,7 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
           claimQueuedScanForAcquisition: vi.fn(async () => ({
             status: 'NOT_CLAIMABLE' as const,
             currentStatus: ScanLifecycleStatusValue.ACQUIRING,
-            scan: makePublicScan() as any,
+            scan: makePublicScan(),
           })),
         }),
       });
@@ -748,7 +758,7 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
           status: 'CANCEL_REQUESTED' as const,
           scan: makePublicScan({
             cancellation: { requestedAt: new Date(), requestedByUserId: null, reason: null },
-          }) as any,
+          }),
         })),
       });
 
@@ -779,7 +789,7 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
       const lifecycle = makeLifecycleMocks({
         completeAcquisitionPreparedWithLease: vi.fn(async () => ({
           status: 'CANCEL_REQUESTED' as const,
-          scan: makePublicScan() as any,
+          scan: makePublicScan(),
         })),
       });
 
@@ -810,7 +820,7 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
         })),
         failScanWithLease: vi.fn(async () => ({
           status: 'CANCEL_REQUESTED' as const,
-          scan: makePublicScan() as any,
+          scan: makePublicScan(),
         })),
       });
 
@@ -851,7 +861,7 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
       const exhaustedLifecycle = makeLifecycleMocks({
         claimQueuedScanForAcquisition: vi.fn(async () => ({
           status: 'CLAIMED' as const,
-          scan: makePublicScan({ attemptCount: 3, maxAttempts: 3 }) as any,
+          scan: makePublicScan({ attemptCount: 3, maxAttempts: 3 }),
           leaseToken: LEASE_TOKEN,
         })),
       });
@@ -956,7 +966,7 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
             waitUntilReady: async () => undefined,
             isRunning: () => true,
             close: async () => undefined,
-          } as any,
+          } as unknown as ManagedWorkerHandle<ScanQueueJobPayload, unknown, 'scan'>['worker'],
           close: async () => undefined,
         }),
       });
@@ -999,7 +1009,7 @@ describe('Scan Acquisition & Heartbeat Processor Unit Tests', () => {
             waitUntilReady: async () => undefined,
             isRunning: () => true,
             close: async () => undefined,
-          } as any,
+          } as unknown as ManagedWorkerHandle<ScanQueueJobPayload, unknown, 'scan'>['worker'],
           close: async () => undefined,
         }),
       });

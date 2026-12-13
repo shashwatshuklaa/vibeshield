@@ -90,8 +90,12 @@ describe.skipIf(!REPLICA_URI)(
       const inst = await GitHubInstallationModel.create({
         organizationId: org._id,
         githubInstallationId: 9001,
+        githubAppId: 99_999,
+        accountId: 950_001,
         accountLogin: 'policy-org',
         accountType: 'Organization',
+        repositorySelection: 'selected',
+        grantedPermissions: { contents: 'read', metadata: 'read' },
         status: 'ACTIVE',
         isActive: true,
         connectedByUserId: user._id,

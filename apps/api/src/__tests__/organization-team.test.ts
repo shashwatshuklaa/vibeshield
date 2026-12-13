@@ -401,7 +401,7 @@ describe('Organization Team & Invitation Management — Unit Tests (Task 112)', 
       displayName: 'Viewer',
       password: 'StrongPassword123!',
     });
-    const outsider = await authService.register({
+    await authService.register({
       email: 'outsider-team@vibeshield.dev',
       displayName: 'Outsider',
       password: 'StrongPassword123!',
