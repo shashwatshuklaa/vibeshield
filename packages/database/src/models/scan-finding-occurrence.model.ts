@@ -259,6 +259,10 @@ scanFindingOccurrenceSchema.index(
   { unique: true, name: 'scan_occurrences_org_scan_fp_unique' }
 );
 scanFindingOccurrenceSchema.index(
+  { organizationId: 1, scanId: 1, _id: 1 },
+  { name: 'scan_occurrences_org_scan_id_idx' }
+);
+scanFindingOccurrenceSchema.index(
   { organizationId: 1, scanId: 1, severity: 1, _id: -1 },
   { name: 'scan_occurrences_org_scan_sev_idx' }
 );

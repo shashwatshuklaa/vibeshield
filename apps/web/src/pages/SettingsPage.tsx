@@ -8,6 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input';
 import { Select } from '@/components/ui/select';
 import { EmptyState, ErrorState, LoadingState } from '@/components/ui/state-panels';
+import { useDebouncedValue } from '@/hooks/use-debounced-value';
 import {
   useCreateInvitationMutation,
   useLeaveOrganizationMutation,
@@ -44,6 +45,7 @@ export function SettingsPage() {
   const assignableRoles = getAssignableRoles(activeOrg?.role);
 
   const [memberSearch, setMemberSearch] = React.useState('');
+  const debouncedMemberSearch = useDebouncedValue(memberSearch, 250);
   const [memberPage, setMemberPage] = React.useState(1);
   const [inviteEmail, setInviteEmail] = React.useState('');
   const [inviteRole, setInviteRole] = React.useState<OrganizationRole>('MEMBER');
@@ -56,7 +58,7 @@ export function SettingsPage() {
   const membersQuery = useOrganizationMembersQuery(orgId, {
     page: memberPage,
     limit: 10,
-    ...(memberSearch.trim() ? { search: memberSearch.trim() } : {}),
+    ...(debouncedMemberSearch.trim() ? { search: debouncedMemberSearch.trim() } : {}),
   });
   const invitationsQuery = useOrganizationInvitationsQuery(orgId, {
     status: 'PENDING',

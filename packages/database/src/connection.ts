@@ -201,6 +201,46 @@ export class DatabaseConnectionManager {
   }
 
   /**
+   * Executes a bounded MongoDB `ping` command when connected.
+   * Falls back to `isConnected()` when using a minimal mock connection without `db.admin()`.
+   */
+  public async ping(timeoutMs = 1500): Promise<boolean> {
+    if (!this.isConnected()) {
+      return false;
+    }
+
+    const adminFactory = this.client.connection.db?.admin;
+    if (typeof adminFactory !== 'function') {
+      return true;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const pingPromise = adminFactory.call(this.client.connection.db).ping();
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`MongoDB ping timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        if (typeof timer.unref === 'function') {
+          timer.unref();
+        }
+      });
+
+      const result = await Promise.race([pingPromise, timeoutPromise]);
+      if (result && typeof result === 'object' && 'ok' in result) {
+        return (result as { ok?: unknown }).ok === 1;
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  /**
    * Connects to MongoDB using the provided connection URI and options.
    * Deduplicates concurrent or repeated connection attempts for the same URI.
    */
@@ -321,6 +361,12 @@ export class DatabaseConnectionManager {
     if (merged.minPoolSize !== undefined) {
       connectOptions.minPoolSize = merged.minPoolSize;
     }
+    if (merged.maxIdleTimeMS !== undefined) {
+      connectOptions.maxIdleTimeMS = merged.maxIdleTimeMS;
+    }
+    if (merged.waitQueueTimeoutMS !== undefined) {
+      connectOptions.waitQueueTimeoutMS = merged.waitQueueTimeoutMS;
+    }
     if (merged.dbName !== undefined) {
       connectOptions.dbName = merged.dbName;
     }
@@ -391,6 +437,13 @@ export function isDatabaseConnected(): boolean {
  */
 export function getDatabaseStatus(): DatabaseConnectionStatus {
   return databaseManager.getStatus();
+}
+
+/**
+ * Verifies live MongoDB responsiveness via a bounded ping command.
+ */
+export function pingDatabase(timeoutMs?: number): Promise<boolean> {
+  return databaseManager.ping(timeoutMs);
 }
 
 /**

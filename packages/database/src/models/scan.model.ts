@@ -674,8 +674,12 @@ scanSchema.pre('validate', function () {
 });
 
 scanSchema.index(
-  { organizationId: 1, projectId: 1, createdAt: -1 },
+  { organizationId: 1, projectId: 1, createdAt: -1, _id: -1 },
   { name: 'scans_org_project_created_idx' }
+);
+scanSchema.index(
+  { organizationId: 1, projectId: 1, status: 1, createdAt: -1, _id: -1 },
+  { name: 'scans_org_project_status_created_idx' }
 );
 scanSchema.index(
   { organizationId: 1, projectId: 1, isActive: 1, createdAt: -1 },

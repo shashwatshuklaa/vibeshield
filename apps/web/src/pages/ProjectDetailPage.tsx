@@ -90,11 +90,32 @@ export function ProjectDetailPage() {
   const allowGitHub = canManageGitHubIntegrations(activeOrg?.role);
   const allowTriggerScan = canTriggerScans(activeOrg?.role);
 
+  if (orgsQuery.isError) {
+    return (
+      <ErrorState message={orgsQuery.error.message} onRetry={() => void orgsQuery.refetch()} />
+    );
+  }
+
   if (projectQuery.isLoading) {
     return <LoadingState label="Loading project details..." />;
   }
 
   if (projectQuery.isError) {
+    const runProjectAction = async (
+      fn: () => Promise<unknown>,
+      successMessage: string,
+      fallbackErr: string
+    ) => {
+      setActionError(null);
+      setActionNotice(null);
+      try {
+        await fn();
+        setActionNotice(successMessage);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : fallbackErr);
+      }
+    };
+
     return (
       <ErrorState
         message={projectQuery.error.message}
@@ -104,6 +125,21 @@ export function ProjectDetailPage() {
   }
 
   if (!project) {
+    const runProjectAction = async (
+      fn: () => Promise<unknown>,
+      successMessage: string,
+      fallbackErr: string
+    ) => {
+      setActionError(null);
+      setActionNotice(null);
+      try {
+        await fn();
+        setActionNotice(successMessage);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : fallbackErr);
+      }
+    };
+
     return (
       <EmptyState
         title="Project not found"
@@ -127,6 +163,21 @@ export function ProjectDetailPage() {
       setActionNotice('Project details updated.');
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to update project.');
+    }
+  };
+
+  const runProjectAction = async (
+    fn: () => Promise<unknown>,
+    successMessage: string,
+    fallbackErr: string
+  ) => {
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      await fn();
+      setActionNotice(successMessage);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : fallbackErr);
     }
   };
 
@@ -192,7 +243,13 @@ export function ProjectDetailPage() {
                   size="sm"
                   variant="outline"
                   disabled={syncRepoMutation.isPending}
-                  onClick={() => void syncRepoMutation.mutateAsync()}
+                  onClick={() =>
+                    void runProjectAction(
+                      () => syncRepoMutation.mutateAsync(),
+                      'Repository metadata synced.',
+                      'Failed to sync repository.'
+                    )
+                  }
                 >
                   <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                   Sync
@@ -201,7 +258,13 @@ export function ProjectDetailPage() {
                   size="sm"
                   variant="ghost"
                   disabled={disconnectRepoMutation.isPending}
-                  onClick={() => void disconnectRepoMutation.mutateAsync()}
+                  onClick={() =>
+                    void runProjectAction(
+                      () => disconnectRepoMutation.mutateAsync(),
+                      'Repository disconnected.',
+                      'Failed to disconnect repository.'
+                    )
+                  }
                   className="text-red-300 hover:text-red-200"
                 >
                   <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
@@ -303,7 +366,13 @@ export function ProjectDetailPage() {
                 size="sm"
                 variant="outline"
                 disabled={restoreMutation.isPending}
-                onClick={() => void restoreMutation.mutateAsync()}
+                onClick={() =>
+                  void runProjectAction(
+                    () => restoreMutation.mutateAsync(),
+                    'Project restored.',
+                    'Failed to restore project.'
+                  )
+                }
               >
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                 Restore Project
@@ -313,7 +382,13 @@ export function ProjectDetailPage() {
                 size="sm"
                 variant="outline"
                 disabled={archiveMutation.isPending}
-                onClick={() => void archiveMutation.mutateAsync()}
+                onClick={() =>
+                  void runProjectAction(
+                    () => archiveMutation.mutateAsync(),
+                    'Project archived.',
+                    'Failed to archive project.'
+                  )
+                }
               >
                 <Archive className="h-3.5 w-3.5" aria-hidden="true" />
                 Archive Project

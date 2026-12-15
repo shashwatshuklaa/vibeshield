@@ -25,6 +25,11 @@ import {
   type WorkerWorkspaceOwnershipHandle,
 } from '../acquisition/workspace-ownership.js';
 import type { WorkerConfig } from '../config/env.js';
+import {
+  cleanupActiveDockerContainers,
+  cleanupOrphanedDockerContainers,
+  getTrackedDockerContainers,
+} from '../scanners/scanner-runner.js';
 import { createDefaultWorkerId } from '../scans/scan-acquisition-processor.js';
 import { createWorkerLogger, formatSafeWorkerMessage, type WorkerLogger } from '../utils/logger.js';
 
@@ -71,6 +76,15 @@ export interface SecurityWorkerStatus extends WorkerHealthSummary {
   };
 }
 
+export interface SecurityWorkerMetrics {
+  jobsActive: number;
+  jobsCompleted: number;
+  jobsFailed: number;
+  jobsStalled: number;
+  averageJobDurationMs: number;
+  trackedContainers: number;
+}
+
 export interface SecurityWorkerRuntimeOptions<TResult = unknown> {
   config: WorkerConfig;
   workerId?: string;
@@ -94,6 +108,7 @@ export interface SecurityWorkerRuntime {
   start(): Promise<void>;
   stop(): Promise<{ timedOut: boolean }>;
   getStatus(): SecurityWorkerStatus;
+  getMetrics(): SecurityWorkerMetrics;
   isReady(): boolean;
 }
 
@@ -208,6 +223,11 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
   let stopPromise: Promise<{ timedOut: boolean }> | null = null;
   let shutdownAbortController = new AbortController();
   let workspaceOwnership: WorkerWorkspaceOwnershipHandle | null = null;
+  const jobStartedAtByKey = new Map<string, number>();
+  let jobsCompleted = 0;
+  let jobsFailed = 0;
+  let jobsStalled = 0;
+  let totalJobDurationMs = 0;
 
   const assertProcessorConfigured = (): void => {
     const hasConfigured =
@@ -306,6 +326,12 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
             orphanGraceMs: config.leaseDurationMs + 10_000,
             logger,
           });
+          if (config.scannerExecutionMode === 'docker') {
+            await cleanupOrphanedDockerContainers({
+              maxAgeMs: config.leaseDurationMs + 10_000,
+              logger,
+            }).catch(() => undefined);
+          }
         }
 
         const processor = resolveProcessor();
@@ -350,22 +376,51 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
         });
 
         worker.on('active', (job) => {
+          const jobKey = job?.id ?? `anon-${Date.now()}`;
+          jobStartedAtByKey.set(jobKey, Date.now());
           logger.info('Job became active.', extractSafeJobContext(job));
         });
 
         worker.on('completed', (job) => {
-          logger.info('Job completed.', extractSafeJobContext(job));
+          const jobKey = job?.id;
+          const startedAt = jobKey ? jobStartedAtByKey.get(jobKey) : undefined;
+          if (jobKey) {
+            jobStartedAtByKey.delete(jobKey);
+          }
+          const durationMs =
+            startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined;
+          jobsCompleted += 1;
+          if (durationMs !== undefined) {
+            totalJobDurationMs += durationMs;
+          }
+          logger.info('Job completed.', {
+            ...extractSafeJobContext(job),
+            ...(durationMs !== undefined ? { durationMs } : {}),
+          });
         });
 
         worker.on('failed', (job, error) => {
+          const jobKey = job?.id;
+          const startedAt = jobKey ? jobStartedAtByKey.get(jobKey) : undefined;
+          if (jobKey) {
+            jobStartedAtByKey.delete(jobKey);
+          }
+          const durationMs =
+            startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined;
+          jobsFailed += 1;
+          if (durationMs !== undefined) {
+            totalJobDurationMs += durationMs;
+          }
           logger.error('Job failed.', {
             ...extractSafeJobContext(job),
+            ...(durationMs !== undefined ? { durationMs } : {}),
             unrecoverable: error instanceof UnrecoverableError,
             error: formatSafeWorkerMessage(error, secretValues),
           });
         });
 
         worker.on('stalled', (jobId) => {
+          jobsStalled += 1;
           logger.warn('Job detected as stalled and scheduled for recovery checks.', {
             jobId,
           });
@@ -451,6 +506,10 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
           handle = null;
         }
 
+        if (config.scannerExecutionMode === 'docker') {
+          await cleanupActiveDockerContainers(logger).catch(() => undefined);
+        }
+
         try {
           if (workspaceOwnership) {
             await workspaceOwnership.release();
@@ -506,6 +565,18 @@ export function createSecurityWorkerRuntime<TResult = unknown>(
           state: dbStatus.state,
           isConnected: dbStatus.isConnected,
         },
+      };
+    },
+    getMetrics(): SecurityWorkerMetrics {
+      const finishedCount = jobsCompleted + jobsFailed;
+      return {
+        jobsActive: jobStartedAtByKey.size,
+        jobsCompleted,
+        jobsFailed,
+        jobsStalled,
+        averageJobDurationMs:
+          finishedCount > 0 ? Math.round(totalJobDurationMs / finishedCount) : 0,
+        trackedContainers: getTrackedDockerContainers().length,
       };
     },
   };

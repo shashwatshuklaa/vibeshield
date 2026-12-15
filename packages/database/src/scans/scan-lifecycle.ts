@@ -30,6 +30,7 @@ import { ScanFindingOccurrenceModel } from '../models/scan-finding-occurrence.mo
 import { isValidObjectId } from '../utils/normalization.js';
 import { sanitizeSingleLineSafeText } from '../utils/redaction.js';
 import {
+  applyOptionalLean,
   applyOptionalSession,
   constantTimeTokenMatch,
   ScanLifecycleError,
@@ -394,11 +395,13 @@ export async function findScanByIdInOrganization(
   }
 
   const doc = (await applyOptionalSession(
-    ScanModel.findOne({
-      _id: input.scanId,
-      organizationId: input.organizationId,
-      projectId: input.projectId,
-    }),
+    applyOptionalLean(
+      ScanModel.findOne({
+        _id: input.scanId,
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+      })
+    ),
     session
   )) as (ScanAttributes & { _id: { toString(): string } }) | null;
 
@@ -427,7 +430,9 @@ export async function listScansByProjectInOrganization(input: {
     filter.status = input.status;
   }
 
-  const docs = await ScanModel.find(filter).sort({ createdAt: -1 }).limit(limit);
+  const docs = await applyOptionalLean(
+    ScanModel.find(filter).sort({ createdAt: -1, _id: -1 }).limit(limit)
+  );
   return docs.map(toPublicScanRecord);
 }
 
@@ -2610,7 +2615,9 @@ export async function listScansPagedByProjectInOrganization(
   }
 
   const [docs, total] = await Promise.all([
-    ScanModel.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit),
+    applyOptionalLean(
+      ScanModel.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit)
+    ),
     ScanModel.countDocuments(filter),
   ]);
 

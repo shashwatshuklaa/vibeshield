@@ -20,6 +20,7 @@ import {
   LoadingState,
   SeverityBadge,
 } from '@/components/ui/state-panels';
+import { useDebouncedValue } from '@/hooks/use-debounced-value';
 import {
   useFindingDetailQuery,
   useFindingsQuery,
@@ -60,6 +61,8 @@ export function FindingsPage() {
   const [status, setStatus] = React.useState<FindingStatus | ''>('');
   const [scannerName, setScannerName] = React.useState('');
   const [branch, setBranch] = React.useState('');
+  const debouncedScannerName = useDebouncedValue(scannerName, 250);
+  const debouncedBranch = useDebouncedValue(branch, 250);
   const [selectedFindingId, setSelectedFindingId] = React.useState<string | null>(null);
   const [triageError, setTriageError] = React.useState<string | null>(null);
 
@@ -67,8 +70,8 @@ export function FindingsPage() {
     ...(severity ? { severity } : {}),
     ...(category ? { category } : {}),
     ...(status ? { status } : {}),
-    ...(scannerName.trim() ? { scannerName: scannerName.trim() } : {}),
-    ...(branch.trim() ? { branch: branch.trim() } : {}),
+    ...(debouncedScannerName.trim() ? { scannerName: debouncedScannerName.trim() } : {}),
+    ...(debouncedBranch.trim() ? { branch: debouncedBranch.trim() } : {}),
     limit: 25,
   });
 

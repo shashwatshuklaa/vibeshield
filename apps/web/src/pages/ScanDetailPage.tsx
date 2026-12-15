@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, GitBranch, Loader2, ShieldAlert, XCircle } from 'lucide-react';
 import { Link, useParams } from 'react-router-dom';
 import {
@@ -79,7 +80,34 @@ export function ScanDetailPage() {
   );
 
   const cancelMutation = useCancelScanMutation(activeOrg?.id ?? null, activeProject?.id ?? null);
+  const queryClient = useQueryClient();
+  const prevScanStatusRef = React.useRef<string | undefined>(undefined);
   const allowCancel = canTriggerScans(activeOrg?.role);
+
+  React.useEffect(() => {
+    const currentStatus = scanQuery.data?.status;
+    const prevStatus = prevScanStatusRef.current;
+    prevScanStatusRef.current = currentStatus;
+    if (
+      prevStatus &&
+      !isTerminalScanLifecycleStatus(prevStatus as never) &&
+      currentStatus &&
+      isTerminalScanLifecycleStatus(currentStatus)
+    ) {
+      void queryClient.invalidateQueries({
+        queryKey: ['scan-occurrences', activeOrg?.id ?? null, activeProject?.id ?? null, scanId],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ['findings', activeOrg?.id ?? null, activeProject?.id ?? null],
+      });
+    }
+  }, [activeOrg?.id, activeProject?.id, queryClient, scanId, scanQuery.data?.status]);
+
+  if (orgsQuery.isError) {
+    return (
+      <ErrorState message={orgsQuery.error.message} onRetry={() => void orgsQuery.refetch()} />
+    );
+  }
 
   if (scanQuery.isLoading) {
     return <LoadingState label="Loading scan details..." />;

@@ -222,7 +222,9 @@ export function createNotificationService(
         throw new OrganizationError(404, 'ORGANIZATION_NOT_FOUND', 'Organization not found');
       }
       const docs = await NotificationWebhookModel.find({ organizationId })
+        .select('-signingSecret')
         .sort({ createdAt: -1 })
+        .limit(200)
         .lean();
       return docs.map(toPublicNotificationWebhookView);
     },

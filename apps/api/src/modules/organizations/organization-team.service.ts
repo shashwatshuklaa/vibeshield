@@ -12,6 +12,7 @@ import {
   OrganizationModel,
   OrganizationRoleValue,
   runInTransaction,
+  toObjectId,
   UserModel,
   type InvitationStatus,
   type OrganizationAuditAction,
@@ -225,54 +226,88 @@ export function createOrganizationTeamService(
     recordAuditEvent: recordAudit,
 
     async listMembersPaged(input) {
-      const memberships = await OrganizationMembershipModel.find({
-        organizationId: input.organizationId,
-      })
-        .sort({ createdAt: 1, _id: 1 })
-        .lean();
+      const page = Math.max(1, Math.floor(input.page));
+      const limit = Math.min(100, Math.max(1, Math.floor(input.limit)));
+      const skip = (page - 1) * limit;
+      const orgObjectId = toObjectId(input.organizationId);
+      const q = input.search?.trim();
 
-      const userIds = memberships.map((m) => m.userId);
-      const users =
-        userIds.length > 0
-          ? await UserModel.find({ _id: { $in: userIds } })
-              .select('_id email displayName')
-              .lean()
-          : [];
-      const userMap = new Map(users.map((u) => [String(u._id), u]));
+      const pipeline: Record<string, unknown>[] = [
+        { $match: { organizationId: orgObjectId } },
+        { $sort: { createdAt: 1, _id: 1 } },
+        {
+          $lookup: {
+            from: UserModel.collection.name,
+            localField: 'userId',
+            foreignField: '_id',
+            pipeline: [{ $project: { _id: 1, email: 1, displayName: 1 } }],
+            as: 'user',
+          },
+        },
+        { $unwind: '$user' },
+      ];
 
-      let all: OrganizationMemberView[] = memberships
-        .map((m) => {
-          const u = userMap.get(String(m.userId));
-          if (!u) return null;
-          return {
-            membershipId: String(m._id),
-            userId: String(u._id),
-            email: u.email,
-            displayName: u.displayName,
-            role: m.role,
-            status: m.status,
-            createdAt: m.createdAt,
-          };
-        })
-        .filter((x): x is OrganizationMemberView => x !== null);
-
-      const q = input.search?.trim().toLowerCase();
       if (q) {
-        all = all.filter(
-          (m) => m.email.toLowerCase().includes(q) || m.displayName.toLowerCase().includes(q)
-        );
+        const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const regex = new RegExp(escaped, 'i');
+        pipeline.push({
+          $match: {
+            $or: [{ 'user.email': regex }, { 'user.displayName': regex }],
+          },
+        });
       }
 
-      const total = all.length;
-      const totalPages = total === 0 ? 0 : Math.ceil(total / input.limit);
-      const start = (input.page - 1) * input.limit;
-      const members = all.slice(start, start + input.limit);
+      pipeline.push({
+        $facet: {
+          total: [{ $count: 'count' }],
+          items: [
+            { $skip: skip },
+            { $limit: limit },
+            {
+              $project: {
+                _id: 1,
+                userId: '$user._id',
+                email: '$user.email',
+                displayName: '$user.displayName',
+                role: 1,
+                status: 1,
+                createdAt: 1,
+              },
+            },
+          ],
+        },
+      });
+
+      const [agg] = await OrganizationMembershipModel.aggregate<{
+        total: Array<{ count: number }>;
+        items: Array<{
+          _id: unknown;
+          userId: unknown;
+          email: string;
+          displayName: string;
+          role: OrganizationRole;
+          status: 'ACTIVE' | 'INVITED' | 'SUSPENDED';
+          createdAt: Date;
+        }>;
+      }>(pipeline as never[]);
+
+      const total = agg?.total[0]?.count ?? 0;
+      const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
+      const members: OrganizationMemberView[] = (agg?.items ?? []).map((item) => ({
+        membershipId: String(item._id),
+        userId: String(item.userId),
+        email: item.email,
+        displayName: item.displayName,
+        role: item.role,
+        status: item.status,
+        createdAt: item.createdAt,
+      }));
 
       return {
         members,
         pagination: {
-          page: input.page,
-          limit: input.limit,
+          page,
+          limit,
           total,
           totalPages,
         },

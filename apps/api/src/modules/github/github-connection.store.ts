@@ -384,7 +384,8 @@ export const mongooseGitHubRepositoryConnectionStore: GitHubRepositoryConnection
       ProjectRepositoryConnectionModel.find(filter)
         .sort({ connectedAt: -1, _id: -1 })
         .skip(skip)
-        .limit(query.perPage),
+        .limit(query.perPage)
+        .lean(),
       ProjectRepositoryConnectionModel.countDocuments(filter),
     ]);
 

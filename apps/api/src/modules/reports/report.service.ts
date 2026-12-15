@@ -309,20 +309,23 @@ export function createReportService(deps: { now?: () => Date } = {}): ReportServ
       const fromDate =
         input.fromDate ?? new Date(toDate.getTime() - DEFAULT_REPORT_WINDOW_DAYS * 86_400_000);
 
-      const org = await OrganizationModel.findById(organizationId).lean();
+      const org = await OrganizationModel.findById(organizationId).select('_id name').lean();
       if (!org) {
         throw new OrganizationError(404, 'ORGANIZATION_NOT_FOUND', 'Organization not found');
       }
 
+      let checkedProject: { _id: unknown; name: string } | null = null;
       if (input.projectId) {
         if (!isValidObjectId(input.projectId)) {
           throw new ReportError(400, 'VALIDATION_ERROR', 'Invalid project identifier');
         }
-        const projectExists = await ProjectModel.findOne({
+        checkedProject = await ProjectModel.findOne({
           _id: input.projectId,
           organizationId,
-        }).lean();
-        if (!projectExists) {
+        })
+          .select('_id name')
+          .lean();
+        if (!checkedProject) {
           throw new ReportError(404, 'PROJECT_NOT_FOUND', 'Project not found');
         }
       }
@@ -352,6 +355,7 @@ export function createReportService(deps: { now?: () => Date } = {}): ReportServ
             organizationId,
             queuedAt: { $gte: fromDate, $lte: toDate },
           })
+            .select('_id policySnapshot.evaluationStatus queuedAt')
             .sort({ queuedAt: -1 })
             .limit(MAX_REPORT_SCANS)
             .lean(),
@@ -472,19 +476,24 @@ export function createReportService(deps: { now?: () => Date } = {}): ReportServ
         }
       } else if (input.reportType === 'PROJECT_SECURITY') {
         const projectId = input.projectId!;
-        const [project, connection, scans, findings, suggestions, prs, trends] = await Promise.all([
-          ProjectModel.findOne({ _id: projectId, organizationId }).lean(),
+        const project = checkedProject;
+        const [connection, scans, findings, suggestions, prs, trends] = await Promise.all([
           ProjectRepositoryConnectionModel.findOne({
             organizationId,
             projectId,
             isActive: true,
-          }).lean(),
+          })
+            .select('fullName defaultBranch')
+            .lean(),
           ScanModel.find({
             organizationId,
             projectId,
             queuedAt: { $gte: fromDate, $lte: toDate },
             ...(input.branch ? { requestedRef: input.branch } : {}),
           })
+            .select(
+              '_id status requestedRef resolvedCommitSha failureCode policySnapshot.evaluationStatus queuedAt'
+            )
             .sort({ queuedAt: -1 })
             .limit(MAX_REPORT_SCANS)
             .lean(),
@@ -495,6 +504,9 @@ export function createReportService(deps: { now?: () => Date } = {}): ReportServ
             ...(input.severity ? { severity: input.severity } : {}),
             ...(input.scanner ? { 'scanner.scannerName': input.scanner } : {}),
           })
+            .select(
+              '_id severity status category scanner.scannerName ruleId title branchKey firstSeenAt lastSeenAt'
+            )
             .sort({ severity: 1, lastSeenAt: -1 })
             .limit(MAX_REPORT_ROWS)
             .lean(),
@@ -641,6 +653,9 @@ export function createReportService(deps: { now?: () => Date } = {}): ReportServ
         if (input.scanner) findingFilter['scanner.scannerName'] = input.scanner;
 
         const findings = await VulnerabilityFindingModel.find(findingFilter)
+          .select(
+            '_id projectId branchKey severity status category scanner.scannerName ruleId title location.filePath location.startLine evidence.redactedExcerpt firstSeenAt lastSeenAt resolvedAt'
+          )
           .sort({ lastSeenAt: -1, _id: -1 })
           .limit(MAX_REPORT_ROWS + 1)
           .lean();
@@ -779,16 +794,13 @@ export function createReportService(deps: { now?: () => Date } = {}): ReportServ
         resolvedProjectId = scan.projectId.toString();
         resolvedScanId = scan._id.toString();
 
-        const occurrences = await ScanFindingOccurrenceModel.find({
+        const occurrenceTotal = await ScanFindingOccurrenceModel.countDocuments({
           organizationId,
           scanId,
-        })
-          .sort({ severity: 1, detectedAt: -1 })
-          .limit(MAX_REPORT_ROWS)
-          .lean();
+        });
 
-        recordCount = occurrences.length;
-        truncated = occurrences.length >= MAX_REPORT_ROWS;
+        recordCount = Math.min(occurrenceTotal, MAX_REPORT_ROWS);
+        truncated = occurrenceTotal >= MAX_REPORT_ROWS;
 
         const scanRow: ScanExecutionReportRow = {
           scanId: scan._id.toString(),
@@ -804,7 +816,7 @@ export function createReportService(deps: { now?: () => Date } = {}): ReportServ
           failedAt: scan.failedAt ? scan.failedAt.toISOString() : null,
           policyVersion: scan.policySnapshot?.organizationPolicyVersion ?? null,
           policyEvaluationStatus: scan.policySnapshot?.evaluationStatus ?? null,
-          totalFindings: scan.findingSummary?.totalFindings ?? occurrences.length,
+          totalFindings: scan.findingSummary?.totalFindings ?? recordCount,
           criticalCount: scan.findingSummary?.criticalCount ?? 0,
           highCount: scan.findingSummary?.highCount ?? 0,
           stages: (scan.scannerStages ?? []).map((st) => ({
@@ -822,7 +834,7 @@ export function createReportService(deps: { now?: () => Date } = {}): ReportServ
             organizationId,
             scan: scanRow,
             policySnapshot: scan.policySnapshot ?? null,
-            occurrencesCount: occurrences.length,
+            occurrencesCount: recordCount,
           });
         } else if (input.format === 'CSV') {
           const headers = [
@@ -946,6 +958,7 @@ export function createReportService(deps: { now?: () => Date } = {}): ReportServ
       const skip = (query.page - 1) * query.limit;
       const [docs, total] = await Promise.all([
         SecurityReportModel.find(filter)
+          .select('-contentBase64')
           .sort({ createdAt: -1, _id: -1 })
           .skip(skip)
           .limit(query.limit)

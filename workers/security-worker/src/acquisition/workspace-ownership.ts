@@ -604,13 +604,31 @@ export async function cleanupOrphanedWorkspaces(
         const children = (await readdir(dirRealpath)).slice(0, maxEntries);
         let workerDirClean = true;
         for (const child of children) {
-          if (!child.startsWith(WORKSPACE_DIR_PREFIX)) {
+          const isChildWorkspace = child.startsWith(WORKSPACE_DIR_PREFIX);
+          const isChildScratch =
+            child.startsWith('vs-scanner-out-') || child.startsWith('vs-trivy-db-');
+          if (!isChildWorkspace && !isChildScratch) {
             workerDirClean = false;
             continue;
           }
           const childPath = path.join(dirRealpath, child);
-          const outcome = await cleanupWorkspaceDirectory(childPath, dirRealpath);
-          if (!outcome.alreadyCleaned) {
+          if (isChildWorkspace) {
+            const outcome = await cleanupWorkspaceDirectory(childPath, dirRealpath);
+            if (!outcome.alreadyCleaned) {
+              removedCount += 1;
+            }
+          } else {
+            const childStat = await lstat(childPath);
+            assertOwnedNonSymlink(childStat, 'directory', [dirRealpath, childPath]);
+            const childRealpath = await realpath(childPath);
+            if (path.dirname(childRealpath) !== dirRealpath) {
+              throw new ArchiveExtractionError(
+                'WORKSPACE_CONTAINMENT_ERROR',
+                'Scanner scratch directory escaped worker workspace root.',
+                [dirRealpath, childRealpath]
+              );
+            }
+            await rm(childRealpath, { recursive: true, force: false });
             removedCount += 1;
           }
         }

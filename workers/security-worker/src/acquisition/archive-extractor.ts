@@ -16,6 +16,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { extract as createTarExtract, type Header as TarHeader } from 'tar-stream';
+import { checkSufficientDiskSpace, DEFAULT_MIN_FREE_DISK_BYTES } from '../utils/disk-space.js';
 import { formatSafeWorkerMessage, type WorkerLogger, createWorkerLogger } from '../utils/logger.js';
 import {
   HARD_MAX_COMPRESSED_ARCHIVE_BYTES,
@@ -1540,6 +1541,19 @@ export async function extractRepositoryArchive(
     input.workspaceParentDir,
     input.workspaceFsOps
   );
+  if (!input.workspaceFsOps) {
+    const diskCheck = await checkSufficientDiskSpace(
+      trustedParentRealpath,
+      DEFAULT_MIN_FREE_DISK_BYTES
+    );
+    if (!diskCheck.ok) {
+      throw new ArchiveExtractionError(
+        'WORKSPACE_ERROR',
+        'Insufficient free disk space to extract repository archive.',
+        [trustedParentRealpath]
+      );
+    }
+  }
   const scanPrefix = sanitizeScanIdForPrefix(input.archive.scanId);
   const randomSuffix = randomUUID().slice(0, 12);
 

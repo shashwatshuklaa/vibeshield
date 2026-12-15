@@ -164,7 +164,9 @@ export function createCiService(
     async listCiTokens(organizationId: string, projectId: string): Promise<PublicCiTokenView[]> {
       assertValidOrgAndProject(organizationId, projectId);
       const docs = await CiIntegrationTokenModel.find({ organizationId, projectId })
+        .select('-tokenHash')
         .sort({ createdAt: -1 })
+        .limit(200)
         .lean();
       return docs.map(toPublicCiTokenView);
     },
@@ -470,27 +472,36 @@ export function createCiService(
       projectId: string,
       scanId: string
     ): Promise<SecurityGateResult> {
-      const status = await this.getCiScanStatus(organizationId, projectId, scanId);
-      const now = getNow();
+      assertValidOrgAndProject(organizationId, projectId);
+      if (!isValidObjectId(scanId)) {
+        throw new CiError(400, 'VALIDATION_ERROR', 'Invalid scan identifier');
+      }
 
-      const meta = await CiScanMetadataModel.findOne({
-        organizationId,
-        projectId,
-        scanId,
-      }).lean();
+      const now = getNow();
+      const [scan, meta] = await Promise.all([
+        findScanByIdInOrganization({ organizationId, projectId, scanId }),
+        CiScanMetadataModel.findOne({ organizationId, projectId, scanId }).lean(),
+      ]);
+      if (!scan) {
+        throw new CiError(404, 'SCAN_NOT_FOUND', 'Scan not found');
+      }
+
+      const gate = evaluateSecurityGateForScan(scan, now);
+      const isTerminal = isTerminalScanLifecycleStatus(scan.status);
+      const commitSha = meta?.commitSha ?? scan.requestedCommitHash ?? scan.resolvedCommitSha ?? '';
 
       if (meta) {
-        let feedbackUpdate: Record<string, unknown> = { gateResult: status.gate };
-        if (status.isTerminal && meta.prFeedbackStatus === 'PENDING') {
+        let feedbackUpdate: Record<string, unknown> = { gateResult: gate };
+        if (isTerminal && meta.prFeedbackStatus === 'PENDING') {
           const fb = await postIdempotentPrFeedback(
             {
               organizationId,
               projectId,
               scanId,
-              commitSha: status.commitSha,
-              branch: status.requestedRef,
+              commitSha,
+              branch: scan.requestedRef,
               pullRequestNumber: meta.pullRequestNumber,
-              gate: status.gate,
+              gate,
             },
             { githubConfig: deps.githubConfig }
           );
@@ -515,13 +526,13 @@ export function createCiService(
         newVersion: null,
         metadata: {
           scanId,
-          outcome: status.gate.outcome,
-          reasonCodes: status.gate.reasonCodes,
+          outcome: gate.outcome,
+          reasonCodes: gate.reasonCodes,
         },
         createdAt: now,
       }).catch(() => undefined);
 
-      return status.gate;
+      return gate;
     },
 
     async listProjectCiScans(

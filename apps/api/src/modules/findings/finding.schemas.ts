@@ -32,7 +32,7 @@ export const findingScanParamsSchema = z.object({
 
 export const listFindingsQuerySchema = z
   .object({
-    page: z.coerce.number().int().min(1).default(1),
+    page: z.coerce.number().int().min(1).max(10_000).default(1),
     limit: z.coerce.number().int().min(1).max(100).default(20),
     branch: z
       .string()
@@ -60,7 +60,7 @@ export const listFindingsQuerySchema = z
 
 export const listScanOccurrencesQuerySchema = z
   .object({
-    page: z.coerce.number().int().min(1).default(1),
+    page: z.coerce.number().int().min(1).max(10_000).default(1),
     limit: z.coerce.number().int().min(1).max(100).default(20),
     severity: z.nativeEnum(Severity).optional(),
     category: z.enum(FINDING_CATEGORIES).optional(),

@@ -119,11 +119,14 @@ docker compose ps
 
 ---
 
-## 6. Database Initialization & Health Endpoints
+## 6. Database Initialization, Health Endpoints & Observability
 
 - **Automatic index synchronization**: On startup, `apps/api` connects to MongoDB and runs `syncAllDatabaseIndexes()` across all 33 Mongoose models before binding HTTP ports. Startup fails loudly if any index fails to synchronize.
 - **Liveness** (`GET /api/v1/health/live`): Returns `200` when the Node.js HTTP process is responsive (independent of database state).
-- **Readiness** (`GET /api/v1/health/ready`): Returns `200` only when MongoDB is connected and (when `REDIS_REQUIRED=true`) Redis/BullMQ is connected; otherwise returns `503`.
+- **Readiness** (`GET /api/v1/health/ready`): Returns `200` only when MongoDB responds to a live ping (`pingDatabase`), required Redis responds to `PING`, and the API is not shutting down; otherwise returns `503`.
+- **Metrics** (`GET /api/v1/health/metrics`): Returns non-sensitive in-process API request/latency/error counts, process memory, and BullMQ queue depth counts.
+
+See [PERFORMANCE_AND_RELIABILITY.md](./PERFORMANCE_AND_RELIABILITY.md) for detailed worker concurrency, queue retry/timeout defaults, scanner resource bounds, graceful shutdown, benchmarks, and operational troubleshooting.
 
 ---
 

@@ -449,6 +449,18 @@ export function createScanAcquisitionProcessor(
     const organizationId = target.organizationId;
     const projectId = target.projectId;
     const executionAbortController = new AbortController();
+    const onShutdownAbort = (): void => {
+      if (!executionAbortController.signal.aborted) {
+        executionAbortController.abort('shutdown');
+      }
+    };
+    if (options.shutdownSignal) {
+      if (options.shutdownSignal.aborted) {
+        executionAbortController.abort('shutdown');
+      } else {
+        options.shutdownSignal.addEventListener('abort', onShutdownAbort, { once: true });
+      }
+    }
 
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     let inFlightHeartbeat: Promise<void> | null = null;
@@ -517,6 +529,7 @@ export function createScanAcquisitionProcessor(
     const stopHeartbeat = async (): Promise<void> => {
       heartbeatStopped = true;
       clearHeartbeatTimer();
+      options.shutdownSignal?.removeEventListener('abort', onShutdownAbort);
       if (inFlightHeartbeat) {
         await inFlightHeartbeat.catch(() => undefined);
       }

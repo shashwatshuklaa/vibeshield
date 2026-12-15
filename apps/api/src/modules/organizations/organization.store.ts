@@ -195,7 +195,9 @@ export const mongooseOrganizationStore: OrganizationStore = {
       return null;
     }
     const session = asSession(tx);
-    const query = OrganizationModel.findById(organizationId);
+    const query = OrganizationModel.findById(organizationId)
+      .select('_id name slug createdBy createdAt updatedAt')
+      .lean();
     if (session) {
       query.session(session);
     }
@@ -249,14 +251,20 @@ export const mongooseOrganizationStore: OrganizationStore = {
     const memberships = await OrganizationMembershipModel.find({
       userId,
       status: MembershipStatusValue.ACTIVE,
-    }).sort({ createdAt: -1 });
+    })
+      .select('organizationId role')
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
 
     if (memberships.length === 0) {
       return [];
     }
 
     const orgIds = memberships.map((m) => m.organizationId);
-    const orgs = await OrganizationModel.find({ _id: { $in: orgIds } });
+    const orgs = await OrganizationModel.find({ _id: { $in: orgIds } })
+      .select('_id name slug createdBy createdAt updatedAt')
+      .lean();
     const orgMap = new Map(orgs.map((org) => [org._id.toString(), toPublicOrganization(org)]));
 
     const summaries: OrganizationSummary[] = [];
@@ -297,7 +305,9 @@ export const mongooseOrganizationStore: OrganizationStore = {
       organizationId,
       userId,
       status: MembershipStatusValue.ACTIVE,
-    });
+    })
+      .select('_id userId organizationId role status')
+      .lean();
     if (session) {
       query.session(session);
     }
@@ -322,7 +332,9 @@ export const mongooseOrganizationStore: OrganizationStore = {
     const query = OrganizationMembershipModel.findOne({
       _id: membershipId,
       organizationId,
-    });
+    })
+      .select('_id userId organizationId role status createdAt')
+      .lean();
     if (session) {
       query.session(session);
     }
@@ -338,7 +350,9 @@ export const mongooseOrganizationStore: OrganizationStore = {
     const query = OrganizationMembershipModel.findOne({
       organizationId,
       userId,
-    });
+    })
+      .select('_id userId organizationId role status createdAt')
+      .lean();
     if (session) {
       query.session(session);
     }
@@ -351,15 +365,19 @@ export const mongooseOrganizationStore: OrganizationStore = {
       return [];
     }
 
-    const memberships = await OrganizationMembershipModel.find({ organizationId }).sort({
-      createdAt: 1,
-    });
+    const memberships = await OrganizationMembershipModel.find({ organizationId })
+      .select('_id userId role status createdAt')
+      .sort({ createdAt: 1, _id: 1 })
+      .limit(200)
+      .lean();
     if (memberships.length === 0) {
       return [];
     }
 
     const userIds = memberships.map((m) => m.userId);
-    const users = await UserModel.find({ _id: { $in: userIds } });
+    const users = await UserModel.find({ _id: { $in: userIds } })
+      .select('_id email displayName')
+      .lean();
     const userMap = new Map(users.map((u) => [u._id.toString(), u]));
 
     const members: OrganizationMemberView[] = [];
@@ -452,7 +470,7 @@ export const mongooseOrganizationStore: OrganizationStore = {
 
   async findUserByEmail(email, tx) {
     const session = asSession(tx);
-    const query = UserModel.findOne({ email });
+    const query = UserModel.findOne({ email }).select('_id email displayName status').lean();
     if (session) {
       query.session(session);
     }
@@ -473,7 +491,7 @@ export const mongooseOrganizationStore: OrganizationStore = {
       return null;
     }
     const session = asSession(tx);
-    const query = UserModel.findById(userId);
+    const query = UserModel.findById(userId).select('_id email displayName status').lean();
     if (session) {
       query.session(session);
     }

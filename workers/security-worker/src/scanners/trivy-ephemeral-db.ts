@@ -3,7 +3,9 @@ import { createReadStream, createWriteStream } from 'node:fs';
 import { chmod, lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { checkSufficientDiskSpace } from '../utils/disk-space.js';
 import { ScannerExecutionError } from './types.js';
 
 const EPHEMERAL_TRIVY_PREFIX = 'vs-trivy-db-';
@@ -58,7 +60,7 @@ async function assertRealNonSymlinkDir(dirPath: string, label: string): Promise<
   }
 }
 
-async function assertRealNonSymlinkFile(filePath: string, label: string): Promise<void> {
+async function assertRealNonSymlinkFile(filePath: string, label: string): Promise<number> {
   let st;
   try {
     st = await lstat(filePath);
@@ -76,6 +78,7 @@ async function assertRealNonSymlinkFile(filePath: string, label: string): Promis
       `${label} must be a non-empty regular non-symlink file.`
     );
   }
+  return st.size;
 }
 
 async function hashFileSha256(filePath: string): Promise<string> {
@@ -88,8 +91,15 @@ async function hashFileSha256(filePath: string): Promise<string> {
 }
 
 async function copyAndVerifyFile(srcPath: string, dstPath: string, label: string): Promise<string> {
-  const srcHash = await hashFileSha256(srcPath);
-  await pipeline(createReadStream(srcPath), createWriteStream(dstPath, { mode: 0o600 }));
+  const srcHasher = createHash('sha256');
+  const hashTap = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      srcHasher.update(chunk);
+      callback(null, chunk);
+    },
+  });
+  await pipeline(createReadStream(srcPath), hashTap, createWriteStream(dstPath, { mode: 0o600 }));
+  const srcHash = srcHasher.digest('hex');
   await chmod(dstPath, 0o600);
   const dstHash = await hashFileSha256(dstPath);
   if (srcHash !== dstHash) {
@@ -123,10 +133,19 @@ export async function prepareEphemeralTrivyDbCopy(options: {
 
   const sourceDbFile = path.join(sourceDbDir, 'trivy.db');
   const sourceMetaFile = path.join(sourceDbDir, 'metadata.json');
-  await assertRealNonSymlinkFile(sourceDbFile, 'Trivy db/trivy.db');
-  await assertRealNonSymlinkFile(sourceMetaFile, 'Trivy db/metadata.json');
+  const dbBytes = await assertRealNonSymlinkFile(sourceDbFile, 'Trivy db/trivy.db');
+  const metaBytes = await assertRealNonSymlinkFile(sourceMetaFile, 'Trivy db/metadata.json');
 
   const resolvedTempParent = await realpath(tempParentInput);
+  const requiredDiskBytes = dbBytes + metaBytes + 16 * 1024 * 1024;
+  const diskCheck = await checkSufficientDiskSpace(resolvedTempParent, requiredDiskBytes);
+  if (!diskCheck.ok) {
+    throw new ScannerExecutionError(
+      'trivy',
+      'SCANNER_DB_UNAVAILABLE',
+      'Insufficient free disk space to prepare temporary Trivy vulnerability database.'
+    );
+  }
   const tempCacheDir = await mkdtemp(path.join(resolvedTempParent, EPHEMERAL_TRIVY_PREFIX));
 
   let cleaned = false;

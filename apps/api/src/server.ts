@@ -5,6 +5,7 @@ import {
   disconnectDatabase,
   formatSafeError,
   isDatabaseConnected,
+  pingDatabase,
   syncAllDatabaseIndexes,
 } from '@vibeshield/database';
 import {
@@ -12,6 +13,7 @@ import {
   consumeInternalAuthNonce,
   createScanJobsQueue,
   formatSafeRedisError,
+  inspectQueueHealth,
   RedisConnectionManager,
   type ManagedQueueHandle,
   type QueueRuntimeConfig,
@@ -105,6 +107,7 @@ let activeScanScheduleDispatcher: ScanScheduleDispatcher | null = null;
 let activeNotificationDispatcher: NotificationDispatcher | null = null;
 let activeDisconnectDb: () => Promise<void> = disconnectDatabase;
 let activeDisconnectQueue: () => Promise<void> = async () => undefined;
+let isServerShuttingDown = false;
 let shutdownPromise: Promise<void> | null = null;
 
 /**
@@ -147,6 +150,8 @@ export async function startServer(dependencies: ServerDependencies = {}): Promis
     logger = DEFAULT_LOGGER,
     shutdownTimeoutMs = DEFAULT_SHUTDOWN_TIMEOUT_MS,
   } = dependencies;
+
+  isServerShuttingDown = false;
 
   // 1. Validate environment configuration before any database or network activity
   const config = getApiConfig(envSource);
@@ -243,6 +248,15 @@ export async function startServer(dependencies: ServerDependencies = {}): Promis
     ),
     health: {
       getQueueStatus: resolvedGetQueueStatus,
+      isShuttingDown: () => isServerShuttingDown,
+      ...(!dependencies.connectDb ? { pingDatabase: () => pingDatabase(1500) } : {}),
+      ...(ownedRedisManager
+        ? {
+            pingQueue: () => ownedRedisManager!.ping(1500),
+            getQueueHealth: () =>
+              inspectQueueHealth(ownedScanQueue, ownedRedisManager!, Boolean(queueConfig)),
+          }
+        : {}),
     },
   });
 
@@ -469,6 +483,7 @@ export function shutdownServer(
 
   shutdownPromise = (async () => {
     let shutdownError: Error | null = null;
+    isServerShuttingDown = true;
 
     logger.info?.(`[VibeShield API] Received ${signal}. Starting graceful shutdown...`);
 
@@ -580,8 +595,11 @@ export function shutdownServer(
       activeInternalServer = null;
       activeScanDispatcher = null;
       activeScanReconciler = null;
+      activeScanScheduleDispatcher = null;
+      activeNotificationDispatcher = null;
       activeDisconnectDb = disconnectDatabase;
       activeDisconnectQueue = async () => undefined;
+      isServerShuttingDown = false;
       shutdownPromise = null;
     }
 
@@ -642,8 +660,11 @@ export function resetServerStateForTests(): void {
   activeInternalServer = null;
   activeScanDispatcher = null;
   activeScanReconciler = null;
+  activeScanScheduleDispatcher = null;
+  activeNotificationDispatcher = null;
   activeDisconnectDb = disconnectDatabase;
   activeDisconnectQueue = async () => undefined;
+  isServerShuttingDown = false;
   shutdownPromise = null;
 }
 

@@ -5,7 +5,7 @@ import type {
   ScanTriggerSource,
   Severity,
 } from '@vibeshield/types';
-import { apiRequest } from '@/lib/api-client';
+import { apiFetchResponse, apiRequest } from '@/lib/api-client';
 import type {
   CompleteGitHubInstallationResponse,
   DiscoverUserInstallationsResponse,
@@ -975,16 +975,11 @@ export async function downloadSecurityReport(
   reportId: string,
   accessToken: string | null
 ): Promise<{ blob: Blob; filename: string }> {
-  const headers: Record<string, string> = {};
-  if (accessToken) {
-    headers.Authorization = `Bearer ${accessToken}`;
-  }
-  const response = await fetch(
-    `/api/v1/organizations/${organizationId}/reports/${reportId}/download`,
+  const response = await apiFetchResponse(
+    `/organizations/${organizationId}/reports/${reportId}/download`,
     {
       method: 'GET',
-      credentials: 'include',
-      headers,
+      ...(accessToken ? { headers: { Authorization: `Bearer ${accessToken}` } } : {}),
     }
   );
   if (!response.ok) {

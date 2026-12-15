@@ -141,10 +141,12 @@ export async function runScannerPipeline(
       stages[i] = stageResult.stage;
       findings.push(...stageResult.findings);
 
+      const durationMs = Math.max(0, now().getTime() - stageStartedAt.getTime());
       options.logger.info('Completed security scanner stage.', {
         scannerName: adapter.scannerName,
         findingCount: stageResult.findings.length,
         scannerVersion: stageResult.stage.scannerVersion,
+        durationMs,
       });
 
       if (options.onStagesUpdated) {
@@ -200,9 +202,12 @@ export async function runScannerPipeline(
         };
       }
 
+      const durationMs = Math.max(0, finishedAt.getTime() - stageStartedAt.getTime());
       options.logger.error('Security scanner stage failed.', {
         scannerName: adapter.scannerName,
         failureCode: errorCode,
+        timedOut: errorCode === 'SCANNER_TIMEOUT',
+        durationMs,
         error: safeMessage,
       });
 

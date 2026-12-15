@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   isTerminalScanLifecycleStatus,
   type FindingCategory,
@@ -124,6 +124,7 @@ export function useProjectsQuery(
     queryKey: ['projects', organizationId, params],
     queryFn: () => listProjects(organizationId!, params),
     enabled: Boolean(organizationId),
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -145,6 +146,7 @@ export function useScansQuery(
     queryKey: ['scans', organizationId, projectId, params],
     queryFn: () => listScans(organizationId!, projectId!, params),
     enabled: Boolean(organizationId && projectId),
+    placeholderData: keepPreviousData,
     refetchInterval: (query) => {
       const scans = query.state.data?.scans;
       if (!scans || scans.length === 0) return false;
@@ -180,6 +182,7 @@ export function useScanOccurrencesQuery(
     queryKey: ['scan-occurrences', organizationId, projectId, scanId, params],
     queryFn: () => listScanOccurrences(organizationId!, projectId!, scanId!, params),
     enabled: Boolean(organizationId && projectId && scanId),
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -192,6 +195,7 @@ export function useFindingsQuery(
     queryKey: ['findings', organizationId, projectId, filters],
     queryFn: () => listProjectFindings(organizationId!, projectId!, filters),
     enabled: Boolean(organizationId && projectId),
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -611,6 +615,7 @@ export function useOrganizationMembersQuery(
     queryKey: ['organization-members', organizationId, params],
     queryFn: () => listOrganizationMembers(organizationId!, params),
     enabled: Boolean(organizationId),
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -622,6 +627,7 @@ export function useOrganizationInvitationsQuery(
     queryKey: ['organization-invitations', organizationId, params],
     queryFn: () => listOrganizationInvitations(organizationId!, params),
     enabled: Boolean(organizationId),
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -823,6 +829,7 @@ export function useNotificationsQuery(
     queryKey: ['notifications', organizationId, params],
     queryFn: () => listNotifications(organizationId!, params),
     enabled: Boolean(organizationId),
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -943,6 +950,7 @@ export function useReportHistoryQuery(
     queryKey: ['report-history', organizationId, params],
     queryFn: () => listReportHistory(organizationId!, params),
     enabled: Boolean(organizationId),
+    placeholderData: keepPreviousData,
   });
 }
 

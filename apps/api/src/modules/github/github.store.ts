@@ -277,7 +277,10 @@ export const mongooseGitHubIntegrationStore: GitHubIntegrationStore = {
     const docs = await GitHubInstallationModel.find({
       organizationId,
       status: { $ne: GitHubInstallationStatusValue.DISCONNECTED },
-    }).sort({ createdAt: -1, _id: -1 });
+    })
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(200)
+      .lean();
     return docs.map((doc) => toPublicGitHubInstallation(doc));
   },
 

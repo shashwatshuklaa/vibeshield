@@ -142,7 +142,9 @@ export const mongooseAuthStore: AuthStore = {
   },
 
   async findUserWithPasswordByEmail(email) {
-    const doc = await UserModel.findOne({ email }).select('+passwordHash');
+    const doc = await UserModel.findOne({ email })
+      .select('_id email displayName status createdAt +passwordHash')
+      .lean();
     if (!doc) {
       return null;
     }
@@ -156,7 +158,9 @@ export const mongooseAuthStore: AuthStore = {
     if (!isValidObjectId(userId)) {
       return null;
     }
-    const doc = await UserModel.findOne({ _id: userId, status: UserStatusValue.ACTIVE });
+    const doc = await UserModel.findOne({ _id: userId, status: UserStatusValue.ACTIVE })
+      .select('_id email displayName status createdAt')
+      .lean();
     return doc ? toPublicUser(doc) : null;
   },
 
@@ -229,7 +233,9 @@ export const mongooseAuthStore: AuthStore = {
   },
 
   async revokeSessionByRotatedTokenHash(tokenHash, now) {
-    const rotated = await RotatedRefreshTokenModel.findOne({ tokenHash });
+    const rotated = await RotatedRefreshTokenModel.findOne({ tokenHash })
+      .select('sessionId')
+      .lean();
     if (!rotated) {
       return false;
     }
@@ -249,7 +255,9 @@ export const mongooseAuthStore: AuthStore = {
       userId,
       revokedAt: null,
       expiresAt: { $gt: now },
-    });
+    })
+      .select('_id userId')
+      .lean();
     return doc
       ? {
           id: doc._id.toString(),
@@ -284,7 +292,9 @@ export const mongooseAuthStore: AuthStore = {
       { $set: { revokedAt: now } }
     );
     if (res.matchedCount === 0) {
-      const rotated = await RotatedRefreshTokenModel.findOne({ tokenHash });
+      const rotated = await RotatedRefreshTokenModel.findOne({ tokenHash })
+        .select('sessionId')
+        .lean();
       if (rotated) {
         await SessionModel.updateOne(
           { _id: rotated.sessionId, revokedAt: null },
@@ -466,17 +476,11 @@ export function createAuthService(dependencies: AuthServiceDependencies = {}): A
       const runtimeConfig = requireConfig(config);
       const claims = await jwtService.verifyAccessToken(token, toJwtConfig(runtimeConfig));
 
-      const session = await store.findActiveSessionByIdAndUserId(
-        claims.sessionId,
-        claims.userId,
-        now()
-      );
-      if (!session) {
-        throw new AuthError(401, 'UNAUTHORIZED', 'Authentication required');
-      }
-
-      const user = await store.findActiveUserById(claims.userId);
-      if (!user) {
+      const [session, user] = await Promise.all([
+        store.findActiveSessionByIdAndUserId(claims.sessionId, claims.userId, now()),
+        store.findActiveUserById(claims.userId),
+      ]);
+      if (!session || !user) {
         throw new AuthError(401, 'UNAUTHORIZED', 'Authentication required');
       }
 

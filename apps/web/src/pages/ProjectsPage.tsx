@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Activity, FolderGit2, GitBranch, Plus, Search, ShieldAlert } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Select } from '@/components/ui/select';
@@ -11,27 +12,31 @@ import {
   LoadingState,
   ScanStatusBadge,
 } from '@/components/ui/state-panels';
+import { useDebouncedValue } from '@/hooks/use-debounced-value';
 import {
+  useOrganizationSecurityPostureQuery,
   useOrganizationsQuery,
-  useProjectRepositoryQuery,
   useProjectsQuery,
-  useScansQuery,
 } from '@/hooks/use-security-queries';
 import { formatDateTime } from '@/lib/utils';
 import { useAuthStore } from '@/stores/auth-store';
-import { canManageProjects, type PublicProject } from '@/types/api';
+import {
+  canManageProjects,
+  type OrganizationProjectPosture,
+  type PublicProject,
+} from '@/types/api';
 
-function ProjectRow({
-  organizationId,
+const ProjectRow = React.memo(function ProjectRow({
   project,
+  postureSummary,
+  postureLoading,
 }: {
-  organizationId: string;
   project: PublicProject;
+  postureSummary: OrganizationProjectPosture | undefined;
+  postureLoading: boolean;
 }) {
   const setSelectedProjectId = useAuthStore((s) => s.setSelectedProjectId);
-  const repoQuery = useProjectRepositoryQuery(organizationId, project.id);
-  const scansQuery = useScansQuery(organizationId, project.id, { limit: 1 });
-  const latestScan = scansQuery.data?.scans[0] ?? null;
+  const latestScan = postureSummary?.latestScan ?? null;
 
   return (
     <Card className="border-zinc-800/90 bg-zinc-900/50">
@@ -55,23 +60,22 @@ function ProjectRow({
           ) : null}
 
           <div className="mt-2.5 flex flex-wrap items-center gap-3 text-xs text-zinc-400">
-            {repoQuery.isLoading ? (
+            {postureLoading ? (
               <span className="text-zinc-500">Checking repository link...</span>
-            ) : repoQuery.data ? (
-              <>
-                <span className="inline-flex items-center gap-1 text-zinc-300">
-                  <GitBranch className="h-3.5 w-3.5 text-zinc-500" aria-hidden="true" />
-                  {repoQuery.data.fullName}
-                </span>
-                <Badge variant="neutral">{repoQuery.data.defaultBranch}</Badge>
-              </>
-            ) : (
+            ) : postureSummary?.repositoryFullName ? (
+              <span className="inline-flex items-center gap-1 text-zinc-300">
+                <GitBranch className="h-3.5 w-3.5 text-zinc-500" aria-hidden="true" />
+                {postureSummary.repositoryFullName}
+              </span>
+            ) : postureSummary ? (
               <span className="text-zinc-500">No GitHub repository connected</span>
+            ) : (
+              <span className="text-zinc-500">Open details to inspect repository</span>
             )}
 
             <span className="text-zinc-600">·</span>
 
-            {scansQuery.isLoading ? (
+            {postureLoading ? (
               <span className="text-zinc-500">Loading latest scan...</span>
             ) : latestScan ? (
               <span className="inline-flex items-center gap-2">
@@ -80,8 +84,10 @@ function ProjectRow({
                   {formatDateTime(latestScan.queuedAt)}
                 </span>
               </span>
-            ) : (
+            ) : postureSummary ? (
               <span className="text-zinc-500">No scans yet</span>
+            ) : (
+              <span className="text-zinc-500">Open details for scan history</span>
             )}
           </div>
         </div>
@@ -114,7 +120,7 @@ function ProjectRow({
       </CardContent>
     </Card>
   );
-}
+});
 
 export function ProjectsPage() {
   const selectedOrganizationId = useAuthStore((s) => s.selectedOrganizationId);
@@ -124,17 +130,34 @@ export function ProjectsPage() {
     organizations.find((o) => o.id === selectedOrganizationId) ?? organizations[0] ?? null;
 
   const [search, setSearch] = React.useState('');
+  const debouncedSearch = useDebouncedValue(search, 250);
   const [archived, setArchived] = React.useState<'false' | 'true' | 'all'>('false');
+  const [page, setPage] = React.useState(1);
 
   const projectsQuery = useProjectsQuery(activeOrg?.id ?? null, {
-    page: 1,
+    page,
     limit: 25,
-    search: search.trim() || undefined,
+    search: debouncedSearch.trim() || undefined,
     archived,
   });
+  const postureQuery = useOrganizationSecurityPostureQuery(activeOrg?.id ?? null);
+
+  const postureByProjectId = React.useMemo(() => {
+    const map = new Map<string, OrganizationProjectPosture>();
+    for (const item of postureQuery.data?.projects ?? []) {
+      map.set(item.projectId, item);
+    }
+    return map;
+  }, [postureQuery.data?.projects]);
 
   if (orgsQuery.isLoading) {
     return <LoadingState label="Loading organization..." />;
+  }
+
+  if (orgsQuery.isError) {
+    return (
+      <ErrorState message={orgsQuery.error.message} onRetry={() => void orgsQuery.refetch()} />
+    );
   }
 
   if (!activeOrg) {
@@ -147,6 +170,7 @@ export function ProjectsPage() {
   }
 
   const projects = projectsQuery.data?.projects ?? [];
+  const pagination = projectsQuery.data?.pagination;
   const allowCreate = canManageProjects(activeOrg.role);
 
   return (
@@ -174,9 +198,7 @@ export function ProjectsPage() {
           <div>
             <CardTitle>Project Directory</CardTitle>
             <CardDescription>
-              {projectsQuery.data
-                ? `${projectsQuery.data.pagination.total} project(s)`
-                : 'Loading directory'}
+              {pagination ? `${pagination.total} project(s)` : 'Loading directory'}
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -188,7 +210,10 @@ export function ProjectsPage() {
               <Input
                 aria-label="Search projects"
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setPage(1);
+                }}
                 placeholder="Search projects..."
                 className="w-52 pl-8 text-xs"
               />
@@ -196,7 +221,10 @@ export function ProjectsPage() {
             <Select
               aria-label="Archive filter"
               value={archived}
-              onChange={(e) => setArchived(e.target.value as 'false' | 'true' | 'all')}
+              onChange={(e) => {
+                setArchived(e.target.value as 'false' | 'true' | 'all');
+                setPage(1);
+              }}
               className="text-xs"
             >
               <option value="false">Active only</option>
@@ -221,8 +249,38 @@ export function ProjectsPage() {
           ) : (
             <div className="flex flex-col gap-3">
               {projects.map((project) => (
-                <ProjectRow key={project.id} organizationId={activeOrg.id} project={project} />
+                <ProjectRow
+                  key={project.id}
+                  project={project}
+                  postureSummary={postureByProjectId.get(project.id)}
+                  postureLoading={postureQuery.isLoading}
+                />
               ))}
+              {pagination && pagination.totalPages > 1 ? (
+                <div className="mt-2 flex items-center justify-between border-t border-zinc-800/70 pt-3 text-xs text-zinc-400">
+                  <span>
+                    Page {pagination.page} of {pagination.totalPages} ({pagination.total} total)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={page <= 1}
+                      onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    >
+                      Previous
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={page >= pagination.totalPages}
+                      onClick={() => setPage((p) => p + 1)}
+                    >
+                      Next
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
             </div>
           )}
         </CardContent>

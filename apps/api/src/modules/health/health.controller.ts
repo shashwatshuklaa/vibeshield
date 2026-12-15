@@ -4,7 +4,16 @@ import {
   type DatabaseConnectionState,
   type DatabaseConnectionStatus,
 } from '@vibeshield/database';
-import type { RedisConnectionState, RedisConnectionStatus } from '@vibeshield/queue';
+import type {
+  QueueHealthSummary,
+  RedisConnectionState,
+  RedisConnectionStatus,
+} from '@vibeshield/queue';
+import {
+  defaultApiMetrics,
+  type ApiMetricsRecorder,
+  type ApiObservabilitySnapshot,
+} from '../../utils/observability.js';
 
 export interface HealthCheckResponse {
   status: 'ok';
@@ -34,9 +43,27 @@ export interface ReadinessCheckResponse {
   };
 }
 
+export interface HealthMetricsResponse {
+  service: 'vibeshield-api';
+  timestamp: string;
+  uptimeSeconds: number;
+  processMemoryBytes: {
+    rss: number;
+    heapUsed: number;
+    heapTotal: number;
+  };
+  api: ApiObservabilitySnapshot;
+  queue: QueueHealthSummary | null;
+}
+
 export interface HealthDependencies {
   getDatabaseStatus?: () => DatabaseConnectionStatus;
+  pingDatabase?: () => Promise<boolean>;
   getQueueStatus?: () => RedisConnectionStatus & { required?: boolean };
+  pingQueue?: () => Promise<boolean>;
+  getQueueHealth?: () => Promise<QueueHealthSummary | null>;
+  isShuttingDown?: () => boolean;
+  metricsRecorder?: ApiMetricsRecorder;
 }
 
 /**
@@ -62,16 +89,39 @@ export function getLivenessStatus(_req: Request, res: Response): void {
 export const getHealthStatus = getLivenessStatus;
 
 /**
- * Creates a readiness check handler verifying MongoDB connectivity.
- * Returns HTTP 200 when connected and HTTP 503 when unavailable or disconnected.
+ * Creates a readiness check handler verifying MongoDB and required Redis connectivity
+ * and failing closed while the server is draining during graceful shutdown.
  */
 export function createReadinessHandler(
   dependencies: HealthDependencies = {}
-): (_req: Request, res: Response) => void {
+): (_req: Request, res: Response) => Promise<void> {
   const resolveDatabaseStatus = dependencies.getDatabaseStatus ?? getDatabaseStatus;
   const resolveQueueStatus = dependencies.getQueueStatus;
+  const pingDatabaseFn = dependencies.pingDatabase;
+  const pingQueueFn = dependencies.pingQueue;
+  const isShuttingDown = dependencies.isShuttingDown;
 
-  return (_req: Request, res: Response): void => {
+  return async (_req: Request, res: Response): Promise<void> => {
+    if (isShuttingDown?.()) {
+      res.status(503).json({
+        status: 'not_ready',
+        service: 'vibeshield-api',
+        timestamp: new Date().toISOString(),
+        checks: {
+          database: {
+            status: 'down',
+            state: 'disconnecting',
+          },
+          queue: {
+            status: 'unavailable',
+            state: 'disconnecting',
+            required: false,
+          },
+        },
+      } satisfies ReadinessCheckResponse);
+      return;
+    }
+
     let dbState: DatabaseConnectionState = 'disconnected';
     let isDbConnected = false;
 
@@ -79,6 +129,13 @@ export function createReadinessHandler(
       const dbStatus = resolveDatabaseStatus();
       dbState = dbStatus.state;
       isDbConnected = dbStatus.isConnected;
+      if (isDbConnected && pingDatabaseFn) {
+        const pingOk = await pingDatabaseFn().catch(() => false);
+        if (!pingOk) {
+          isDbConnected = false;
+          dbState = 'disconnected';
+        }
+      }
     } catch {
       dbState = 'disconnected';
       isDbConnected = false;
@@ -96,8 +153,19 @@ export function createReadinessHandler(
           queueCheckStatus = 'disabled';
           queueConnectionState = 'disabled';
         } else if (qStatus.isConnected) {
-          queueCheckStatus = 'connected';
-          queueConnectionState = qStatus.state;
+          if (pingQueueFn) {
+            const pingOk = await pingQueueFn().catch(() => false);
+            if (pingOk) {
+              queueCheckStatus = 'connected';
+              queueConnectionState = qStatus.state;
+            } else {
+              queueCheckStatus = 'unavailable';
+              queueConnectionState = 'unavailable';
+            }
+          } else {
+            queueCheckStatus = 'connected';
+            queueConnectionState = qStatus.state;
+          }
         } else if (qStatus.state === 'not_initialized') {
           queueCheckStatus = 'not_initialized';
           queueConnectionState = 'not_initialized';
@@ -132,5 +200,38 @@ export function createReadinessHandler(
     };
 
     res.status(isOverallReady ? 200 : 503).json(response);
+  };
+}
+
+/**
+ * Exposes non-sensitive in-process API latency/error metrics and queue depth summary.
+ */
+export function createMetricsHandler(
+  dependencies: HealthDependencies = {}
+): (_req: Request, res: Response) => Promise<void> {
+  const recorder = dependencies.metricsRecorder ?? defaultApiMetrics;
+  const getQueueHealth = dependencies.getQueueHealth;
+
+  return async (_req: Request, res: Response): Promise<void> => {
+    const mem = process.memoryUsage();
+    let queue: QueueHealthSummary | null = null;
+    if (getQueueHealth) {
+      queue = await getQueueHealth().catch(() => null);
+    }
+
+    const payload: HealthMetricsResponse = {
+      service: 'vibeshield-api',
+      timestamp: new Date().toISOString(),
+      uptimeSeconds: Math.floor(process.uptime()),
+      processMemoryBytes: {
+        rss: mem.rss,
+        heapUsed: mem.heapUsed,
+        heapTotal: mem.heapTotal,
+      },
+      api: recorder.getSnapshot(),
+      queue,
+    };
+
+    res.status(200).json(payload);
   };
 }

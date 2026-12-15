@@ -440,6 +440,19 @@ function validateAndNormalizeFinding(
   };
 }
 
+const FINDING_BULK_WRITE_BATCH_SIZE = 250;
+
+function chunkArray<T>(items: readonly T[], chunkSize: number): T[][] {
+  if (items.length <= chunkSize) {
+    return items.length === 0 ? [] : [[...items]];
+  }
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    chunks.push(items.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
 function buildSummaryFromBuckets(
   buckets: ReadonlyArray<{ _id: Severity; count: number }>
 ): ScanFindingSummary {
@@ -690,159 +703,162 @@ export async function persistScanFindingsWithLease(
         ],
       };
 
-      await VulnerabilityFindingModel.bulkWrite(
-        findingsToPersist.map((finding) => ({
-          updateOne: {
-            filter: {
-              organizationId: scanDoc.organizationId,
-              projectId: scanDoc.projectId,
-              branchKey,
-              fingerprint: finding.fingerprint,
-            },
-            update: [
-              {
-                $set: {
-                  organizationId: scanDoc.organizationId,
-                  projectId: scanDoc.projectId,
-                  branchKey: { $literal: branchKey },
-                  fingerprint: finding.fingerprint,
-                  firstDetectedScanId: { $ifNull: ['$firstDetectedScanId', scanDoc._id] },
-                  firstSeenAt: { $ifNull: ['$firstSeenAt', now] },
-                  lastSeenAt: { $max: ['$lastSeenAt', now] },
-                  latestScanId: {
-                    $cond: {
-                      if: isNewerOrEqualSnapshotExpr,
-                      then: scanDoc._id,
-                      else: '$latestScanId',
-                    },
-                  },
-                  latestSnapshotAt: {
-                    $cond: {
-                      if: isNewerOrEqualSnapshotExpr,
-                      then: observationAt,
-                      else: existingSnapshotExpr,
-                    },
-                  },
-                  scanner: {
-                    $cond: {
-                      if: isNewerOrEqualSnapshotExpr,
-                      then: { $literal: finding.scanner },
-                      else: '$scanner',
-                    },
-                  },
-                  ruleId: {
-                    $cond: {
-                      if: isNewerOrEqualSnapshotExpr,
-                      then: { $literal: finding.ruleId },
-                      else: '$ruleId',
-                    },
-                  },
-                  category: {
-                    $cond: {
-                      if: isNewerOrEqualSnapshotExpr,
-                      then: finding.category,
-                      else: '$category',
-                    },
-                  },
-                  severity: {
-                    $cond: {
-                      if: isNewerOrEqualSnapshotExpr,
-                      then: finding.severity,
-                      else: '$severity',
-                    },
-                  },
-                  confidence: {
-                    $cond: {
-                      if: isNewerOrEqualSnapshotExpr,
-                      then: finding.confidence,
-                      else: '$confidence',
-                    },
-                  },
-                  title: {
-                    $cond: {
-                      if: isNewerOrEqualSnapshotExpr,
-                      then: { $literal: finding.title },
-                      else: '$title',
-                    },
-                  },
-                  description: {
-                    $cond: {
-                      if: isNewerOrEqualSnapshotExpr,
-                      then: { $literal: finding.description },
-                      else: '$description',
-                    },
-                  },
-                  cweIds: {
-                    $cond: {
-                      if: isNewerOrEqualSnapshotExpr,
-                      then: { $literal: finding.cweIds },
-                      else: '$cweIds',
-                    },
-                  },
-                  cveIds: {
-                    $cond: {
-                      if: isNewerOrEqualSnapshotExpr,
-                      then: { $literal: finding.cveIds },
-                      else: '$cveIds',
-                    },
-                  },
-                  references: {
-                    $cond: {
-                      if: isNewerOrEqualSnapshotExpr,
-                      then: { $literal: finding.references },
-                      else: '$references',
-                    },
-                  },
-                  location: {
-                    $cond: {
-                      if: isNewerOrEqualSnapshotExpr,
-                      then: { $literal: finding.location },
-                      else: '$location',
-                    },
-                  },
-                  evidence: {
-                    $cond: {
-                      if: isNewerOrEqualSnapshotExpr,
-                      then: { $literal: finding.evidence },
-                      else: '$evidence',
-                    },
-                  },
-                  status: {
-                    $cond: {
-                      if: isInsertExpr,
-                      then: FindingStatusValue.OPEN,
-                      else: {
-                        $cond: {
-                          if: shouldReopenResolvedExpr,
-                          then: FindingStatusValue.OPEN,
-                          else: '$status',
-                        },
-                      },
-                    },
-                  },
-                  resolvedAt: {
-                    $cond: {
-                      if: isInsertExpr,
-                      then: null,
-                      else: {
-                        $cond: {
-                          if: shouldReopenResolvedExpr,
-                          then: null,
-                          else: '$resolvedAt',
-                        },
-                      },
-                    },
-                  },
-                  createdAt: { $ifNull: ['$createdAt', now] },
-                  updatedAt: now,
-                },
+      const findingBatches = chunkArray(findingsToPersist, FINDING_BULK_WRITE_BATCH_SIZE);
+      for (const batch of findingBatches) {
+        await VulnerabilityFindingModel.bulkWrite(
+          batch.map((finding) => ({
+            updateOne: {
+              filter: {
+                organizationId: scanDoc.organizationId,
+                projectId: scanDoc.projectId,
+                branchKey,
+                fingerprint: finding.fingerprint,
               },
-            ],
-            upsert: true,
-          },
-        })),
-        { ordered: false, session }
-      );
+              update: [
+                {
+                  $set: {
+                    organizationId: scanDoc.organizationId,
+                    projectId: scanDoc.projectId,
+                    branchKey: { $literal: branchKey },
+                    fingerprint: finding.fingerprint,
+                    firstDetectedScanId: { $ifNull: ['$firstDetectedScanId', scanDoc._id] },
+                    firstSeenAt: { $ifNull: ['$firstSeenAt', now] },
+                    lastSeenAt: { $max: ['$lastSeenAt', now] },
+                    latestScanId: {
+                      $cond: {
+                        if: isNewerOrEqualSnapshotExpr,
+                        then: scanDoc._id,
+                        else: '$latestScanId',
+                      },
+                    },
+                    latestSnapshotAt: {
+                      $cond: {
+                        if: isNewerOrEqualSnapshotExpr,
+                        then: observationAt,
+                        else: existingSnapshotExpr,
+                      },
+                    },
+                    scanner: {
+                      $cond: {
+                        if: isNewerOrEqualSnapshotExpr,
+                        then: { $literal: finding.scanner },
+                        else: '$scanner',
+                      },
+                    },
+                    ruleId: {
+                      $cond: {
+                        if: isNewerOrEqualSnapshotExpr,
+                        then: { $literal: finding.ruleId },
+                        else: '$ruleId',
+                      },
+                    },
+                    category: {
+                      $cond: {
+                        if: isNewerOrEqualSnapshotExpr,
+                        then: finding.category,
+                        else: '$category',
+                      },
+                    },
+                    severity: {
+                      $cond: {
+                        if: isNewerOrEqualSnapshotExpr,
+                        then: finding.severity,
+                        else: '$severity',
+                      },
+                    },
+                    confidence: {
+                      $cond: {
+                        if: isNewerOrEqualSnapshotExpr,
+                        then: finding.confidence,
+                        else: '$confidence',
+                      },
+                    },
+                    title: {
+                      $cond: {
+                        if: isNewerOrEqualSnapshotExpr,
+                        then: { $literal: finding.title },
+                        else: '$title',
+                      },
+                    },
+                    description: {
+                      $cond: {
+                        if: isNewerOrEqualSnapshotExpr,
+                        then: { $literal: finding.description },
+                        else: '$description',
+                      },
+                    },
+                    cweIds: {
+                      $cond: {
+                        if: isNewerOrEqualSnapshotExpr,
+                        then: { $literal: finding.cweIds },
+                        else: '$cweIds',
+                      },
+                    },
+                    cveIds: {
+                      $cond: {
+                        if: isNewerOrEqualSnapshotExpr,
+                        then: { $literal: finding.cveIds },
+                        else: '$cveIds',
+                      },
+                    },
+                    references: {
+                      $cond: {
+                        if: isNewerOrEqualSnapshotExpr,
+                        then: { $literal: finding.references },
+                        else: '$references',
+                      },
+                    },
+                    location: {
+                      $cond: {
+                        if: isNewerOrEqualSnapshotExpr,
+                        then: { $literal: finding.location },
+                        else: '$location',
+                      },
+                    },
+                    evidence: {
+                      $cond: {
+                        if: isNewerOrEqualSnapshotExpr,
+                        then: { $literal: finding.evidence },
+                        else: '$evidence',
+                      },
+                    },
+                    status: {
+                      $cond: {
+                        if: isInsertExpr,
+                        then: FindingStatusValue.OPEN,
+                        else: {
+                          $cond: {
+                            if: shouldReopenResolvedExpr,
+                            then: FindingStatusValue.OPEN,
+                            else: '$status',
+                          },
+                        },
+                      },
+                    },
+                    resolvedAt: {
+                      $cond: {
+                        if: isInsertExpr,
+                        then: null,
+                        else: {
+                          $cond: {
+                            if: shouldReopenResolvedExpr,
+                            then: null,
+                            else: '$resolvedAt',
+                          },
+                        },
+                      },
+                    },
+                    createdAt: { $ifNull: ['$createdAt', now] },
+                    updatedAt: now,
+                  },
+                },
+              ],
+              upsert: true,
+            },
+          })),
+          { ordered: false, session }
+        );
+      }
 
       const persistedFindings = await VulnerabilityFindingModel.find({
         organizationId: scanDoc.organizationId,
@@ -859,41 +875,43 @@ export async function persistScanFindingsWithLease(
         findingIdByFingerprint.set(row.fingerprint, row._id);
       }
 
-      await ScanFindingOccurrenceModel.bulkWrite(
-        findingsToPersist.map((finding) => ({
-          updateOne: {
-            filter: {
-              organizationId: scanDoc.organizationId,
-              scanId: scanDoc._id,
-              fingerprint: finding.fingerprint,
-            },
-            update: {
-              $setOnInsert: {
+      for (const batch of findingBatches) {
+        await ScanFindingOccurrenceModel.bulkWrite(
+          batch.map((finding) => ({
+            updateOne: {
+              filter: {
                 organizationId: scanDoc.organizationId,
-                projectId: scanDoc.projectId,
                 scanId: scanDoc._id,
-                findingId: findingIdByFingerprint.get(finding.fingerprint) ?? null,
-                attemptCount: scanDoc.attemptCount,
-                commitSha: resolvedCommitSha,
                 fingerprint: finding.fingerprint,
-                scanner: finding.scanner,
-                ruleId: finding.ruleId,
-                category: finding.category,
-                severity: finding.severity,
-                confidence: finding.confidence,
-                title: finding.title,
-                location: finding.location,
-                evidence: finding.evidence,
-                cweIds: finding.cweIds,
-                cveIds: finding.cveIds,
-                detectedAt: now,
               },
+              update: {
+                $setOnInsert: {
+                  organizationId: scanDoc.organizationId,
+                  projectId: scanDoc.projectId,
+                  scanId: scanDoc._id,
+                  findingId: findingIdByFingerprint.get(finding.fingerprint) ?? null,
+                  attemptCount: scanDoc.attemptCount,
+                  commitSha: resolvedCommitSha,
+                  fingerprint: finding.fingerprint,
+                  scanner: finding.scanner,
+                  ruleId: finding.ruleId,
+                  category: finding.category,
+                  severity: finding.severity,
+                  confidence: finding.confidence,
+                  title: finding.title,
+                  location: finding.location,
+                  evidence: finding.evidence,
+                  cweIds: finding.cweIds,
+                  cveIds: finding.cveIds,
+                  detectedAt: now,
+                },
+              },
+              upsert: true,
             },
-            upsert: true,
-          },
-        })),
-        { ordered: false, session }
-      );
+          })),
+          { ordered: false, session }
+        );
+      }
     }
 
     const severityBuckets = await ScanFindingOccurrenceModel.aggregate<{

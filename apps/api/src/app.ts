@@ -19,6 +19,7 @@ import type { RemediationPrService } from './modules/ai/remediation-pr.service.j
 import { createApiRouter } from './routes/index.js';
 import { notFoundHandler } from './middlewares/not-found.js';
 import { errorHandler } from './middlewares/error-handler.js';
+import { createRequestTelemetryMiddleware } from './utils/observability.js';
 
 export interface CreateAppOptions {
   apiPrefix?: string;
@@ -76,9 +77,11 @@ export function createApp(options: CreateAppOptions = {}): Express {
     aiConfig,
   } = options;
   const app = express();
+  app.set('trust proxy', 1);
 
-  // 1. Security Headers via Helmet
+  // 1. Security Headers and Request Telemetry
   app.use(helmet());
+  app.use(createRequestTelemetryMiddleware());
 
   // 2. Scoped GitHub Webhook Router BEFORE global express.json() so X-Hub-Signature-256
   // is verified strictly against exact raw request bytes without re-serialization

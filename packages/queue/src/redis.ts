@@ -294,15 +294,29 @@ export class RedisConnectionManager {
     return this.connectingPromise;
   }
 
-  public async ping(): Promise<boolean> {
+  public async ping(timeoutMs = 1500): Promise<boolean> {
     if (!this.client) {
       return false;
     }
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const reply = await this.client.ping();
+      const pingPromise = this.client.ping();
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Redis ping timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        if (typeof timer.unref === 'function') {
+          timer.unref();
+        }
+      });
+      const reply = await Promise.race([pingPromise, timeoutPromise]);
       return reply === 'PONG';
     } catch {
       return false;
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
     }
   }
 

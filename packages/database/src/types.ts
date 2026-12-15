@@ -29,6 +29,10 @@ export interface DatabaseConnectOptions {
   maxPoolSize?: number;
   /** Minimum number of connections maintained in the MongoDB connection pool. */
   minPoolSize?: number;
+  /** Maximum idle time (ms) before an unused pooled socket is closed. */
+  maxIdleTimeMS?: number;
+  /** Maximum time (ms) a thread waits for a connection from the pool before failing. */
+  waitQueueTimeoutMS?: number;
   /** Explicit database name overriding the one in the connection URI. */
   dbName?: string;
   /** Whether Mongoose should automatically build indexes defined in schemas. */
@@ -51,6 +55,11 @@ export interface DatabaseLogger {
 export interface MongooseConnectionLike {
   readyState: number;
   on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  db?: {
+    admin?: () => {
+      ping: () => Promise<unknown>;
+    };
+  };
 }
 
 /**

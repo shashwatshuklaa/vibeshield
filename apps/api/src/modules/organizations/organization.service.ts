@@ -128,13 +128,11 @@ export function createOrganizationService(
         );
       }
 
-      const membership = await store.findActiveMembership(organizationId, userId);
-      if (!membership) {
-        throw new OrganizationError(404, 'ORGANIZATION_NOT_FOUND', 'Organization not found');
-      }
-
-      const organization = await store.findOrganizationById(organizationId);
-      if (!organization) {
+      const [membership, organization] = await Promise.all([
+        store.findActiveMembership(organizationId, userId),
+        store.findOrganizationById(organizationId),
+      ]);
+      if (!membership || !organization) {
         throw new OrganizationError(404, 'ORGANIZATION_NOT_FOUND', 'Organization not found');
       }
 

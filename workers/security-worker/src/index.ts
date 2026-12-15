@@ -1,4 +1,5 @@
 export * from './config/env.js';
+export * from './utils/disk-space.js';
 export * from './utils/logger.js';
 export * from './acquisition/internal-auth.js';
 export * from './acquisition/internal-acquisition-client.js';

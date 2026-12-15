@@ -70,6 +70,13 @@ export async function applyOptionalSession<TQuery>(
   return await query;
 }
 
+export function applyOptionalLean<TQuery>(query: TQuery): TQuery {
+  if (query && typeof (query as { lean?: unknown }).lean === 'function') {
+    return (query as unknown as { lean(): TQuery }).lean();
+  }
+  return query;
+}
+
 export function formatScanDispatchJobId(scanId: string, dispatchGeneration: number): string {
   if (!isValidObjectId(scanId)) {
     throw new ScanLifecycleError('Invalid scan ObjectId identifier', 'INVALID_SCAN_IDENTIFIER');

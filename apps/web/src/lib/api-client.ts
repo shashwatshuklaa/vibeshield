@@ -75,10 +75,10 @@ export interface ApiRequestOptions extends Omit<RequestInit, 'body'> {
   skipRefreshRetry?: boolean;
 }
 
-export async function apiRequest<TResponse>(
+export async function apiFetchResponse(
   path: string,
   options: ApiRequestOptions = {}
-): Promise<TResponse> {
+): Promise<Response> {
   const {
     body,
     skipAuth = false,
@@ -115,6 +115,15 @@ export async function apiRequest<TResponse>(
       response = await executeFetch(refreshedToken);
     }
   }
+
+  return response;
+}
+
+export async function apiRequest<TResponse>(
+  path: string,
+  options: ApiRequestOptions = {}
+): Promise<TResponse> {
+  const response = await apiFetchResponse(path, options);
 
   if (!response.ok) {
     let errorCode = 'API_ERROR';

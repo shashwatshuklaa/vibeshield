@@ -111,7 +111,9 @@ export const mongooseProjectStore: ProjectStore = {
       organizationId,
       userId,
       status: MembershipStatusValue.ACTIVE,
-    });
+    })
+      .select('_id userId organizationId role status')
+      .lean();
     if (session) {
       query.session(session);
     }
@@ -151,7 +153,9 @@ export const mongooseProjectStore: ProjectStore = {
       return null;
     }
     const session = asSession(tx);
-    const query = ProjectModel.findOne({ _id: projectId, organizationId });
+    const query = ProjectModel.findOne({ _id: projectId, organizationId })
+      .select('_id organizationId name slug description createdBy archivedAt createdAt updatedAt')
+      .lean();
     if (session) {
       query.session(session);
     }
@@ -179,7 +183,12 @@ export const mongooseProjectStore: ProjectStore = {
     const skip = (query.page - 1) * query.limit;
 
     const [docs, total] = await Promise.all([
-      ProjectModel.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(query.limit),
+      ProjectModel.find(filter)
+        .select('_id organizationId name slug description createdBy archivedAt createdAt updatedAt')
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(skip)
+        .limit(query.limit)
+        .lean(),
       ProjectModel.countDocuments(filter),
     ]);
 

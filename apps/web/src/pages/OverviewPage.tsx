@@ -1,3 +1,4 @@
+import * as React from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -45,6 +46,16 @@ const RISK_BADGE_VARIANT: Record<
   CLEAN: 'success',
 };
 
+const CHART_MARGIN = { top: 8, right: 12, left: -16, bottom: 0 };
+const CHART_TOOLTIP_STYLE = {
+  backgroundColor: '#18181b',
+  borderColor: '#27272a',
+  borderRadius: '6px',
+  fontSize: '12px',
+  color: '#f4f4f5',
+};
+const CHART_BAR_RADIUS: [number, number, number, number] = [4, 4, 0, 0];
+
 function connectionStatusBadge(status: string | null) {
   if (!status) {
     return <Badge variant="neutral">NOT CONNECTED</Badge>;
@@ -68,6 +79,17 @@ export function OverviewPage() {
     organizations.find((o) => o.id === selectedOrganizationId) ?? organizations[0] ?? null;
 
   const postureQuery = useOrganizationSecurityPostureQuery(activeOrg?.id ?? null);
+
+  const severityCounts = React.useMemo<Array<{ severity: Severity; count: number }>>(() => {
+    const bySeverity = postureQuery.data?.openFindingsBySeverity;
+    return [
+      { severity: Severity.CRITICAL, count: bySeverity?.[Severity.CRITICAL] ?? 0 },
+      { severity: Severity.HIGH, count: bySeverity?.[Severity.HIGH] ?? 0 },
+      { severity: Severity.MEDIUM, count: bySeverity?.[Severity.MEDIUM] ?? 0 },
+      { severity: Severity.LOW, count: bySeverity?.[Severity.LOW] ?? 0 },
+      { severity: Severity.INFO, count: bySeverity?.[Severity.INFO] ?? 0 },
+    ];
+  }, [postureQuery.data?.openFindingsBySeverity]);
 
   if (orgsQuery.isLoading) {
     return <LoadingState label="Loading organization security posture..." />;
@@ -112,14 +134,6 @@ export function OverviewPage() {
   }
 
   const { summary, openFindingsBySeverity, openFindingsByCategory, scanHealth, limits } = posture;
-
-  const severityCounts: Array<{ severity: Severity; count: number }> = [
-    { severity: Severity.CRITICAL, count: openFindingsBySeverity[Severity.CRITICAL] ?? 0 },
-    { severity: Severity.HIGH, count: openFindingsBySeverity[Severity.HIGH] ?? 0 },
-    { severity: Severity.MEDIUM, count: openFindingsBySeverity[Severity.MEDIUM] ?? 0 },
-    { severity: Severity.LOW, count: openFindingsBySeverity[Severity.LOW] ?? 0 },
-    { severity: Severity.INFO, count: openFindingsBySeverity[Severity.INFO] ?? 0 },
-  ];
 
   const hasChartData = severityCounts.some((entry) => entry.count > 0);
   const allowCreateProject = canManageProjects(activeOrg.role);
@@ -253,22 +267,11 @@ export function OverviewPage() {
             ) : (
               <div className="h-56 w-full">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={severityCounts}
-                    margin={{ top: 8, right: 12, left: -16, bottom: 0 }}
-                  >
+                  <BarChart data={severityCounts} margin={CHART_MARGIN}>
                     <XAxis dataKey="severity" stroke="#71717a" fontSize={11} tickLine={false} />
                     <YAxis stroke="#71717a" fontSize={11} allowDecimals={false} tickLine={false} />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#18181b',
-                        borderColor: '#27272a',
-                        borderRadius: '6px',
-                        fontSize: '12px',
-                        color: '#f4f4f5',
-                      }}
-                    />
-                    <Bar dataKey="count" radius={[4, 4, 0, 0]}>
+                    <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
+                    <Bar dataKey="count" radius={CHART_BAR_RADIUS} isAnimationActive={false}>
                       {severityCounts.map((entry) => (
                         <Cell key={entry.severity} fill={SEVERITY_COLORS[entry.severity]} />
                       ))}
