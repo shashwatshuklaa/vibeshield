@@ -434,4 +434,34 @@ describe('API Environment Configuration', () => {
       })
     ).toThrow(EnvValidationError);
   });
+
+  it('rejects .env.example placeholder secrets when NODE_ENV=production without leaking values', () => {
+    const placeholderJwt = 'replace_with_a_secure_random_secret_at_least_32_chars';
+    const placeholderWorkerSecret =
+      'replace_with_dedicated_32_plus_char_internal_worker_auth_secret';
+
+    let caught: unknown;
+    try {
+      getApiConfig({
+        NODE_ENV: 'production',
+        MONGODB_URI: 'mongodb://mongodb:27017/vibeshield?replicaSet=rs0',
+        JWT_ACCESS_SECRET: placeholderJwt,
+        INTERNAL_API_ENABLED: 'true',
+        INTERNAL_WORKER_AUTH_SECRET: placeholderWorkerSecret,
+        QUEUE_ENABLED: 'true',
+        REDIS_URL: 'redis://redis:6379',
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(EnvValidationError);
+    const err = caught as EnvValidationError;
+    expect(err.issues.map((i) => i.variable)).toEqual([
+      'JWT_ACCESS_SECRET',
+      'INTERNAL_WORKER_AUTH_SECRET',
+    ]);
+    expect(err.message).not.toContain(placeholderJwt);
+    expect(err.message).not.toContain(placeholderWorkerSecret);
+  });
 });

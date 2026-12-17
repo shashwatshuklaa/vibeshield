@@ -60,8 +60,16 @@ cp .env.example .env
 ### Optional Integrations
 
 - **GitHub App**: If any `GITHUB_*` variable is set, all seven required keys (`GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_CALLBACK_URL`) must be present and valid.
-- **AI Remediation**: Set `AI_PROVIDER` (`openai` or `anthropic`), `AI_API_KEY`, and `AI_MODEL` when enabling AI-assisted vulnerability analysis.
-- **Email Delivery**: Set `EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, and `EMAIL_FROM` for invitation/notification emails.
+- **AI Remediation (Optional)**: Set `AI_PROVIDER` (`openai`, `anthropic`, `gemini`, or `disabled`), `AI_API_KEY`, and optionally `AI_MODEL`, `AI_BASE_URL` (must be `https://`), `AI_REQUEST_TIMEOUT_MS` (`1000..60000`, default `20000`), and `AI_MAX_CONTEXT_CHARS` (`1000..32000`, default `12000`). Defaults if `AI_MODEL` is omitted: `gpt-4o-mini` (`openai`), `claude-3-5-sonnet-latest` (`anthropic`), `gemini-2.0-flash` (`gemini`). API keys stay strictly server-side on `api` and are never exposed to `web` (`VITE_*`).
+- **Placeholder rejection in production**: When `NODE_ENV=production`, `apps/api` and `workers/security-worker` reject `.env.example` placeholder secrets starting with `replace_with_`, `changeme`, or `example_`.
+- **Notifications**: In-app notifications and signed outbound HTTPS webhooks (`NotificationWebhookModel`) are built in. Transactional email delivery currently defaults to a no-op provider (`createNoopNotificationEmailProvider`, returning `mode: 'not_configured'`) unless a custom `NotificationEmailProvider` is wired; no SMTP/Resend environment variables are active in the current runtime.
+
+### GitHub App & Permissions Setup
+
+When connecting live GitHub repositories:
+1. Create a GitHub App with callback URL matching `GITHUB_CALLBACK_URL` (`https://<your-domain>/integrations/github/callback` in production) and webhook URL `https://<your-domain>/api/v1/webhooks/github`.
+2. Grant **Repository permissions**: `Contents: Read-only` (required for repository acquisition and patch base verification), `Metadata: Read-only`, and optionally `Contents: Read & write` + `Pull requests: Read & write` **only** if using the optional human-approved remediation PR workflow. Subscribe to `installation`, `installation_repositories`, and `push` webhook events.
+3. Generate an RSA private key (PEM), client ID/secret, and 32+ character webhook secret, and populate all seven `GITHUB_*` variables in `.env` (Compose passes `.env` into `api` via `env_file`). Keep `GITHUB_WEBHOOK_SECRET_PREVIOUS` set temporarily during webhook secret rotation.
 
 ---
 
@@ -93,6 +101,11 @@ In Docker Compose deployments, `worker` invokes sibling scanner containers throu
    - Mounting `/var/run/docker.sock` into `worker` grants container-creation access on the host Docker daemon (`DOCKER_GID` via `group_add`). Treat `worker` as a privileged control-plane boundary: never expose ports on `worker`, never share its filesystem with `api`/`web`, and keep repository untrusted code strictly confined to `--network=none --read-only` sibling scanner containers.
 
 The worker container healthcheck runs `node scripts/scanners/diagnose-scanners.mjs` and reports unhealthy (`NOT_READY`) if Docker, any pinned image, offline database, Semgrep ruleset, or required container-to-host path mapping (`WORKER_WORKSPACE_HOST_DIR` / `SCANNER_CACHE_HOST_DIR`) is missing or invalid.
+
+### Database & Redis Setup Notes
+
+- **MongoDB (`mongodb`)**: Must run as a replica set (`--replSet rs0` in `docker-compose.yml`, or Atlas/managed replica set via `MONGODB_URI`) because scan enqueueing, outbox claims, finding persistence, and organization mutations rely on multi-document ACID transactions.
+- **Redis (`redis`)**: Runs with AOF persistence (`--appendonly yes` in `docker-compose.yml`). Required in production for BullMQ (`vibeshield-v1-scan-jobs`), scan creation rate limiting (fails closed `503` if Redis drops), and internal worker HMAC nonce replay protection.
 
 ---
 
@@ -139,6 +152,8 @@ The template workflow at `.github/workflows/vibeshield-security-gate.yml` uses:
 
 Configure repository variables (`VIBESHIELD_ENABLED=true`, `VIBESHIELD_API_URL`, `VIBESHIELD_ORG_ID`, `VIBESHIELD_PROJECT_ID`) and repository secret `VIBESHIELD_CI_TOKEN` in GitHub Settings.
 
+- **Monitoring & Alerting**: `/api/v1/health/metrics` exposes low-cardinality API counts, latency (`avg`/`p95`/`max` over 512 samples), slow requests (`>= 1000ms`), memory, and BullMQ queue depth; slow/5xx requests emit structured JSON logs to `stdout`/`stderr`. External time-series scraping (Prometheus/OpenTelemetry), log aggregation, and alerting rules must be configured in your deployment environment.
+
 ---
 
 ## 8. End-to-End Acceptance & Scanner Smoke Verification
@@ -156,13 +171,38 @@ Run real isolated Docker scanner smoke tests (requires `pnpm scanners:provision`
 pnpm scanners:smoke
 ```
 
-## 9. Troubleshooting, Backup, and Known Limitations
+## 9. Backup, Restore, Upgrade, Troubleshooting & Known Limitations
+
+### Backup and Restore Procedures
+
+> [!IMPORTANT]
+> Automated scheduled backups are **not** bundled inside `docker-compose.yml`. Operators must run scheduled external backups before production use; live backup/restore has not been executed in automated CI tests.
+
+- **MongoDB Backup (`mongodb_data`)**:
+  ```bash
+  docker compose exec -T mongodb mongodump --archive --gzip --db vibeshield > "vibeshield-mongo-$(date +%Y%m%dT%H%M%S).archive.gz"
+  ```
+- **MongoDB Restore** (stop `api` and `worker` first so writes pause while restoring):
+  ```bash
+  docker compose stop api worker
+  docker compose exec -T mongodb mongorestore --archive --gzip --drop < vibeshield-mongo-backup.archive.gz
+  docker compose start api worker
+  ```
+- **Redis (`redis_data`)**: Configured with `--appendonly yes`; back up `/data/appendonlydir` (or trigger `BGSAVE` and snapshot `/data/dump.rdb`) encrypted off-host. Redis stores ephemeral BullMQ job queues, rate-limit windows, and short-lived HMAC nonces; authoritative scan/finding state resides in MongoDB.
+
+### Upgrade & Rollback Considerations
+
+- **Upgrade**: Pull the target tag/commit, validate `.env` and `docker compose config --quiet`, rebuild images (`docker compose build`), and restart (`docker compose up -d`). `apps/api` automatically synchronizes all 33 Mongoose schema indexes (`syncAllDatabaseIndexes()`) before binding HTTP ports, and `stop_grace_period: 20s` lets `api` and `worker` drain in-flight requests/jobs cleanly.
+- **Rollback**: Stop `api` and `worker`, restore the pre-upgrade MongoDB backup if schema/data changed incompatibly, check out the previous Git tag/image digest, and run `docker compose up -d --build`.
+
+### Troubleshooting & Known Limitations
 
 - **Troubleshooting `worker` Docker scanner mounts**:
   - **`docker-workspace-host-mapping` / `docker-cache-host-mapping` failed**: Ensure `WORKER_WORKSPACE_DIR` + `WORKER_WORKSPACE_HOST_DIR` and `SCANNER_CACHE_DIR` + `SCANNER_CACHE_HOST_DIR` are all set to absolute non-root paths without commas, `..`, or NUL bytes.
   - **`WORKSPACE_CONTAINMENT_ERROR` on startup**: Ensure `WORKER_WORKSPACE_HOST_DIR` exists on the host, is **not** a symlink, is owned by UID `1000` (matching `USER node` inside `worker`), and has restrictive permissions (`0700` or `0755`, not group/world writable without sticky bit).
   - **`permission denied` on `/var/run/docker.sock`**: Check `stat -c '%g' /var/run/docker.sock` on the host and set `DOCKER_GID` in `.env` accordingly.
   - **`bind source path does not exist` from host Docker**: Verify `${WORKER_WORKSPACE_HOST_DIR}` and `${SCANNER_CACHE_HOST_DIR}` point to the real paths on the Docker daemon host (not paths valid only inside another container).
-- **Backups**: Back up the `mongodb_data` volume (using `mongodump` on a consistent snapshot) and `redis_data` (`appendonly.aof` / RDB snapshots). Store backups encrypted off-host.
+- **Backups**: Store MongoDB and Redis backups encrypted off-host and test restore procedures periodically in staging.
+- **Live external & cluster checks**: Automated E2E suites mock GitHub App OAuth/REST/codeload and OpenAI/Anthropic/Gemini APIs; single-host Compose tests do not exercise real TLS termination, live external provider quotas, or multi-node MongoDB/Redis failover.
 - **Worker Docker socket (residual risk)**: `SCANNER_EXECUTION_MODE=docker` requires `worker` to access `/var/run/docker.sock` to launch isolated sibling containers (`--network=none`). Because host Docker socket access is equivalent to host root control over Docker, run `worker` on dedicated single-purpose hosts, or against a dedicated rootless Docker daemon / isolated DinD runtime for multi-tenant isolation (note: if running Docker-in-Docker on another host/container, `WORKER_WORKSPACE_HOST_DIR` must still match the path namespace visible to that target Docker daemon).
 - **Zero-downtime rotation**: Rotate `JWT_ACCESS_SECRET` and `INTERNAL_WORKER_AUTH_SECRET` during maintenance windows; `GITHUB_WEBHOOK_SECRET_PREVIOUS` supports zero-downtime GitHub webhook secret rotation.

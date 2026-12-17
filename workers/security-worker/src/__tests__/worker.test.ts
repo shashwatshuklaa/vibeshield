@@ -534,5 +534,23 @@ describe('@vibeshield/security-worker Unit Tests', () => {
       expect(loggedFusion).not.toContain('secret_tok123');
       expect(loggedFusion).not.toContain('supersecretkey123');
     });
+
+    it('rejects .env.example placeholder INTERNAL_WORKER_AUTH_SECRET in production', () => {
+      const placeholderSecret = 'replace_with_dedicated_32_plus_char_internal_worker_auth_secret';
+      let caught: unknown;
+      try {
+        loadWorkerConfig({
+          NODE_ENV: 'production',
+          MONGODB_URI: 'mongodb://mongodb:27017/vibeshield?replicaSet=rs0',
+          REDIS_URL: 'redis://redis:6379',
+          INTERNAL_API_BASE_URL: 'http://api:4001',
+          INTERNAL_WORKER_AUTH_SECRET: placeholderSecret,
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(EnvValidationError);
+      expect((caught as EnvValidationError).message).not.toContain(placeholderSecret);
+    });
   });
 });

@@ -2,70 +2,83 @@
 
 > AI-Powered Application Security Engineering Platform.
 
-## Mission
+## Capabilities & Supported Workflows
 
-VibeShield aims to empower software engineering and security teams with intelligent, proactive, and automated application security capabilities. By integrating context-aware AI analysis with modern security engineering workflows, VibeShield helps teams identify, assess, and remediate vulnerabilities early and effectively across the software development lifecycle.
+VibeShield provides an end-to-end application security workflow across multi-tenant organizations:
+
+1. **Identity, Organizations & RBAC**: Argon2id user registration/login, rotating `HttpOnly` refresh cookies + HS256 JWT access tokens, organization creation, invitations, membership/role management (`OWNER`, `ADMIN`, `MEMBER`, `VIEWER`), and audit logs.
+2. **GitHub Onboarding & Secure Acquisition**: GitHub App installation linking, repository discovery and project connection, HMAC-SHA256 webhook verification with replay tracking, and an authenticated internal worker-to-API acquisition proxy with bounded streaming archive extraction.
+3. **Isolated Security Scanning**: BullMQ-dispatched scan jobs executed by `@vibeshield/security-worker` inside hardened, networkless (`--network=none`), read-only, non-root sibling Docker containers running **Semgrep** (SAST), **Gitleaks** (secrets), **Trivy** (SCA + IaC), and **OSV-Scanner** (SCA).
+4. **Findings, Policies & CI Security Gates**: Deduplicated findings and per-scan occurrences, severity/status triage, organization/project security policies, scheduled scans, and `@vibeshield/ci-cli` / GitHub Actions security gate workflows.
+5. **Evidence-Grounded AI Remediation & Human Approval**: Optional OpenAI, Anthropic, or Gemini integration wrapping untrusted scanner evidence inside `<UNTRUSTED_FINDING_EVIDENCE>` boundaries with strict Zod JSON validation, path/patch safety checks, and mandatory human approval before opening remediation PRs (never auto-merged).
+6. **Reporting, Notifications & Observability**: JSON/CSV security report generation and authorized downloads, in-app notifications and SSRF-hardened signed webhooks, liveness/readiness probes, and `/api/v1/health/metrics`.
+
+---
 
 ## Workspace Architecture
 
-VibeShield is structured as a **pnpm workspace monorepo** to maintain code modularity, enable efficient code sharing, and provide reproducible builds across all platform components.
+VibeShield is a **pnpm workspace monorepo** operating as a modular monolith across three runtime services backed by **MongoDB (replica set `rs0`)** and **Redis / BullMQ**:
 
-### Workspace Layout
+- **`apps/web`** (`@vibeshield/web`): React + TypeScript + Vite + Tailwind + TanStack Query + Zustand + Recharts security console, served by unprivileged Nginx (`nginxinc/nginx-unprivileged`, port `8080`) with `/api/` reverse proxying.
+- **`apps/api`** (`@vibeshield/api`): Express REST API (`4000`), internal worker acquisition API (`4001`), scan outbox dispatcher, scan recovery reconciler, schedule dispatcher, and notification dispatcher.
+- **`workers/security-worker`** (`@vibeshield/security-worker`): Standalone BullMQ worker (`vibeshield-v1-scan-jobs`) orchestrating repository acquisition and isolated Docker scanner containers.
+- **`packages/types`**: Shared domain contracts, enums, and DTOs.
+- **`packages/config`**: Shared TypeScript presets.
+- **`packages/env`**: Strict Zod environment validation with secret redaction.
+- **`packages/database`**: Mongoose models (33 collections), centralized index synchronization, connection lifecycle, and transactional scan/finding persistence.
+- **`packages/queue`**: Redis connection management, BullMQ queue/worker factories, deterministic job IDs, and rate-limit / replay-nonce primitives.
+- **`packages/ci-cli`**: CLI security gate runner for CI pipelines.
 
-- **`apps/*`**: User-facing applications and core services.
-  - **`apps/api`** (`@vibeshield/api`): Modular monolith backend API (Express + Helmet). *(Implemented)*
-  - **`apps/web`**: Security dashboard frontend (React + Vite). *(Planned)*
-- **`workers/*`**: Asynchronous background workers and job consumers.
-  - **`workers/security-worker`** (`@vibeshield/security-worker`): Dedicated standalone BullMQ security worker runtime consuming `vibeshield-v1-scan-jobs` independently of `apps/api`. *(Runtime Foundation Implemented; security scanners pending)*
-- **`packages/*`**: Shared internal libraries, type definitions, security rules, and utility packages.
-  - **`packages/types`** (`@vibeshield/types`): Shared domain contracts, enums, and entities. *(Implemented)*
-  - **`packages/config`** (`@vibeshield/config`): Shared TypeScript presets (`node.json`, `react.json`). *(Implemented)*
-  - **`packages/env`** (`@vibeshield/env`): Secure environment validation and schema utilities with secret redaction. *(Implemented)*
-  - **`packages/database`** (`@vibeshield/database`): Reusable MongoDB connectivity and connection lifecycle management built on Mongoose. *(Implemented)*
-  - **`packages/queue`** (`@vibeshield/queue`): Shared Redis lifecycle management, BullMQ queue & worker factories, job contracts, and secret redaction. *(Implemented)*
-
-> [!NOTE]
-> `@vibeshield/api`, `@vibeshield/security-worker`, `@vibeshield/types`, `@vibeshield/config`, `@vibeshield/env`, `@vibeshield/database`, and `@vibeshield/queue` are active workspaces. Web UI, scanner execution, and AI analysis/remediation are pending next phases.
+---
 
 ## Prerequisites
 
-- **Node.js**: >= 20.0.0 (Tested on Node.js 22.x)
-- **pnpm**: 12.23.0 (Managed via Corepack)
+- **Node.js**: `>= 20.0.0` (verified on Node.js `v22.23.4`)
+- **pnpm**: `12.23.0` (`corepack enable pnpm`)
+- **Docker Engine & Docker Compose v2**: Required for integration/E2E suites, isolated Docker scanner execution, and containerized deployment
+- **MongoDB 7 (Replica Set `rs0`)** & **Redis 7**: Managed automatically by `docker-compose.yml` or ephemeral test runners
 
-## Getting Started
+---
 
-1. **Enable pnpm via Corepack** (if not already enabled):
+## Local Development Setup
+
+1. **Install dependencies and build shared packages**:
    ```bash
    corepack enable pnpm
+   pnpm install
+   pnpm run build
    ```
-
-2. **Configure Environment Variables**:
-   Copy `.env.example` to `.env` (or configure your deployment environment):
+2. **Configure environment**:
    ```bash
    cp .env.example .env
    ```
-
-3. **Install Workspace Dependencies**:
+   Replace `JWT_ACCESS_SECRET` and `INTERNAL_WORKER_AUTH_SECRET` with distinct 32+ character random values (e.g., `openssl rand -hex 32`), and configure `MONGODB_URI` (replica set for transactional scan workflows) and `REDIS_URL`.
+3. **Provision scanner images and offline caches** (for `SCANNER_EXECUTION_MODE=docker`):
    ```bash
-   pnpm install
+   pnpm scanners:provision
+   pnpm scanners:diagnose
    ```
-
-4. **Build Workspace Packages**:
-   ```bash
-   pnpm run build
-   ```
-
-5. **Start the API Service (Development)**:
+4. **Run services locally**:
    ```bash
    pnpm --filter @vibeshield/api dev
+   pnpm --filter @vibeshield/web dev
+   pnpm --filter @vibeshield/security-worker dev
    ```
 
-6. **Run Worker Tests or Worker Entrypoint** (standalone worker runtime):
-   ```bash
-   pnpm --filter @vibeshield/security-worker test
-   ```
+---
 
-## Development Status
+## Verification Commands & Expected Outcomes
 
-- **Status**: Scan persistence model & worker MongoDB lifecycle foundation established (Task 1.7.3.1 completed; GitHub credential broker, repository acquisition, and scanner execution pending next tasks).
-- Foundational pnpm monorepo structure, shared domain contracts (`@vibeshield/types` including `ScanLifecycleStatus`, failure codes, and acquisition metrics), shared TypeScript presets (`@vibeshield/config`), secure environment configuration (`@vibeshield/env`), MongoDB connection lifecycle, transactions, and core/GitHub/scan foundation models (`@vibeshield/database`: `User`, `Organization`, `OrganizationMembership`, `Project`, `Session`, `RotatedRefreshToken`, `GitHubInstallation`, `GitHubOAuthState`, `ProjectRepositoryConnection`, `WebhookDelivery`, `IntegrationAuditLog`, `Scan` with fenced worker lease and atomic cancellation operations), shared Redis/BullMQ queue infrastructure (`@vibeshield/queue`: redacted `redis://`/`rediss://` lifecycle, role-separated Queue/Worker options, `vibeshield-v1-scan-jobs` queue & worker factories, bounded retry/retention defaults, and strict credential-free payload validation), standalone security worker runtime (`workers/security-worker`: explicit MongoDB + Redis startup/cleanup, fail-fast processor boundary, bounded concurrency/lock/stalled settings, `UnrecoverableError` payload guarding, and grace-bounded shutdown), and Express backend service (`@vibeshield/api` with Argon2id auth, HS256 JWT access tokens, rotating HttpOnly refresh sessions, multi-tenant organization CRUD, RBAC permission matrix, transactional ownership transfer, organization-scoped project CRUD with pagination/search/archive/restore, hardened GitHub App installation flow, repository discovery, project-to-repository connection/sync/disconnect lifecycle, HMAC-verified GitHub webhook receiver with idempotent delivery tracking, and liveness/readiness probes including optional queue readiness) are active. GitHub credential brokering, archive acquisition, scan engines, frontend UI, and AI analysis/remediation are pending next phases.
+- `pnpm test` — Unit & component tests across all workspaces (Vitest; `scanners.smoke.test.ts` skipped unless `RUN_SCANNER_SMOKE_TESTS=1`).
+- `pnpm test:integration` — Real MongoDB replica-set + standalone integration tests (ephemeral Docker MongoDB containers).
+- `pnpm test:integration:redis` — Real Redis & BullMQ integration tests (ephemeral Docker Redis container).
+- `pnpm scanners:smoke` — Real isolated Docker container smoke tests for Semgrep, Gitleaks, Trivy, and OSV.
+- `pnpm test:e2e` / `pnpm test:e2e:docker` — End-to-end API + worker + real MongoDB/Redis + real Docker scanner acceptance tests (GitHub/AI providers mocked).
+- `pnpm typecheck`, `pnpm lint`, `pnpm format:check`, `pnpm run build` — Static typechecking, linting, formatting, and production builds.
+
+---
+
+## Release & Operations Documentation
+
+- **[docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md)**: Production environment reference, Docker Compose deployment, GitHub App & AI provider setup, TLS/reverse-proxy requirements, backup & restore procedures, upgrade/rollback guidance, and security boundaries.
+- **[docs/PERFORMANCE_AND_RELIABILITY.md](./docs/PERFORMANCE_AND_RELIABILITY.md)**: Query optimization, indexes, worker concurrency & BullMQ recovery defaults, scanner container lifecycle/cleanup, frontend chunking, health checks, observability metrics, and benchmark results.

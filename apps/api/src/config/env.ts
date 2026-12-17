@@ -760,7 +760,43 @@ const baseApiEnvSchema = baseEnvSchema.extend({
     .optional(),
 });
 
+const PLACEHOLDER_SECRET_PREFIXES = ['replace_with_', 'changeme', 'example_'] as const;
+
+function isPlaceholderSecret(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  return PLACEHOLDER_SECRET_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
 export const apiEnvSchema = baseApiEnvSchema.superRefine((env, ctx) => {
+  if (env.NODE_ENV === 'production') {
+    const prodSecrets: Array<
+      [
+        (
+          | 'JWT_ACCESS_SECRET'
+          | 'INTERNAL_WORKER_AUTH_SECRET'
+          | 'GITHUB_CLIENT_SECRET'
+          | 'GITHUB_WEBHOOK_SECRET'
+          | 'GITHUB_WEBHOOK_SECRET_PREVIOUS'
+        ),
+        string | undefined,
+      ]
+    > = [
+      ['JWT_ACCESS_SECRET', env.JWT_ACCESS_SECRET],
+      ['INTERNAL_WORKER_AUTH_SECRET', env.INTERNAL_WORKER_AUTH_SECRET],
+      ['GITHUB_CLIENT_SECRET', env.GITHUB_CLIENT_SECRET],
+      ['GITHUB_WEBHOOK_SECRET', env.GITHUB_WEBHOOK_SECRET],
+      ['GITHUB_WEBHOOK_SECRET_PREVIOUS', env.GITHUB_WEBHOOK_SECRET_PREVIOUS],
+    ];
+    for (const [key, val] of prodSecrets) {
+      if (val !== undefined && isPlaceholderSecret(val)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key],
+          message: `${key} must not use an example placeholder value in production`,
+        });
+      }
+    }
+  }
   if (env.REDIS_REQUIRED && !env.QUEUE_ENABLED) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,

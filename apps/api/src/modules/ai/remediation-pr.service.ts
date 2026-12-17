@@ -7,6 +7,7 @@ import {
   isValidObjectId,
   ProjectModel,
   ProjectRepositoryConnectionModel,
+  redactGitHubSecrets,
   RemediationPullRequestModel,
   RepositoryAccessStateValue,
   type AiRemediationAuditAction,
@@ -837,8 +838,9 @@ export function createRemediationPrService(
             : err instanceof Error && 'code' in err
               ? String((err as { code: unknown }).code)
               : 'REMEDIATION_PR_FAILED';
-        const failureMessage =
+        const rawFailureMessage =
           err instanceof Error ? err.message : 'Remediation PR creation failed';
+        const failureMessage = redactGitHubSecrets(rawFailureMessage);
 
         if (currentStatus === 'BRANCH_CREATED' || currentStatus === 'COMMIT_CREATED') {
           await prStore.upsertPullRequestRecord({

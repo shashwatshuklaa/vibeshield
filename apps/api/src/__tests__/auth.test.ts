@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import request from 'supertest';
 import type { UserStatus } from '@vibeshield/database';
+import { createAuthRateLimiter } from '../middlewares/auth-rate-limit.js';
 import { createApp } from '../app.js';
 import {
   createAuthService,
@@ -859,6 +860,43 @@ describe('Authentication Endpoints and Session Lifecycle', () => {
         .set('Origin', 'https://app.vibeshield.io')
         .set('Cookie', `${REFRESH_TOKEN_COOKIE_NAME}=${refreshCookie}`);
       expect(allowedRes.status).toBe(200);
+    });
+  });
+
+  describe('Auth endpoint sliding-window rate limiting', () => {
+    it('enforces per-IP rate limits on /login and returns 429 with Retry-After once exceeded', async () => {
+      const { authService, config } = createAuthTestHarness();
+      const authRateLimiter = createAuthRateLimiter({ maxRequests: 2, windowMs: 60_000 });
+      const app = createApp({
+        auth: {
+          config,
+          authService,
+          authRateLimiter,
+        },
+      });
+
+      const first = await request(app).post('/api/v1/auth/login').send({
+        email: 'nobody@example.com',
+        password: 'wrong-password-1234',
+      });
+      expect(first.status).toBe(401);
+      expect(first.headers['x-ratelimit-limit']).toBe('2');
+      expect(first.headers['x-ratelimit-remaining']).toBe('1');
+
+      const second = await request(app).post('/api/v1/auth/login').send({
+        email: 'nobody@example.com',
+        password: 'wrong-password-1234',
+      });
+      expect(second.status).toBe(401);
+      expect(second.headers['x-ratelimit-remaining']).toBe('0');
+
+      const third = await request(app).post('/api/v1/auth/login').send({
+        email: 'nobody@example.com',
+        password: 'wrong-password-1234',
+      });
+      expect(third.status).toBe(429);
+      expect(third.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+      expect(third.headers['retry-after']).toBeDefined();
     });
   });
 });

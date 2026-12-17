@@ -81,6 +81,13 @@ export function normalizeInternalApiBaseUrl(rawUrl: string): string {
   return new URL(trimmed).origin;
 }
 
+const PLACEHOLDER_SECRET_PREFIXES = ['replace_with_', 'changeme', 'example_'] as const;
+
+function isPlaceholderSecret(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  return PLACEHOLDER_SECRET_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
 /**
  * Validates that an internal HMAC secret meets minimum security length requirements.
  */
@@ -471,6 +478,15 @@ const workerEnvSchema = baseEnvSchema
     }
 
     if (env.INTERNAL_WORKER_AUTH_SECRET !== undefined) {
+      if (env.NODE_ENV === 'production' && isPlaceholderSecret(env.INTERNAL_WORKER_AUTH_SECRET)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['INTERNAL_WORKER_AUTH_SECRET'],
+          message:
+            'INTERNAL_WORKER_AUTH_SECRET must not use an example placeholder value in production.',
+        });
+      }
+
       const forbiddenMatches = [
         env.JWT_ACCESS_SECRET,
         env.GITHUB_CLIENT_SECRET,
