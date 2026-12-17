@@ -111,19 +111,30 @@ According to official Docker documentation ([Packet filtering and firewalls](htt
   - `4001/TCP` (Internal worker API): `VM2_PRIVATE_IP/32` only (blocked for all other hosts).
   - `80, 443/TCP`: Public (`0.0.0.0/0`) via host **Caddy** only (reverse-proxying locally to loopback `127.0.0.1:4000` and `127.0.0.1:8080`).
   - `22/TCP` (SSH): Restricted `<ADMIN_IP>/32` only (managed in OCI NSG + UFW `INPUT`, untouched by Docker bridge rules so SSH is not locked out).
-- **Check Docker's firewall backend before choosing host firewall rules:**
+- **Check Docker's firewall backend before choosing host firewall rules (fail-closed):**
 
 ```bash
 # Prerequisite: Docker Engine installed and running on VM1
-docker info --format '{{json .FirewallBackend}}'
+docker info --format '{{.FirewallBackend.Driver}}'
 ```
 
-  - **If Docker uses the `iptables` backend** (default on Docker Engine <=28 and standard Ubuntu setups): Use [deploy/oci/firewall/apply-vm1-iptables.sh](../deploy/oci/firewall/apply-vm1-iptables.sh). Docker evaluates the `DOCKER-USER` chain ahead of `DOCKER-FORWARD`/`DOCKER`. Because DNAT rewrites container destination addresses beforehand, rules filter incoming VCN traffic (`-i <NIC>`) by original flow tuple (`-m conntrack --ctorigdst <VM1_IP> --ctorigdstport <PORT> --ctdir ORIGINAL`), allowing `VM2_PRIVATE_IP` (`-j RETURN`) and dropping all other sources (`-j DROP`).
-  - **If Docker uses the `nftables` backend** (Docker Engine 29+ when `"firewall-backend": "nftables"` is configured): **`DOCKER-USER` does not exist.** Use [deploy/oci/firewall/apply-vm1-nftables.sh](../deploy/oci/firewall/apply-vm1-nftables.sh), which manages an isolated `inet vibeshield_vm1_filter` table with `hook forward priority filter - 1` (`ct original ip daddr` + `ct original proto-dst`) without modifying Docker's `ip docker-bridges` tables.
-- **Reboot persistence & safe rollback:** Use [deploy/oci/firewall/vibeshield-vm1-firewall.service.example](../deploy/oci/firewall/vibeshield-vm1-firewall.service.example) ordered `After=docker.service` / `Requires=docker.service` (so `DOCKER-USER` exists before rules apply, avoiding boot race conditions or UFW reload wipes). Preview changes anytime with `--dry-run` and cleanly revert only VibeShield's tagged rules with `--remove` (`systemctl disable --now vibeshield-vm1-firewall.service`).
+  - Both firewall scripts require live Docker backend detection (`iptables` vs `nftables`) and an explicit `--confirm-backend <backend>` flag before modifying any kernel rules. If Docker is stopped, missing, or returns an unrecognized driver, the scripts abort cleanly without altering rules.
+  - Note: Linux distributions using the `iptables-nft` userspace wrapper **still report Docker driver `iptables`** (not `nftables`). Only Docker's native nftables driver (`"firewall-backend": "nftables"` in `/etc/docker/daemon.json`) reports `nftables`.
+  - Use `--dry-run` to preview rules safely (or `--dry-run --override-backend` only for offline syntax inspection when Docker is not running the target backend; `--override-backend` cannot be used for live application).
+  - **If Docker reports `iptables`:** Use [deploy/oci/firewall/apply-vm1-iptables.sh](../deploy/oci/firewall/apply-vm1-iptables.sh) (`--confirm-backend iptables`). Docker evaluates the `DOCKER-USER` chain ahead of `DOCKER-FORWARD`/`DOCKER`. Because DNAT rewrites container destination addresses beforehand, rules filter incoming VCN traffic (`-i <NIC>`) by original flow tuple (`-m conntrack --ctorigdst <VM1_IP> --ctorigdstport <PORT> --ctdir ORIGINAL`).
+  - **If Docker reports `nftables`:** **`DOCKER-USER` does not exist.** Use [deploy/oci/firewall/apply-vm1-nftables.sh](../deploy/oci/firewall/apply-vm1-nftables.sh) (`--confirm-backend nftables`), which manages an isolated `inet vibeshield_vm1_filter` table with `hook forward priority filter - 1` (`ct original ip daddr` + `ct original proto-dst`) without modifying Docker's `ip docker-bridges` tables.
+- **Why protected-port rules MUST precede general `RELATED,ESTABLISHED` returns:**
+  - If an unauthorized client connects to `27017`, `6379`, or `4001` before the firewall loads (e.g., during container startup), that socket already exists in conntrack state `ESTABLISHED` with original direction (`ctdir ORIGINAL`) toward `VM1_PRIVATE_IP`. Placing a blanket `RELATED,ESTABLISHED -> RETURN` rule at index 1 would allow those pre-existing unauthorized sockets to bypass `DROP` forever.
+  - Both scripts therefore evaluate protected ports (`27017`, `6379`, `${INTERNAL_PORT}`) in strict `ORIGINAL`-direction order **first** (allow `VM2_PRIVATE_IP` -> `RETURN`, then `DROP` all other sources even when `ESTABLISHED`), and place general `RELATED,ESTABLISHED -> RETURN` **afterwards** so legitimate response packets (`ctdir REPLY`) and unrelated Docker traffic stay intact.
+- **Reboot persistence & safe rollback (install ONLY ONE unit):**
+  - For Docker `iptables` backend: install [deploy/oci/firewall/vibeshield-vm1-firewall-iptables.service.example](../deploy/oci/firewall/vibeshield-vm1-firewall-iptables.service.example) to `/etc/systemd/system/vibeshield-vm1-firewall-iptables.service`.
+  - For Docker `nftables` backend: install [deploy/oci/firewall/vibeshield-vm1-firewall-nftables.service.example](../deploy/oci/firewall/vibeshield-vm1-firewall-nftables.service.example) to `/etc/systemd/system/vibeshield-vm1-firewall-nftables.service`.
+  - Never enable both units simultaneously. Both units order `After=docker.service network-online.target` and `Requires=docker.service`.
+  - Safe rollback (`iptables`): `sudo systemctl disable --now vibeshield-vm1-firewall-iptables.service` (executes `apply-vm1-iptables.sh --remove`, deleting only rules tagged `vibeshield-vm1-isolation`).
+  - Safe rollback (`nftables`): `sudo systemctl disable --now vibeshield-vm1-firewall-nftables.service` (executes `apply-vm1-nftables.sh --remove`, deleting only `table inet vibeshield_vm1_filter`).
 
 > [!NOTE]
-> Local `docker compose config --quiet` validates YAML syntax only; host firewall enforcement is **not verified locally** and must be verified positively and negatively after VM1 provisioning (Step 9).
+> Local `docker compose config --quiet` and local isolated namespace packet tests do **not** validate firewall rules on physical OCI VMs. Do not consider the firewall deployment-ready until physical-host rule inspection and external negative-connectivity tests pass on VM1 (Step 11).
 
 ---
 
@@ -136,7 +147,7 @@ All OCI deployment templates reside under `deploy/oci/` without altering local `
 - [deploy/oci/.env.vm1.example](../deploy/oci/.env.vm1.example): Placeholder-only template for VM1 (`.env.vm1` is Git-ignored).
 - [deploy/oci/.env.vm2.example](../deploy/oci/.env.vm2.example): Placeholder-only template for VM2 (`.env.vm2` is Git-ignored).
 - [deploy/oci/Caddyfile.example](../deploy/oci/Caddyfile.example): Caddy TLS site configuration proxying `/api/*` -> `127.0.0.1:4000` and `/*` -> `127.0.0.1:8080`.
-- [deploy/oci/firewall/apply-vm1-iptables.sh](../deploy/oci/firewall/apply-vm1-iptables.sh), [deploy/oci/firewall/apply-vm1-nftables.sh](../deploy/oci/firewall/apply-vm1-nftables.sh), and [deploy/oci/firewall/vibeshield-vm1-firewall.service.example](../deploy/oci/firewall/vibeshield-vm1-firewall.service.example): Parameterized, idempotent, backend-specific VM1 firewall helpers and systemd persistence template.
+- [deploy/oci/firewall/apply-vm1-iptables.sh](../deploy/oci/firewall/apply-vm1-iptables.sh), [deploy/oci/firewall/apply-vm1-nftables.sh](../deploy/oci/firewall/apply-vm1-nftables.sh), [deploy/oci/firewall/vibeshield-vm1-firewall-iptables.service.example](../deploy/oci/firewall/vibeshield-vm1-firewall-iptables.service.example), and [deploy/oci/firewall/vibeshield-vm1-firewall-nftables.service.example](../deploy/oci/firewall/vibeshield-vm1-firewall-nftables.service.example): Parameterized, idempotent, fail-closed VM1 firewall helpers and backend-specific systemd persistence templates.
 
 ---
 
@@ -368,11 +379,16 @@ Every step that allocates cloud infrastructure, edits account/billing/DNS settin
    - **Prerequisites:** Fresh Ubuntu 24.04 LTS VMs with root/sudo access.
    - **Both VMs:** Install base utilities (`git`, `curl`, `openssl`, `netcat-openbsd`), **Docker Engine + `docker-compose-plugin`** (official Docker apt repository), and a `2 GB` swapfile; add your admin user to the `docker` group (`sudo usermod -aG docker "$USER"` and re-login).
    - **VM2 only:** Also install **Node.js >= 22** (required to run `scripts/scanners/provision-scanners.mjs` cleanly without `pnpm`) and record `DOCKER_GID=$(getent group docker | cut -d: -f3)`.
-   - **VM1 only:** Install **Caddy**, configure host UFW for `INPUT` rules only (`22` from `<YOUR_IP>/32`, `80/443` from `0.0.0.0/0`), detect Docker's firewall backend (`docker info --format '{{json .FirewallBackend}}'`), preview the matching firewall script with `--dry-run`, and apply it (`iptables` -> `apply-vm1-iptables.sh`, or `nftables` -> `apply-vm1-nftables.sh`, replacing `<NIC>`, `<VM1_PRIVATE_IP>`, `<VM2_PRIVATE_IP>`), plus enable [vibeshield-vm1-firewall.service.example](../deploy/oci/firewall/vibeshield-vm1-firewall.service.example) at `/etc/systemd/system/vibeshield-vm1-firewall.service` for reboot persistence:
+   - **VM1 only:** Install **Caddy**, configure host UFW for `INPUT` rules only (`22` from `<YOUR_IP>/32`, `80/443` from `0.0.0.0/0`), verify Docker's exact backend (`docker info --format '{{.FirewallBackend.Driver}}'`), preview the **matching** firewall script with `--dry-run`, apply it with `--confirm-backend <iptables|nftables>`, and install **only the matching** systemd unit ([vibeshield-vm1-firewall-iptables.service.example](../deploy/oci/firewall/vibeshield-vm1-firewall-iptables.service.example) OR [vibeshield-vm1-firewall-nftables.service.example](../deploy/oci/firewall/vibeshield-vm1-firewall-nftables.service.example)):
      ```bash
      # Prerequisite: Docker running on VM1; inspect default NIC via: ip route show default
+     docker info --format '{{.FirewallBackend.Driver}}'
+
+     # Example for Docker driver = "iptables":
      sudo ./deploy/oci/firewall/apply-vm1-iptables.sh \
-       --iface <VM1_NIC> --vm1-ip <VM1_PRIVATE_IP> --vm2-ip <VM2_PRIVATE_IP> --dry-run
+       --iface <VM1_NIC> --vm1-ip <VM1_PRIVATE_IP> --vm2-ip <VM2_PRIVATE_IP> --confirm-backend iptables --dry-run
+     sudo ./deploy/oci/firewall/apply-vm1-iptables.sh \
+       --iface <VM1_NIC> --vm1-ip <VM1_PRIVATE_IP> --vm2-ip <VM2_PRIVATE_IP> --confirm-backend iptables
      ```
 7. **Prepare VM1 Control Plane Config**:
    - **Prerequisites:** `git`, `openssl`, and cloned repository on VM1 (Step 6).
@@ -413,7 +429,7 @@ Every step that allocates cloud infrastructure, edits account/billing/DNS settin
     - On VM2: `docker compose -f deploy/oci/docker-compose.vm2.yml --env-file deploy/oci/.env.vm2 up -d --build`
 11. **Verify Firewall Rules & Positive/Negative Network Isolation (VM1 & External)**:
     - **Prerequisites:** Stack running (Step 10) and `netcat-openbsd`/`ss` installed (Step 6).
-    - **Inspect VM1 bindings & rules:** `sudo ss -lntp` (`4000` and `8080` bound only on `127.0.0.1`; `27017`, `6379`, `4001` bound only on `VM1_PRIVATE_IP`) and `sudo iptables -L DOCKER-USER -n -v` (or `sudo nft list table inet vibeshield_vm1_filter`).
+    - **Inspect VM1 bindings & rules:** `sudo ss -lntp` (`4000` and `8080` bound only on `127.0.0.1`; `27017`, `6379`, `4001` bound only on `VM1_PRIVATE_IP`) and `sudo iptables -L DOCKER-USER -n -v --line-numbers` (for Docker `iptables` backend) or `sudo nft list table inet vibeshield_vm1_filter` (for Docker `nftables` backend). Confirm protected-port rules (`27017`, `6379`, `4001`) appear **above** any `RELATED,ESTABLISHED` / `established,related` return rule.
     - **Positive check from VM2:** `nc -zv -w 3 "$VM1_PRIVATE_IP" 27017 6379 4001` succeeds.
     - **Negative verification (MANDATORY):** From an **unauthorized source** (external workstation targeting `VM1_PUBLIC_IP`, and an unauthorized third host in the VCN if any), verify `nc -zv -w 3 "$VM1_PUBLIC_IP" 27017 6379 4001 4000 8080` and `nc -zv -w 3 "$VM1_PRIVATE_IP" 27017 6379 4001` **all fail/time out**.
 12. **Verify Runtime Health & ARM64 Readiness**:
@@ -431,7 +447,7 @@ Every step that allocates cloud infrastructure, edits account/billing/DNS settin
 
 Neither high availability nor production readiness is claimed from local preparation alone:
 
-- **Locally verified facts:** Static validation (`config --quiet`) for VM1, VM2, and local Compose files; local two-project boot smoke test verifying `mongo:7` first-init (`--auth --keyFile --replSet rs0`), Redis `--requirepass --maxmemory-policy noeviction`, API readiness (`/health/live`, `/health/ready`), web delivery, and worker health check on `x86_64`; `provision-scanners.mjs` path-containment and temp-directory layout tests; firewall script bash syntax and `--dry-run` checks; Prettier, ESLint, TypeScript build/typecheck, and unit tests.
+- **Locally verified facts:** Static validation (`config --quiet`) for VM1, VM2, and local Compose files; local two-project boot smoke test verifying `mongo:7` first-init (`--auth --keyFile --replSet rs0`), Redis `--requirepass --maxmemory-policy noeviction`, API readiness (`/health/live`, `/health/ready`), web delivery, and worker health check on `x86_64`; `provision-scanners.mjs` path-containment and temp-directory layout tests; firewall script bash syntax, `--dry-run`, fail-closed backend detection, systemd unit template tests, and isolated local network-namespace (`unshare -Urn`) kernel packet-filtering tests (iptables & nftables); Prettier, ESLint, TypeScript build/typecheck, and unit tests.
 - **Officially documented provider & Docker behavior:** OCI Always Free Ampere A1 limits (1,500 OCPU-hours / 9,000 GB-hours/month, 200 GB volumes, 5 backups, 20 GB Object Storage, 7-day idle reclamation); Docker `DOCKER-USER` vs UFW `FORWARD` bypass and nftables `priority filter - 1` hook behavior; `mongo:7` entrypoint initdb path checks (`WiredTiger`, `journal`, `local.0`, `storage.bson`); multi-arch `linux/arm64` scanner & DB manifests.
 - **Planning estimates:** VM1/VM2 RAM headroom (`~1–2 GB` VM1 baseline, `~2.75 GB` VM2 peak with `WORKER_CONCURRENCY=1`), 60 GB boot volume headroom, and `$0`/₹0 monthly billing assuming continuous Free Tier compliance.
 - **Future checks requiring physical OCI VMs:** Native `linux/arm64` container builds and runtime `diagnose-scanners.mjs`; actual two-VM OCI VCN routing; VM1 `iptables`/`nftables` enforcement + external negative port scan verification; Caddy Let's Encrypt issuance; end-to-end scan across physical VMs; real `mongodump` off-VM backup/restore drill.

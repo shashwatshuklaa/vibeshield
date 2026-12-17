@@ -1,0 +1,22 @@
+# Example systemd unit for persisting VM1's Docker-aware firewall across reboots
+# FOR DOCKER NATIVE NFTABLES BACKEND ONLY (docker info --format '{{.FirewallBackend.Driver}}' == nftables)
+# Install ONLY one matching service unit (this one OR vibeshield-vm1-firewall-iptables.service).
+# Note: OS iptables-nft wrapper hosts still use Docker driver "iptables" — verify via docker info first.
+#
+# Target path on VM1: /etc/systemd/system/vibeshield-vm1-firewall-nftables.service
+# Replace placeholders (<REPO_DIR>, <IFACE>, <VM1_PRIVATE_IP>, <VM2_PRIVATE_IP>).
+
+[Unit]
+Description=VibeShield VM1 Docker-aware host firewall (nftables)
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=<REPO_DIR>/deploy/oci/firewall/apply-vm1-nftables.sh --iface <IFACE> --vm1-ip <VM1_PRIVATE_IP> --vm2-ip <VM2_PRIVATE_IP> --internal-port 4001 --confirm-backend nftables
+ExecStop=<REPO_DIR>/deploy/oci/firewall/apply-vm1-nftables.sh --remove
+
+[Install]
+WantedBy=multi-user.target
