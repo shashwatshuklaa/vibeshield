@@ -14,6 +14,7 @@ import {
 import {
   classifyApiRouteGroup,
   createApiMetricsRecorder,
+  defaultApiMetrics,
   sanitizePathForLog,
 } from '../utils/observability.js';
 
@@ -104,6 +105,26 @@ describe('API & Infrastructure Performance & Reliability Tests', () => {
         redis: { enabled: true, state: 'connected', isConnected: true },
         counts: { waiting: 2, active: 1, delayed: 0, failed: 0, completed: 5 },
       });
+    });
+
+    it('classifies mounted sub-router endpoints accurately in routeGroupCounts without falling into other', async () => {
+      defaultApiMetrics.reset();
+      const app = createApp({
+        health: {
+          getDatabaseStatus: () => ({ state: 'connected', readyState: 1, isConnected: true }),
+        },
+      });
+
+      await request(app).post('/api/v1/auth/login').send({});
+      await request(app).get('/api/v1/organizations?search=/health');
+      await request(app).get('/api/v1/health/live');
+      const res = await request(app).get('/api/v1/health/metrics');
+
+      expect(res.status).toBe(200);
+      expect(res.body.api.routeGroupCounts.auth).toBe(1);
+      expect(res.body.api.routeGroupCounts.organizations).toBe(1);
+      expect(res.body.api.routeGroupCounts.health).toBe(1);
+      expect(res.body.api.routeGroupCounts.other).toBe(0);
     });
 
     it('normalizes ObjectIds and UUIDs in log paths and classifies route groups with fixed cardinality', () => {

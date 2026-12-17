@@ -101,21 +101,6 @@ export function ProjectDetailPage() {
   }
 
   if (projectQuery.isError) {
-    const runProjectAction = async (
-      fn: () => Promise<unknown>,
-      successMessage: string,
-      fallbackErr: string
-    ) => {
-      setActionError(null);
-      setActionNotice(null);
-      try {
-        await fn();
-        setActionNotice(successMessage);
-      } catch (err) {
-        setActionError(err instanceof Error ? err.message : fallbackErr);
-      }
-    };
-
     return (
       <ErrorState
         message={projectQuery.error.message}
@@ -125,21 +110,6 @@ export function ProjectDetailPage() {
   }
 
   if (!project) {
-    const runProjectAction = async (
-      fn: () => Promise<unknown>,
-      successMessage: string,
-      fallbackErr: string
-    ) => {
-      setActionError(null);
-      setActionNotice(null);
-      try {
-        await fn();
-        setActionNotice(successMessage);
-      } catch (err) {
-        setActionError(err instanceof Error ? err.message : fallbackErr);
-      }
-    };
-
     return (
       <EmptyState
         title="Project not found"

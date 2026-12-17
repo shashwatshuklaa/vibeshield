@@ -221,7 +221,7 @@ export function createRequestTelemetryMiddleware(
       recorder.decrementInFlight();
 
       const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;
-      const routePath = req.path || '/';
+      const routePath = (req.originalUrl || req.path || '/').split('?')[0] || '/';
       const routeGroup = classifyApiRouteGroup(routePath);
       const statusCode = res.statusCode;
 
