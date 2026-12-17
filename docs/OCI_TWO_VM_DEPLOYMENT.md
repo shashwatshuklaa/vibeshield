@@ -72,6 +72,15 @@ VibeShield requires a MongoDB replica set (`rs0`) for multi-document ACID transa
 
 Two VMs separate **blast radius** (untrusted scanner workloads stay off VM1), **not high availability**. Both `mongodb` and `redis` reside solely on VM1; a VM1 disk failure, OS reboot, or volume loss stops the API, database, and queue. Reclaim/maintenance risk on Free Tier means real user data must never rely exclusively on VM1 storage without off-VM backups.
 
+### 2.5 MongoDB First Initialization & Keyfile Verification
+
+Inspected directly inside the official `mongo:7` image (`/usr/local/bin/docker-entrypoint.sh`):
+
+- The entrypoint checks `$dbPath/WiredTiger`, `$dbPath/journal`, `$dbPath/local.0`, and `$dbPath/storage.bson` to decide whether initialization has already occurred (`shouldPerformInitdb`). Writing `/data/db/.mongo-keyfile` in `mongodb-init` does **not** cause the entrypoint to skip initial setup.
+- On an uninitialized volume with `MONGO_INITDB_ROOT_USERNAME` and `MONGO_INITDB_ROOT_PASSWORD`, the entrypoint strips `--auth`, `--keyFile`, and `--replSet` for bootstrap startup, creates the root admin user in `admin`, and restarts `mongod` with `--replSet rs0 --bind_ip_all --keyFile /data/db/.mongo-keyfile`.
+- The healthcheck then runs `rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'mongodb:27017' }] })` using admin credentials and verifies `rs.status().ok === 1`.
+- Confirmed working in the local two-project Docker Compose boot verification; runtime execution on physical OCI `linux/arm64` hardware remains to be verified on first VM1 boot (official `mongo:7` publishes a native `linux/arm64` manifest).
+
 ---
 
 ## 3. Private Network & Port Matrix
@@ -89,7 +98,32 @@ Two VMs separate **blast radius** (untrusted scanner workloads stay off VM1), **
 | Container | VM2 Scanners | None | None | `--network=none` | Complete network isolation during scans |
 
 > [!CAUTION]
-> Never bind ports `27017`, `6379`, `4001`, `4000`, or `8080` to `0.0.0.0` in OCI NSGs or host firewalls. Rely on OCI VCN Security Lists / NSGs **and** VM1's OS firewall (`ufw`/`nftables`) allowing `27017`, `6379`, and `4001` solely from VM2's private IP (`/32`).
+> Never bind ports `27017`, `6379`, `4001`, `4000`, or `8080` to `0.0.0.0` in OCI NSGs or host firewalls. Rely on **OCI VCN Security Lists / NSGs as the primary network boundary** combined with a **Docker-aware VM1 host firewall** (detailed below) allowing `27017`, `6379`, and `4001` solely from `VM2_PRIVATE_IP/32`.
+
+### 3.1 Docker-Aware Host Firewall Policy (VM1)
+
+According to official Docker documentation ([Packet filtering and firewalls](https://docs.docker.com/engine/network/packet-filtering-firewalls/), [iptables firewall](https://docs.docker.com/engine/network/firewall-iptables/), [nftables firewall](https://docs.docker.com/engine/network/firewall-nftables/)):
+
+- **Why UFW alone is insufficient:** Published container ports (`27017`, `6379`, and `4001` published on `${VM1_PRIVATE_IP}`) traverse kernel `PREROUTING` (DNAT) and `FORWARD` chains, **bypassing UFW's default `INPUT` rules**. Do **not** rely on UFW alone to protect Docker-published ports.
+- **Intended VM1 access policy:**
+  - `27017/TCP` (MongoDB): `VM2_PRIVATE_IP/32` only (blocked for all other hosts).
+  - `6379/TCP` (Redis): `VM2_PRIVATE_IP/32` only (blocked for all other hosts).
+  - `4001/TCP` (Internal worker API): `VM2_PRIVATE_IP/32` only (blocked for all other hosts).
+  - `80, 443/TCP`: Public (`0.0.0.0/0`) via host **Caddy** only (reverse-proxying locally to loopback `127.0.0.1:4000` and `127.0.0.1:8080`).
+  - `22/TCP` (SSH): Restricted `<ADMIN_IP>/32` only (managed in OCI NSG + UFW `INPUT`, untouched by Docker bridge rules so SSH is not locked out).
+- **Check Docker's firewall backend before choosing host firewall rules:**
+
+```bash
+# Prerequisite: Docker Engine installed and running on VM1
+docker info --format '{{json .FirewallBackend}}'
+```
+
+  - **If Docker uses the `iptables` backend** (default on Docker Engine <=28 and standard Ubuntu setups): Use [deploy/oci/firewall/apply-vm1-iptables.sh](../deploy/oci/firewall/apply-vm1-iptables.sh). Docker evaluates the `DOCKER-USER` chain ahead of `DOCKER-FORWARD`/`DOCKER`. Because DNAT rewrites container destination addresses beforehand, rules filter incoming VCN traffic (`-i <NIC>`) by original flow tuple (`-m conntrack --ctorigdst <VM1_IP> --ctorigdstport <PORT> --ctdir ORIGINAL`), allowing `VM2_PRIVATE_IP` (`-j RETURN`) and dropping all other sources (`-j DROP`).
+  - **If Docker uses the `nftables` backend** (Docker Engine 29+ when `"firewall-backend": "nftables"` is configured): **`DOCKER-USER` does not exist.** Use [deploy/oci/firewall/apply-vm1-nftables.sh](../deploy/oci/firewall/apply-vm1-nftables.sh), which manages an isolated `inet vibeshield_vm1_filter` table with `hook forward priority filter - 1` (`ct original ip daddr` + `ct original proto-dst`) without modifying Docker's `ip docker-bridges` tables.
+- **Reboot persistence & safe rollback:** Use [deploy/oci/firewall/vibeshield-vm1-firewall.service.example](../deploy/oci/firewall/vibeshield-vm1-firewall.service.example) ordered `After=docker.service` / `Requires=docker.service` (so `DOCKER-USER` exists before rules apply, avoiding boot race conditions or UFW reload wipes). Preview changes anytime with `--dry-run` and cleanly revert only VibeShield's tagged rules with `--remove` (`systemctl disable --now vibeshield-vm1-firewall.service`).
+
+> [!NOTE]
+> Local `docker compose config --quiet` validates YAML syntax only; host firewall enforcement is **not verified locally** and must be verified positively and negatively after VM1 provisioning (Step 9).
 
 ---
 
@@ -102,6 +136,7 @@ All OCI deployment templates reside under `deploy/oci/` without altering local `
 - [deploy/oci/.env.vm1.example](../deploy/oci/.env.vm1.example): Placeholder-only template for VM1 (`.env.vm1` is Git-ignored).
 - [deploy/oci/.env.vm2.example](../deploy/oci/.env.vm2.example): Placeholder-only template for VM2 (`.env.vm2` is Git-ignored).
 - [deploy/oci/Caddyfile.example](../deploy/oci/Caddyfile.example): Caddy TLS site configuration proxying `/api/*` -> `127.0.0.1:4000` and `/*` -> `127.0.0.1:8080`.
+- [deploy/oci/firewall/apply-vm1-iptables.sh](../deploy/oci/firewall/apply-vm1-iptables.sh), [deploy/oci/firewall/apply-vm1-nftables.sh](../deploy/oci/firewall/apply-vm1-nftables.sh), and [deploy/oci/firewall/vibeshield-vm1-firewall.service.example](../deploy/oci/firewall/vibeshield-vm1-firewall.service.example): Parameterized, idempotent, backend-specific VM1 firewall helpers and systemd persistence template.
 
 ---
 
@@ -183,7 +218,7 @@ Every variable below is verified against [apps/api/src/config/env.ts](../apps/ap
 | `WORKER_LEASE_DURATION_MS` | Optional | No | Worker | `60000` | MongoDB scan lease duration |
 | `WORKER_SHUTDOWN_GRACE_MS` | Optional | No | Worker | `10000` | Graceful shutdown wait (`< stop_grace_period: 20s`) |
 | `WORKER_WORKSPACE_HOST_DIR` | Required | No | Worker/Compose | `/var/lib/vibeshield/workspaces` | Host dir owned by UID `1000`, mode `0700` |
-| `SCANNER_CACHE_HOST_DIR` | Required | No | Worker/Compose | `/var/lib/vibeshield/scanner-cache` | Offline DBs/rules (`pnpm run scanners:provision`), mounted `:ro` |
+| `SCANNER_CACHE_HOST_DIR` | Required | No | Worker/Compose | `/var/lib/vibeshield/scanner-cache` | Host dir mounted `:ro` to `/app/.scanner-cache`; provision explicitly via `SCANNER_CACHE_DIR` / `--cache-dir` (see Step 8), `root:root`, `a+rX,go-w` |
 | `DOCKER_GID` | Required | No | Compose | `getent group docker \| cut -d: -f3` | Grants UID `1000` worker access to `/var/run/docker.sock` |
 | `SCANNER_EXECUTION_MODE` | Optional | No | Worker | `docker` | Forces isolated sibling containers |
 | `SCANNER_ENABLED_SCANNERS` | Optional | No | Worker | `semgrep,gitleaks,trivy,osv` | Enabled scanner suite |
@@ -320,27 +355,84 @@ Before real user data or repository findings exist, **never** store backups sole
 
 ## 11. Future Deployment Runbook (Not Executed)
 
-Every step that allocates cloud infrastructure, edits account/billing/DNS settings, or exposes public services requires explicit approval before execution.
+Every step that allocates cloud infrastructure, edits account/billing/DNS settings, modifies host firewalls, or exposes public services requires explicit approval before execution. Run all commands **only after installing the noted prerequisites**.
 
 1. **Verify OCI Tenancy & Eligibility `[REQUIRES USER APPROVAL]`**: Confirm your OCI Free Tier account is active in a home region without enabling Pay-As-You-Go billing.
 2. **Verify Regional Ampere A1 Capacity `[REQUIRES USER APPROVAL]`**: Check Availability Domains for `VM.Standard.A1.Flex` capacity (`2 OCPUs`, `12 GB` RAM total).
-3. **Plan VCN, Subnet & NSGs `[REQUIRES USER APPROVAL]`**: Create one VCN and public/private rules:
+3. **Plan VCN, Subnet & NSGs `[REQUIRES USER APPROVAL]`**: Create one VCN (NSGs act as the primary network boundary):
    - VM1 NSG: ingress TCP `80, 443` from `0.0.0.0/0`; TCP `22` from `<YOUR_IP>/32`; TCP `27017, 6379, 4001` from `VM2_PRIVATE_IP/32` only.
    - VM2 NSG: ingress TCP `22` from `<YOUR_IP>/32` only; egress to VM1 private subnet + internet HTTPS (for initial `apt`/Docker/scanner image pulls, later optional).
-4. **Provision VM1 & VM2 `[REQUIRES USER APPROVAL]`**: Launch two Ubuntu 24.04 LTS `VM.Standard.A1.Flex` instances (`1 OCPU`, `6 GB RAM`, `60 GB` boot volume each); note `VM1_PRIVATE_IP` and `VM1_PUBLIC_IP`.
-5. **Configure SSH Hardening `[REQUIRES USER APPROVAL]`**: Use ED25519 key-only SSH (`PasswordAuthentication no`).
-6. **Prepare OS & Docker on Both VMs `[REQUIRES USER APPROVAL]`**: Install Docker Engine + Compose v2 plugin, add 2 GB swapfile, configure OS firewall (`ufw`/`iptables`) matching the NSG matrix, and install **Caddy** on VM1 only. Record `DOCKER_GID=$(getent group docker | cut -d: -f3)` on VM2.
-7. **Prepare VM1 Control Plane Config**: Clone repo on VM1, create `/opt/vibeshield/mongo-keyfile` (`openssl rand -base64 756`, `chmod 400`), copy `deploy/oci/.env.vm1.example` -> `deploy/oci/.env.vm1`, populate fresh `openssl rand -hex` secrets/passwords (keeping `AI_PROVIDER=disabled`), `chmod 600 deploy/oci/.env.vm1`.
-8. **Prepare VM2 Scanner Config**: Clone repo on VM2, create `/var/lib/vibeshield/workspaces` (`chown 1000:1000`, `chmod 0700`) and `/var/lib/vibeshield/scanner-cache` (`chmod 0755`), run `pnpm run scanners:provision` (or `node scripts/scanners/provision-scanners.mjs` after pulling Node/images) to cache pinned ARM64 scanner images + offline Trivy/OSV/Semgrep data, copy `.env.vm2.example` -> `.env.vm2` with matching VM1 secrets and `WORKER_CONCURRENCY=1`.
-9. **Verify Private VCN Reachability**: From VM2, confirm TCP reachability only after services start (`nc -zv "$VM1_PRIVATE_IP" 27017 6379 4001`), and verify those three ports are **blocked** from an external network.
-10. **Configure DNS & TLS `[REQUIRES USER APPROVAL]`**: Point your domain's `A` record to `VM1_PUBLIC_IP`, copy `deploy/oci/Caddyfile.example` to `/etc/caddy/Caddyfile` with your domain, set `CORS_ORIGIN=https://<your-domain>` (and `GITHUB_CALLBACK_URL` if GitHub App is configured) in `.env.vm1`, and reload Caddy.
-11. **Build & Start Application `[REQUIRES USER APPROVAL]`**:
+4. **Provision VM1 & VM2 `[REQUIRES USER APPROVAL]`**: Launch two Ubuntu 24.04 LTS `VM.Standard.A1.Flex` instances (`1 OCPU`, `6 GB RAM`, `60 GB` boot volume each); record `VM1_PRIVATE_IP`, `VM1_PUBLIC_IP`, and `VM2_PRIVATE_IP`.
+5. **Configure SSH Hardening `[REQUIRES USER APPROVAL]`**: Use ED25519 key-only SSH (`PasswordAuthentication no`) before installing workloads.
+6. **Install Base Tools, Docker, Swap, Caddy & Docker-Aware Firewall `[REQUIRES USER APPROVAL]`**:
+   - **Prerequisites:** Fresh Ubuntu 24.04 LTS VMs with root/sudo access.
+   - **Both VMs:** Install base utilities (`git`, `curl`, `openssl`, `netcat-openbsd`), **Docker Engine + `docker-compose-plugin`** (official Docker apt repository), and a `2 GB` swapfile; add your admin user to the `docker` group (`sudo usermod -aG docker "$USER"` and re-login).
+   - **VM2 only:** Also install **Node.js >= 22** (required to run `scripts/scanners/provision-scanners.mjs` cleanly without `pnpm`) and record `DOCKER_GID=$(getent group docker | cut -d: -f3)`.
+   - **VM1 only:** Install **Caddy**, configure host UFW for `INPUT` rules only (`22` from `<YOUR_IP>/32`, `80/443` from `0.0.0.0/0`), detect Docker's firewall backend (`docker info --format '{{json .FirewallBackend}}'`), preview the matching firewall script with `--dry-run`, and apply it (`iptables` -> `apply-vm1-iptables.sh`, or `nftables` -> `apply-vm1-nftables.sh`, replacing `<NIC>`, `<VM1_PRIVATE_IP>`, `<VM2_PRIVATE_IP>`), plus enable [vibeshield-vm1-firewall.service.example](../deploy/oci/firewall/vibeshield-vm1-firewall.service.example) at `/etc/systemd/system/vibeshield-vm1-firewall.service` for reboot persistence:
+     ```bash
+     # Prerequisite: Docker running on VM1; inspect default NIC via: ip route show default
+     sudo ./deploy/oci/firewall/apply-vm1-iptables.sh \
+       --iface <VM1_NIC> --vm1-ip <VM1_PRIVATE_IP> --vm2-ip <VM2_PRIVATE_IP> --dry-run
+     ```
+7. **Prepare VM1 Control Plane Config**:
+   - **Prerequisites:** `git`, `openssl`, and cloned repository on VM1 (Step 6).
+   - Generate `/opt/vibeshield/mongo-keyfile` (`sudo install -d -m 0750 /opt/vibeshield && openssl rand -base64 756 | sudo tee /opt/vibeshield/mongo-keyfile >/dev/null && sudo chmod 400 /opt/vibeshield/mongo-keyfile`).
+   - Copy `deploy/oci/.env.vm1.example` -> `deploy/oci/.env.vm1`, populate fresh `openssl rand -hex` secrets/passwords (keeping `AI_PROVIDER=disabled`), and run `chmod 600 deploy/oci/.env.vm1`.
+8. **Prepare VM2 Offline Scanner Cache & Worker Config**:
+   - **Prerequisites:** Step 6 completed on VM2 (`docker` running, user in `docker` group, `node >= 22`, `git`), cloned repository, and VM1 credentials copied securely into `deploy/oci/.env.vm2` (`chmod 600`, `WORKER_CONCURRENCY=1`).
+   - Create host workspace and cache directories (never default to `<REPO_ROOT>/.scanner-cache`; `scripts/scanners/provision-scanners.mjs` rejects sub-path overrides outside `SCANNER_CACHE_DIR`):
+     ```bash
+     sudo install -d -m 0700 -o 1000 -g 1000 /var/lib/vibeshield/workspaces
+     sudo install -d -m 0755 -o "$USER" -g "$USER" /var/lib/vibeshield/scanner-cache
+
+     SCANNER_CACHE_DIR=/var/lib/vibeshield/scanner-cache \
+     SCANNER_TRIVY_CACHE_DIR=/var/lib/vibeshield/scanner-cache/trivy-cache \
+     SCANNER_OSV_LOCAL_DB_DIR=/var/lib/vibeshield/scanner-cache/osv-db \
+     SCANNER_SEMGREP_RULES_DIR=/var/lib/vibeshield/scanner-cache/semgrep-rules \
+     SCANNER_PROVISION_MANIFEST_PATH=/var/lib/vibeshield/scanner-cache/provision-manifest.json \
+     node scripts/scanners/provision-scanners.mjs --cache-dir /var/lib/vibeshield/scanner-cache
+
+     # Lock cache ownership to root while keeping files readable by UID 1000 worker & :ro scanners
+     sudo chown -R root:root /var/lib/vibeshield/scanner-cache
+     sudo chmod -R a+rX,go-w /var/lib/vibeshield/scanner-cache
+
+     # Verify expected manifest & offline DB layout at exact Compose host mount path
+     SCANNER_CACHE_DIR=/var/lib/vibeshield/scanner-cache \
+     SCANNER_TRIVY_CACHE_DIR=/var/lib/vibeshield/scanner-cache/trivy-cache \
+     SCANNER_OSV_LOCAL_DB_DIR=/var/lib/vibeshield/scanner-cache/osv-db \
+     SCANNER_SEMGREP_RULES_DIR=/var/lib/vibeshield/scanner-cache/semgrep-rules \
+     SCANNER_PROVISION_MANIFEST_PATH=/var/lib/vibeshield/scanner-cache/provision-manifest.json \
+     node scripts/scanners/provision-scanners.mjs --cache-dir /var/lib/vibeshield/scanner-cache --verify-only
+     ```
+9. **Configure DNS & TLS `[REQUIRES USER APPROVAL]`**:
+   - **Prerequisites:** Caddy installed (Step 6), domain registrar access.
+   - Point your domain's `A` record to `VM1_PUBLIC_IP`, copy `deploy/oci/Caddyfile.example` to `/etc/caddy/Caddyfile` with your domain, update `CORS_ORIGIN=https://<your-domain>` (and `GITHUB_CALLBACK_URL` if enabled) in `deploy/oci/.env.vm1`, and reload Caddy.
+10. **Build & Start Application `[REQUIRES USER APPROVAL]`**:
+    - **Prerequisites:** Steps 7–9 completed on VM1 and VM2; `docker compose` plugin installed.
     - On VM1: `docker compose -f deploy/oci/docker-compose.vm1.yml --env-file deploy/oci/.env.vm1 up -d --build`
     - On VM2: `docker compose -f deploy/oci/docker-compose.vm2.yml --env-file deploy/oci/.env.vm2 up -d --build`
-12. **Verify Runtime Health**:
-    - On VM1: verify `docker compose ... ps` shows all 4 long-lived services (`mongodb`, `redis`, `api`, `web`) healthy (`mongodb-init` exited `0`) and `curl -fsS https://<your-domain>/api/v1/health/ready` returns `200`.
-    - On VM2: verify `worker` is `healthy` (`docker inspect` + `docker compose ... exec worker node scripts/scanners/diagnose-scanners.mjs`).
+11. **Verify Firewall Rules & Positive/Negative Network Isolation (VM1 & External)**:
+    - **Prerequisites:** Stack running (Step 10) and `netcat-openbsd`/`ss` installed (Step 6).
+    - **Inspect VM1 bindings & rules:** `sudo ss -lntp` (`4000` and `8080` bound only on `127.0.0.1`; `27017`, `6379`, `4001` bound only on `VM1_PRIVATE_IP`) and `sudo iptables -L DOCKER-USER -n -v` (or `sudo nft list table inet vibeshield_vm1_filter`).
+    - **Positive check from VM2:** `nc -zv -w 3 "$VM1_PRIVATE_IP" 27017 6379 4001` succeeds.
+    - **Negative verification (MANDATORY):** From an **unauthorized source** (external workstation targeting `VM1_PUBLIC_IP`, and an unauthorized third host in the VCN if any), verify `nc -zv -w 3 "$VM1_PUBLIC_IP" 27017 6379 4001 4000 8080` and `nc -zv -w 3 "$VM1_PRIVATE_IP" 27017 6379 4001` **all fail/time out**.
+12. **Verify Runtime Health & ARM64 Readiness**:
+    - **Prerequisites:** `curl` and `docker` available.
+    - On VM1: verify `docker compose -f deploy/oci/docker-compose.vm1.yml --env-file deploy/oci/.env.vm1 ps` shows `mongodb`, `redis`, `api`, and `web` healthy (`mongodb-init` exited `0`) and `curl -fsS https://<your-domain>/api/v1/health/ready` returns `200`.
+    - On VM2: verify `worker` shows `healthy` and `docker compose -f deploy/oci/docker-compose.vm2.yml --env-file deploy/oci/.env.vm2 exec worker node scripts/scanners/diagnose-scanners.mjs` reports `READY` (proves UID `1000` container reads `:ro` `/app/.scanner-cache/provision-manifest.json` cleanly on ARM64).
 13. **Configure & Run Authorized Repo Scan `[REQUIRES USER APPROVAL]`**: Register the first user, create an organization, connect GitHub App credentials (if enabled) or test an authorized repository scan, and observe VM2 logs (`worker` claiming lease, acquiring archive over `:4001`, launching networkless scanner containers).
-14. **Verify Findings, Reports & Cleanup**: Confirm findings persist per organization, export JSON/SARIF/CSV reports, and verify zero leftover scanner containers (`docker ps -a --filter label=vibeshield.managed=true`) or stale temp directories on VM2.
-15. **Verify Backup & Restore Drill**: Run Section 10.1 `mongodump`, verify off-VM transfer, and validate the archive against a temporary container before trusting VM1 with real data.
-16. **Ongoing Maintenance**: Monitor disk utilization (`<80%`), rotate logs/backups, monitor idle utilization against OCI's 7-day reclamation policy, and apply rolling updates via `git pull` + Compose `--build` on VM1 then VM2.
+14. **Verify Findings, Reports & Cleanup**: Confirm findings persist per organization, export JSON/SARIF/CSV reports, and verify zero leftover scanner containers (`docker ps -a --filter label=vibeshield.managed=true`) or stale temp directories under `/var/lib/vibeshield/workspaces`.
+15. **Verify Off-VM Backup & Restore Drill**: Run Section 10.1 `mongodump`, encrypt and copy off-VM (do not treat VM1-local backups as durable), and validate the archive against a temporary Mongo container before storing real user data.
+16. **Ongoing Maintenance**: Monitor disk utilization (`<80%`), verify systemd firewall rules remain active after kernel/Docker upgrades, monitor idle utilization against OCI's 7-day reclamation policy, and apply rolling updates (`git pull` + Compose `--build` on VM1 then VM2).
+
+---
+
+## 12. Verification Boundaries & Status Distinctions
+
+Neither high availability nor production readiness is claimed from local preparation alone:
+
+- **Locally verified facts:** Static validation (`config --quiet`) for VM1, VM2, and local Compose files; local two-project boot smoke test verifying `mongo:7` first-init (`--auth --keyFile --replSet rs0`), Redis `--requirepass --maxmemory-policy noeviction`, API readiness (`/health/live`, `/health/ready`), web delivery, and worker health check on `x86_64`; `provision-scanners.mjs` path-containment and temp-directory layout tests; firewall script bash syntax and `--dry-run` checks; Prettier, ESLint, TypeScript build/typecheck, and unit tests.
+- **Officially documented provider & Docker behavior:** OCI Always Free Ampere A1 limits (1,500 OCPU-hours / 9,000 GB-hours/month, 200 GB volumes, 5 backups, 20 GB Object Storage, 7-day idle reclamation); Docker `DOCKER-USER` vs UFW `FORWARD` bypass and nftables `priority filter - 1` hook behavior; `mongo:7` entrypoint initdb path checks (`WiredTiger`, `journal`, `local.0`, `storage.bson`); multi-arch `linux/arm64` scanner & DB manifests.
+- **Planning estimates:** VM1/VM2 RAM headroom (`~1–2 GB` VM1 baseline, `~2.75 GB` VM2 peak with `WORKER_CONCURRENCY=1`), 60 GB boot volume headroom, and `$0`/₹0 monthly billing assuming continuous Free Tier compliance.
+- **Future checks requiring physical OCI VMs:** Native `linux/arm64` container builds and runtime `diagnose-scanners.mjs`; actual two-VM OCI VCN routing; VM1 `iptables`/`nftables` enforcement + external negative port scan verification; Caddy Let's Encrypt issuance; end-to-end scan across physical VMs; real `mongodump` off-VM backup/restore drill.
+- **Steps requiring explicit user approval:** All OCI tenancy/VM/VCN/NSG provisioning, firewall modifications on real hosts, DNS record edits, Caddy public TLS exposure, and any future paid AI/cloud upgrades.

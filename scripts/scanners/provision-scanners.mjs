@@ -23,22 +23,88 @@ const DEFAULT_IMAGES = {
   osv: process.env.SCANNER_OSV_IMAGE || 'ghcr.io/google/osv-scanner:v1.9.1',
 };
 
-const args = new Set(process.argv.slice(2));
-const cacheDirArgIndex = process.argv.indexOf('--cache-dir');
-const baseCacheDir =
-  cacheDirArgIndex !== -1 && process.argv[cacheDirArgIndex + 1]
-    ? path.resolve(process.argv[cacheDirArgIndex + 1])
-    : path.resolve(process.env.SCANNER_CACHE_DIR || path.join(REPO_ROOT, '.scanner-cache'));
+function parseCliArgs(argv) {
+  const flags = new Set();
+  let cacheDirOverride = null;
 
-const trivyCacheDir = path.resolve(
-  process.env.SCANNER_TRIVY_CACHE_DIR || path.join(baseCacheDir, 'trivy-cache')
-);
-const osvDbDir = path.resolve(
-  process.env.SCANNER_OSV_LOCAL_DB_DIR || path.join(baseCacheDir, 'osv-db')
-);
-const semgrepRulesDir = path.resolve(
-  process.env.SCANNER_SEMGREP_RULES_DIR || path.join(baseCacheDir, 'semgrep-rules')
-);
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === '--') {
+      continue;
+    }
+    if (token === '--cache-dir') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) {
+        throw new Error('--cache-dir requires a non-empty directory path.');
+      }
+      cacheDirOverride = next;
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--cache-dir=')) {
+      const value = token.slice('--cache-dir='.length);
+      if (!value) {
+        throw new Error('--cache-dir= requires a non-empty directory path.');
+      }
+      cacheDirOverride = value;
+      continue;
+    }
+    if (token.startsWith('--')) {
+      flags.add(token);
+      continue;
+    }
+    throw new Error(`Unexpected positional argument: "${token}"`);
+  }
+
+  return { flags, cacheDirOverride };
+}
+
+function assertSubpathInsideBase(baseDir, childDir, label) {
+  const rel = path.relative(baseDir, childDir);
+  if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(
+      `Invalid scanner cache layout: ${label} ("${childDir}") must be strictly inside base cache directory ("${baseDir}"). Check SCANNER_CACHE_DIR and ${label} overrides.`
+    );
+  }
+}
+
+function resolveCacheLayout(argv, env = process.env) {
+  const { flags, cacheDirOverride } = parseCliArgs(argv);
+  const rawBase =
+    cacheDirOverride || env.SCANNER_CACHE_DIR || path.join(REPO_ROOT, '.scanner-cache');
+  const baseCacheDir = path.resolve(rawBase);
+
+  if (!baseCacheDir || baseCacheDir === '/' || baseCacheDir.includes(',')) {
+    throw new Error(
+      `Invalid base scanner cache directory "${baseCacheDir}": must be a non-root directory without commas.`
+    );
+  }
+
+  const trivyCacheDir = path.resolve(
+    env.SCANNER_TRIVY_CACHE_DIR || path.join(baseCacheDir, 'trivy-cache')
+  );
+  const osvDbDir = path.resolve(env.SCANNER_OSV_LOCAL_DB_DIR || path.join(baseCacheDir, 'osv-db'));
+  const semgrepRulesDir = path.resolve(
+    env.SCANNER_SEMGREP_RULES_DIR || path.join(baseCacheDir, 'semgrep-rules')
+  );
+  const manifestPath = path.resolve(
+    env.SCANNER_PROVISION_MANIFEST_PATH || path.join(baseCacheDir, 'provision-manifest.json')
+  );
+
+  assertSubpathInsideBase(baseCacheDir, trivyCacheDir, 'SCANNER_TRIVY_CACHE_DIR');
+  assertSubpathInsideBase(baseCacheDir, osvDbDir, 'SCANNER_OSV_LOCAL_DB_DIR');
+  assertSubpathInsideBase(baseCacheDir, semgrepRulesDir, 'SCANNER_SEMGREP_RULES_DIR');
+  assertSubpathInsideBase(baseCacheDir, manifestPath, 'SCANNER_PROVISION_MANIFEST_PATH');
+
+  return {
+    flags,
+    baseCacheDir,
+    trivyCacheDir,
+    osvDbDir,
+    semgrepRulesDir,
+    manifestPath,
+  };
+}
 
 function assertPinnedImage(name, image) {
   if (
@@ -79,7 +145,7 @@ function inspectImage(image) {
   };
 }
 
-async function provisionOsvEcosystem(ecosystem) {
+async function provisionOsvEcosystem(ecosystem, osvDbDir) {
   const ecoDir = path.join(osvDbDir, ecosystem);
   mkdirSync(ecoDir, { recursive: true });
   const targetZip = path.join(ecoDir, 'all.zip');
@@ -100,7 +166,61 @@ async function provisionOsvEcosystem(ecosystem) {
   return { ecosystem, path: targetZip, bytes: buf.length, sha256 };
 }
 
+function verifyProvisionedLayout({
+  flags,
+  baseCacheDir,
+  trivyCacheDir,
+  osvDbDir,
+  semgrepRulesDir,
+  manifestPath,
+  ecosystems,
+}) {
+  if (!existsSync(manifestPath) || statSync(manifestPath).size === 0) {
+    throw new Error(`Provisioning manifest missing or empty at "${manifestPath}".`);
+  }
+  if (!flags.has('--skip-semgrep-rules')) {
+    const rulesFile = path.join(semgrepRulesDir, 'vibeshield-baseline.yml');
+    if (!existsSync(rulesFile) || statSync(rulesFile).size === 0) {
+      throw new Error(`Semgrep rules file missing or empty at "${rulesFile}".`);
+    }
+  }
+  if (!flags.has('--skip-trivy-db')) {
+    const dbPath = path.join(trivyCacheDir, 'db', 'trivy.db');
+    const metaPath = path.join(trivyCacheDir, 'db', 'metadata.json');
+    if (!existsSync(dbPath) || !existsSync(metaPath) || statSync(dbPath).size === 0) {
+      throw new Error(`Trivy offline DB verification failed under "${trivyCacheDir}".`);
+    }
+  }
+  if (!flags.has('--skip-osv-db')) {
+    for (const eco of ecosystems) {
+      const zipPath = path.join(osvDbDir, eco, 'all.zip');
+      if (!existsSync(zipPath) || statSync(zipPath).size === 0) {
+        throw new Error(`OSV offline DB bundle missing or empty at "${zipPath}".`);
+      }
+    }
+  }
+  console.log(`[provision] Verified cache layout under ${baseCacheDir}`);
+}
+
 async function main() {
+  const layout = resolveCacheLayout(process.argv.slice(2), process.env);
+  const { flags, baseCacheDir, trivyCacheDir, osvDbDir, semgrepRulesDir, manifestPath } = layout;
+  const ecosystems = (process.env.OSV_PROVISION_ECOSYSTEMS || 'npm')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  console.log(`[provision] Target cache directory: ${baseCacheDir}`);
+  console.log(`[provision] Trivy cache directory:  ${trivyCacheDir}`);
+  console.log(`[provision] OSV DB directory:       ${osvDbDir}`);
+  console.log(`[provision] Semgrep rules dir:      ${semgrepRulesDir}`);
+  console.log(`[provision] Manifest path:          ${manifestPath}`);
+
+  if (flags.has('--verify-only')) {
+    verifyProvisionedLayout({ ...layout, ecosystems });
+    return;
+  }
+
   mkdirSync(baseCacheDir, { recursive: true });
   const manifest = {
     provisionedAt: new Date().toISOString(),
@@ -110,7 +230,7 @@ async function main() {
     semgrepRules: null,
   };
 
-  if (!args.has('--skip-images')) {
+  if (!flags.has('--skip-images')) {
     for (const [name, image] of Object.entries(DEFAULT_IMAGES)) {
       assertPinnedImage(name, image);
       console.log(`[provision] Pulling pinned image ${name}: ${image}`);
@@ -119,7 +239,7 @@ async function main() {
     }
   }
 
-  if (!args.has('--skip-semgrep-rules')) {
+  if (!flags.has('--skip-semgrep-rules')) {
     mkdirSync(semgrepRulesDir, { recursive: true });
     const srcRules = path.join(__dirname, 'semgrep-baseline-rules.yml');
     const dstRules = path.join(semgrepRulesDir, 'vibeshield-baseline.yml');
@@ -133,7 +253,7 @@ async function main() {
     console.log(`[provision] Semgrep local baseline ruleset installed at ${dstRules}`);
   }
 
-  if (!args.has('--skip-trivy-db')) {
+  if (!flags.has('--skip-trivy-db')) {
     mkdirSync(trivyCacheDir, { recursive: true });
     assertPinnedImage('trivy', DEFAULT_IMAGES.trivy);
     console.log(`[provision] Downloading Trivy offline DB into ${trivyCacheDir}...`);
@@ -158,19 +278,15 @@ async function main() {
     console.log('[provision] Trivy offline DB verified.');
   }
 
-  if (!args.has('--skip-osv-db')) {
-    const ecosystems = (process.env.OSV_PROVISION_ECOSYSTEMS || 'npm')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+  if (!flags.has('--skip-osv-db')) {
     for (const eco of ecosystems) {
-      manifest.osvDb.push(await provisionOsvEcosystem(eco));
+      manifest.osvDb.push(await provisionOsvEcosystem(eco, osvDbDir));
     }
     console.log('[provision] OSV offline DB verified.');
   }
 
-  const manifestPath = path.join(baseCacheDir, 'provision-manifest.json');
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+  verifyProvisionedLayout({ ...layout, ecosystems });
   console.log(`[provision] Completed successfully. Manifest written to ${manifestPath}`);
 }
 
