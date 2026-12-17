@@ -81,4 +81,5 @@ VibeShield is a **pnpm workspace monorepo** operating as a modular monolith acro
 ## Release & Operations Documentation
 
 - **[docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md)**: Production environment reference, Docker Compose deployment, GitHub App & AI provider setup, TLS/reverse-proxy requirements, backup & restore procedures, upgrade/rollback guidance, and security boundaries.
+- **[docs/OCI_TWO_VM_DEPLOYMENT.md](./docs/OCI_TWO_VM_DEPLOYMENT.md)**: Zero-budget Option B preparation for separating VM1 control-plane services from an isolated VM2 OCI Always Free ARM64 scanner host (`deploy/oci/`).
 - **[docs/PERFORMANCE_AND_RELIABILITY.md](./docs/PERFORMANCE_AND_RELIABILITY.md)**: Query optimization, indexes, worker concurrency & BullMQ recovery defaults, scanner container lifecycle/cleanup, frontend chunking, health checks, observability metrics, and benchmark results.

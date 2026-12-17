@@ -141,6 +141,8 @@ docker compose ps
 
 See [PERFORMANCE_AND_RELIABILITY.md](./PERFORMANCE_AND_RELIABILITY.md) for detailed worker concurrency, queue retry/timeout defaults, scanner resource bounds, graceful shutdown, benchmarks, and operational troubleshooting.
 
+For a **zero-budget two-VM Oracle Cloud Infrastructure (OCI) Always Free ARM64** deployment layout separating the VM1 control plane from the isolated VM2 Docker scanner host, see [OCI_TWO_VM_DEPLOYMENT.md](./OCI_TWO_VM_DEPLOYMENT.md).
+
 ---
 
 ## 7. GitHub Actions CI Security Gate

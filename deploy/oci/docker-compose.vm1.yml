@@ -1,0 +1,170 @@
+services:
+  mongodb-init:
+    image: mongo:7
+    restart: 'no'
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        cp /opt/vibeshield/mongo-keyfile /data/db/.mongo-keyfile
+        chmod 400 /data/db/.mongo-keyfile
+        chown 999:999 /data/db/.mongo-keyfile
+    volumes:
+      - ${MONGO_KEYFILE_PATH:?MONGO_KEYFILE_PATH is required}:/opt/vibeshield/mongo-keyfile:ro
+      - mongodb_data:/data/db
+
+  mongodb:
+    image: mongo:7
+    command: ['mongod', '--replSet', 'rs0', '--bind_ip_all', '--keyFile', '/data/db/.mongo-keyfile']
+    restart: unless-stopped
+    depends_on:
+      mongodb-init:
+        condition: service_completed_successfully
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGODB_ROOT_USERNAME:?MONGODB_ROOT_USERNAME is required}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGODB_ROOT_PASSWORD:?MONGODB_ROOT_PASSWORD is required}
+    ports:
+      - '${VM1_PRIVATE_IP:?VM1_PRIVATE_IP is required}:27017:27017'
+    volumes:
+      - mongodb_data:/data/db
+    networks:
+      - vibeshield-internal
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'mongosh',
+          '-u',
+          '${MONGODB_ROOT_USERNAME:?MONGODB_ROOT_USERNAME is required}',
+          '-p',
+          '${MONGODB_ROOT_PASSWORD:?MONGODB_ROOT_PASSWORD is required}',
+          '--authenticationDatabase',
+          'admin',
+          '--quiet',
+          '--eval',
+          "try { if (rs.status().ok === 1) quit(0); } catch (e) {} try { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'mongodb:27017' }] }); } catch (e) {} quit(rs.status().ok === 1 ? 0 : 1);",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  redis:
+    image: redis:7-alpine
+    command:
+      [
+        'redis-server',
+        '--appendonly',
+        'yes',
+        '--requirepass',
+        '${REDIS_PASSWORD:?REDIS_PASSWORD is required}',
+        '--maxmemory-policy',
+        'noeviction',
+      ]
+    restart: unless-stopped
+    ports:
+      - '${VM1_PRIVATE_IP:?VM1_PRIVATE_IP is required}:6379:6379'
+    volumes:
+      - redis_data:/data
+    networks:
+      - vibeshield-internal
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'redis-cli',
+          '-a',
+          '${REDIS_PASSWORD:?REDIS_PASSWORD is required}',
+          '--no-auth-warning',
+          'ping',
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  api:
+    build:
+      context: ../..
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 20s
+    env_file:
+      - path: .env.vm1
+        required: false
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 4000
+      API_PREFIX: ${API_PREFIX:-/api/v1}
+      MONGODB_URI: mongodb://${MONGODB_ROOT_USERNAME:?MONGODB_ROOT_USERNAME is required}:${MONGODB_ROOT_PASSWORD:?MONGODB_ROOT_PASSWORD is required}@mongodb:27017/${MONGODB_DATABASE:-vibeshield}?authSource=admin&replicaSet=rs0
+      QUEUE_ENABLED: 'true'
+      REDIS_REQUIRED: 'true'
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
+      CORS_ORIGIN: ${CORS_ORIGIN:?CORS_ORIGIN is required}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET is required}
+      JWT_ACCESS_TTL: ${JWT_ACCESS_TTL:-15m}
+      JWT_ISSUER: ${JWT_ISSUER:-vibeshield-api}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-vibeshield-clients}
+      AUTH_REFRESH_TOKEN_TTL: ${AUTH_REFRESH_TOKEN_TTL:-7d}
+      INTERNAL_API_ENABLED: 'true'
+      INTERNAL_API_PORT: ${INTERNAL_API_PORT:-4001}
+      INTERNAL_WORKER_AUTH_SECRET: ${INTERNAL_WORKER_AUTH_SECRET:?INTERNAL_WORKER_AUTH_SECRET is required}
+    ports:
+      - '127.0.0.1:${API_LOCAL_PORT:-4000}:4000'
+      - '${VM1_PRIVATE_IP:?VM1_PRIVATE_IP is required}:${INTERNAL_API_PORT:-4001}:4001'
+    command:
+      - sh
+      - -c
+      - |
+        INTERNAL_API_HOST="$$(node -e 'const os=require("os");const ip=Object.values(os.networkInterfaces()).flat().find(n=>n&&n.family==="IPv4"&&!n.internal)?.address;if(!ip)process.exit(1);process.stdout.write(ip);')"
+        export INTERNAL_API_HOST
+        exec node apps/api/dist/server.js
+    networks:
+      - vibeshield-internal
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:4000/api/v1/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  web:
+    build:
+      context: ../..
+      dockerfile: apps/web/Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api/v1}
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - '127.0.0.1:${WEB_LOCAL_PORT:-8080}:8080'
+    networks:
+      - vibeshield-internal
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:8080/']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  mongodb_data:
+  redis_data:
+
+networks:
+  vibeshield-internal:
+    driver: bridge

@@ -1,0 +1,19 @@
+# Example Caddy TLS reverse proxy configuration for VM1 (/etc/caddy/Caddyfile)
+# Replace vibeshield.example.com with your domain pointing to VM1's public IPv4.
+# Caddy automatically provisions and renews Let's Encrypt TLS certificates over ports 80/443.
+#
+# Important: apps/api sets Express `trust proxy` to 1. Routing /api/* directly from Caddy
+# to 127.0.0.1:4000 preserves a single reverse-proxy hop so per-IP rate limiting sees the
+# real client IP rather than the Nginx-to-API bridge gateway IP.
+
+vibeshield.example.com {
+    encode zstd gzip
+
+    handle /api/* {
+        reverse_proxy 127.0.0.1:4000
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:8080
+    }
+}

@@ -1,0 +1,56 @@
+services:
+  worker:
+    build:
+      context: ../..
+      dockerfile: workers/security-worker/Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 20s
+    env_file:
+      - path: .env.vm2
+        required: false
+    extra_hosts:
+      - 'mongodb:${VM1_PRIVATE_IP:?VM1_PRIVATE_IP is required}'
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      MONGODB_URI: mongodb://${MONGODB_ROOT_USERNAME:?MONGODB_ROOT_USERNAME is required}:${MONGODB_ROOT_PASSWORD:?MONGODB_ROOT_PASSWORD is required}@mongodb:27017/${MONGODB_DATABASE:-vibeshield}?authSource=admin&replicaSet=rs0
+      MONGODB_CONNECT_TIMEOUT_MS: ${MONGODB_CONNECT_TIMEOUT_MS:-10000}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@${VM1_PRIVATE_IP:?VM1_PRIVATE_IP is required}:6379/0
+      REDIS_CONNECT_TIMEOUT_MS: ${REDIS_CONNECT_TIMEOUT_MS:-5000}
+      REDIS_MAX_RECONNECT_ATTEMPTS: ${REDIS_MAX_RECONNECT_ATTEMPTS:-10}
+      INTERNAL_API_BASE_URL: http://${VM1_PRIVATE_IP:?VM1_PRIVATE_IP is required}:${INTERNAL_API_PORT:-4001}
+      INTERNAL_WORKER_AUTH_SECRET: ${INTERNAL_WORKER_AUTH_SECRET:?INTERNAL_WORKER_AUTH_SECRET is required}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+      WORKER_LOCK_DURATION: ${WORKER_LOCK_DURATION:-75000}
+      WORKER_STALLED_INTERVAL: ${WORKER_STALLED_INTERVAL:-30000}
+      WORKER_MAX_STALLED_COUNT: ${WORKER_MAX_STALLED_COUNT:-2}
+      WORKER_MAX_STARTED_ATTEMPTS: ${WORKER_MAX_STARTED_ATTEMPTS:-5}
+      WORKER_LEASE_DURATION_MS: ${WORKER_LEASE_DURATION_MS:-60000}
+      WORKER_SHUTDOWN_GRACE_MS: ${WORKER_SHUTDOWN_GRACE_MS:-10000}
+      WORKER_WORKSPACE_DIR: /tmp/vibeshield-worker
+      WORKER_WORKSPACE_HOST_DIR: ${WORKER_WORKSPACE_HOST_DIR:?WORKER_WORKSPACE_HOST_DIR is required}
+      SCANNER_EXECUTION_MODE: ${SCANNER_EXECUTION_MODE:-docker}
+      SCANNER_ENABLED_SCANNERS: ${SCANNER_ENABLED_SCANNERS:-semgrep,gitleaks,trivy,osv}
+      SCANNER_TIMEOUT_MS: ${SCANNER_TIMEOUT_MS:-180000}
+      SCANNER_MAX_OUTPUT_BYTES: ${SCANNER_MAX_OUTPUT_BYTES:-16777216}
+      SCANNER_CONTAINER_MEMORY: ${SCANNER_CONTAINER_MEMORY:-2048m}
+      SCANNER_CONTAINER_CPUS: ${SCANNER_CONTAINER_CPUS:-1.0}
+      SCANNER_CONTAINER_PIDS_LIMIT: ${SCANNER_CONTAINER_PIDS_LIMIT:-128}
+      SCANNER_CACHE_DIR: /app/.scanner-cache
+      SCANNER_CACHE_HOST_DIR: ${SCANNER_CACHE_HOST_DIR:?SCANNER_CACHE_HOST_DIR is required}
+      SCANNER_TRIVY_CACHE_DIR: /app/.scanner-cache/trivy-cache
+      SCANNER_OSV_LOCAL_DB_DIR: /app/.scanner-cache/osv-db
+      SCANNER_SEMGREP_RULES_DIR: /app/.scanner-cache/semgrep-rules
+      SCANNER_PROVISION_MANIFEST_PATH: /app/.scanner-cache/provision-manifest.json
+    volumes:
+      - ${SCANNER_CACHE_HOST_DIR:?SCANNER_CACHE_HOST_DIR is required}:/app/.scanner-cache:ro
+      - ${WORKER_WORKSPACE_HOST_DIR:?WORKER_WORKSPACE_HOST_DIR is required}:/tmp/vibeshield-worker:rw
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - '${DOCKER_GID:-989}'
+    healthcheck:
+      test: ['CMD', 'node', 'scripts/scanners/diagnose-scanners.mjs']
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 20s
